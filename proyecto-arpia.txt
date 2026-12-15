@@ -1,0 +1,301 @@
+﻿Basado en la arquitectura y decisiones que hemos consolidado, he generado el documento maestro del proyecto Arpía. Este plano en formato Markdown está diseñado para ser la única fuente de verdad para ti y para cualquier agente de IA que colabore en el desarrollo. Incluye la arquitectura, el stack tecnológico con NSH 0.9 y uProot, un MVP detallado y una hoja de ruta por fases con sus pruebas correspondientes.
+
+---
+
+🦅 Arpía: El Futuro del Desarrollo en Android (Documento Maestro v1.0)
+
+1. Visión y Principios
+
+Arpía es un gestor visual de desarrollo para Android que integra un entorno Linux real (Ubuntu Base 24.04.5 LTS) de forma rootless mediante uProot. Su objetivo es transformar la experiencia de terminal en una interfaz gráfica nativa, reactiva y productiva, eliminando la fricción de los comandos manuales.
+
+Principio Descripción
+Rust End-to-End UI (NSH), motor y adaptadores comparten el mismo lenguaje, eliminando puentes y serialización innecesaria.
+Rootless y Ligero uProot ejecuta Linux real sin ptrace, sin root y sin libc, con un binario estático de ~770 KB.
+Composición por Capacidades Cada miniapp declara sus dependencias en compile-time (Manifest), permitiendo un arranque perezoso y un binario sin código muerto.
+UI Reactiva y Nativa NSH renderiza con vistas nativas de Android y su grafo reactivo (signals) actualiza solo los nodos afectados, garantizando fluidez.
+Frontera Core / App El dominio (arpia-core) es puro y sin dependencias; la app (arpia) contiene la UI NSH, el motor y los adaptadores.
+
+---
+
+2. Arquitectura del Sistema
+
+2.1. Estructura de Crates (3 crates)
+
+```text
+arpia/
+├── nsh.json                    # "rust": ".", "root": "App" → apunta al crate arpia
+├── Cargo.toml                  # Workspace root + crate arpia (cdylib NSH)
+├── src/                        # Crate arpia — SOLO UI NSH
+│   ├── lib.rs                  # #[native_module] + #[component] App
+│   ├── main.rs                 # Entrypoint desktop
+│   ├── bridge.rs               # DomainEvent → señales NSH
+│   └── screens/                # Vistas: explorer, git, browser, terminal, agent
+├── core/
+│   ├── Cargo.toml              # arpia-core — Dominio puro, ZERO deps
+│   └── src/
+│       ├── model/              # ExplorerNode, GitStatus, PrInfo, FileInfo…
+│       ├── events/             # DomainEvent (versionado, aditivo)
+│       ├── ports/              # Traits: FsPort, GitPort, LspPort, ExecPort…
+│       └── state/              # StateStore trait
+├── engine/
+│   ├── Cargo.toml              # arpia-engine — SIN NSH
+│   └── src/
+│       ├── services/           # ExplorerService, GitService, GitHubService…
+│       ├── infra/              # Adaptadores: host, uproot, fake
+│       ├── actions.rs          # ActionRegistry
+│       └── capabilities.rs     # CapabilityRegistry
+└── assets/
+```
+
+2.2. Capas y Responsabilidades
+
+Capa / Crate Responsabilidad Depende de
+arpia-core Dominio puro: modelos, DomainEvent, traits de puertos, StateStore, Manifest/Capability. Nada
+arpia-engine Servicios, orquestación, ActionRegistry, CapabilityRegistry. Adaptadores a uProot, host y fakes. arpia-core, tokio, gix, notify, portable-pty, tokio-lsp
+arpia UI NSH: #[native_module], App, bridge DomainEvent → señales, vistas de miniapps. Es el cdylib de Android. arpia-core, arpia-engine, NSH (nsh-core, nsh-base, nsh-ui-mobile)
+
+Regla: arpia-engine no depende de NSH. El motor se testea sin UI y puede alimentar futuras interfaces (CLI, TUI).
+
+2.3. Flujo de Datos
+
+1. Acción del usuario → ActionRegistry (en arpia-engine).
+2. Servicio ejecuta la lógica (p. ej. git status vía gix o git CLI en uProot).
+3. El servicio publica un DomainEvent en el StateStore.
+4. El bridge NSH (en arpia) traduce el evento a una señal reactiva.
+5. La vista NSH suscrita se repinta de forma granular.
+
+---
+
+3. Stack Tecnológico y Decisiones Clave
+
+Componente Elección Justificación
+Framework UI NSH 0.9 Render nativo, reactividad por señales (estilo SolidJS), WebView de primera clase y soporte para Rust/TSX.
+Runtime Linux uProot Virtualización de syscalls en proceso (zero-ptrace), fast-path AArch64, OverlayFS y binario de ~770 KB.
+Distro Linux Ubuntu Base 24.04.5 LTS Ligera (~28 MB), glibc 2.39 para compatibilidad total con toolchains modernas, ya validada en tu dispositivo.
+Lectura Git gix (gitoxide) Puro Rust, rápido y sin dependencias de C.
+Escritura Git git CLI (en uProot) Garantiza el 100% de compatibilidad con hooks, filtros y configuración real de Git.
+Agente IA basis (o agent-harness-rs) Harness embebible en Rust, OpenAI-compatible, que usa los puertos de Arpía para operar sobre /workspace.
+Testing nsh-testing + insta nsh-testing permite tests headless de la UI; insta asegura la estabilidad de los DomainEvent.
+Empaquetado cargo-ndk + jniLibs Compila arpia como cdylib y lo empaqueta en el APK como una única .so por ABI.
+
+---
+
+4. Fases de Desarrollo y Pruebas
+
+Fase 0: Fundación (MVP del Motor)
+
+Objetivo: Validar el pipeline arpia-core → arpia-engine → arpia-dev (CLI) sin UI.
+
+Entregable Descripción
+Workspace de 3 crates arpia-core (zero deps), arpia-engine, arpia (esqueleto).
+DomainEvent inicial WorkspaceOpened, ProjectCreated, Error.
+ProjectScaffoldPort Trait en arpia-core; implementación UprootScaffoldPort que invoca nsh init en uProot.
+Binario arpia-dev Subcomandos: `project new --template rust
+
+Pruebas:
+
+· Unit (arpia-core): Serialización de DomainEvent (snapshot con insta).
+· Contract (arpia-engine): UprootScaffoldPort pasa la suite de contrato usando un FakeScaffoldPort como referencia.
+· Verificación manual: arpia-dev project new --template rust mi-app crea la estructura de archivos esperada en /workspace.
+
+---
+
+Fase 1: Workspace Start (UI de Inicio)
+
+Objetivo: Que el usuario pueda crear un proyecto desde la interfaz gráfica con un clic.
+
+Entregable Descripción
+WorkspaceStartView (NSH) Tres tarjetas (Rust, TSX, Mixed) con preview de archivos generados.
+Flujo de creación Inputs (nombre, ubicación) → ProjectService.create_project → nsh init → FileWatcher refresca el Explorer.
+Deep link arpia://workspace/new?template=rust&name=mi-app.
+
+Pruebas:
+
+· UI Headless (nsh-testing): Montar WorkspaceStartView, simular tap en tarjeta "Rust", verificar que se emite ProjectCreateRequest.
+· Integración: Crear un proyecto desde la UI y confirmar que los archivos aparecen en el ExplorerService.
+
+---
+
+Fase 2: Explorer Dev-Centric (Núcleo)
+
+Objetivo: Implementar el árbol de archivos con overlays de Git y GitHub, y acciones contextuales.
+
+Entregable Descripción
+ExplorerService Árbol virtualizado (read_dir perezoso), detección de proyectos (Cargo.toml), ocultar artefactos.
+Overlays Git local (M/A/D/U) y GitHub (PRs, checks) por fila.
+ActionRegistry Acciones contextuales: git.stage, github.open-pr, explorer.new-file, etc.
+selection (señal) Seleccionar un nodo propaga el contexto a Editor, Git, Agent.
+
+Pruebas:
+
+· Contract: FsPort y GitPort (con gix para lectura y git CLI en uProot para escritura) pasan sus suites.
+· arpia-dev: explorer tree --root ./mi-app muestra el árbol con overlays; events tail muestra ExplorerNodeExpanded.
+· UI Headless: ExplorerView reacciona a selection y actualiza las señales correctas.
+
+---
+
+Fase 3: Git y GitHub Visuales
+
+Objetivo: Reemplazar la terminal para las tareas de Git por un panel de control reactivo.
+
+Entregable Descripción
+GitService gix para status/diff/log (rápido); git CLI en uProot para commit/push/rebase (compatible).
+GitHubService gh CLI en uProot + API GraphQL/REST para PRs, checks, issues.
+Paneles NSH GitPanelView (diff por hunk, stage/unstage) y GitHubPRView (checks, reviews).
+
+Pruebas:
+
+· Contract: GitPort y GitHubPort con fakes y con adaptadores reales (uProot).
+· Snapshot: GitStatusUpdated y PrInfo estables.
+· E2E (opt-in): Hacer un commit desde la UI y verificar que gh reconoce el cambio en la PR asociada.
+
+---
+
+Fase 4: Terminal y LSP Integrados
+
+Objetivo: Añadir una terminal embebida y soporte de lenguaje (diagnósticos, autocompletado).
+
+Entregable Descripción
+TerminalService portable-pty + bbb-term para renderizar la terminal en NSH.
+LspService tokio-lsp sobre stdio en uProot para rust-analyzer / pyright.
+Panel de Problems Vista NSH suscrita a diagnósticos LSP.
+
+Pruebas:
+
+· Unit: Parser ANSI de bbb-term.
+· Contract: ExecPort y LspPort (fakes + reales).
+· UI Headless: TerminalView recibe AgentTextDelta y actualiza la pantalla.
+
+---
+
+Fase 5: Agente IA "Uno con Arpía"
+
+Objetivo: Integrar un asistente que entienda el proyecto y opere sobre los mismos puertos.
+
+Entregable Descripción
+AgentService Envuelve basis (o agent-harness-rs) y traduce sus eventos a DomainEvent.
+ArpiaContextAssembler Construye el system prompt con el estado vivo (árbol, Git, LSP, selección).
+ArpiaToolset Tools como adaptadores a FsPort, ExecPort, SearchPort.
+AgentChatView (NSH) Burbujas, tool calls, aprobaciones inline.
+
+Pruebas:
+
+· Unit: ArpiaContextAssembler produce el prompt esperado dado un StateStore de prueba.
+· Contract: AgentPort con un FakeHarness que simula respuestas de LLM.
+· UI Headless: AgentChatView muestra AgentTextDelta y AgentToolCallRequested.
+
+---
+
+Fase 6: Ecosistema Completo (WebView, Papelera, Raíces Ubuntu/Android)
+
+Objetivo: Completar las capacidades del Explorer y añadir el WebView acotado.
+
+Entregable Descripción
+WebView (NSH) Navegador embebido para GitHub, docs y localhost de preview.
+Raíces del Explorer / (Ubuntu, read-only en sistema), /sdcard (Android, aviso noexec), Papelera (journal reversible).
+Inspector de archivo Metadatos, Git, GitHub, LSP, chips de acción.
+
+Pruebas:
+
+· UI Headless: WebViewService abre una URL y emite WebViewStateChanged.
+· Contract: TrashPort (restaurar/borrar) con fakes.
+· E2E (opt-in): Navegar a una PR en el WebView y verificar que GitHubService actualiza el estado.
+
+---
+
+Fase 7: Arpía Next (Innovación)
+
+Objetivo: Implementar las capacidades que llevan a Arpía al siguiente nivel.
+
+Entregable Descripción
+Event Sourcing Log append-only de DomainEvent; replay determinista para debugging.
+Context Graph Grafo semántico (archivos, símbolos, PRs) para impacto de cambios y contexto quirúrgico para el agente.
+Multi-Agente Roles (Planner, Coder, Reviewer, Tester) orquestados por eventos.
+Arpía Scripts Grabación de acciones → archivo .arpia reejecutable.
+Entornos Reproducibles arpia env save/restore del rootfs Ubuntu con firma y hash.
+Arpía Pulse Agentes de fondo + digest proactivo ("mientras no estabas…").
+
+Pruebas:
+
+· Unit: Replay de un log de eventos produce el mismo StateStore.
+· Contract: GraphPort con un grafo de prueba.
+· E2E: Orquestar una tarea simple con dos agentes (Planner + Coder) y verificar el resultado.
+
+---
+
+5. MVP (Producto Mínimo Viable)
+
+El MVP de Arpía se alcanza al completar las Fases 0, 1 y 2. El objetivo es demostrar el flujo completo:
+
+1. Inicio: El usuario abre Arpía y ve la pantalla WorkspaceStartView.
+2. Creación: Elige la plantilla "Rust", introduce un nombre y pulsa "Crear".
+3. Scaffold: El motor ejecuta nsh init mi-app --template rust en uProot.
+4. Explorer: El FileWatcher detecta los archivos y el ExplorerView muestra el árbol del proyecto con el overlay de Git.
+5. Acción: El usuario selecciona src/lib.rs y ve las acciones contextuales (Abrir, Diff, etc.).
+
+Criterio de éxito: Un usuario puede crear un proyecto NSH desde cero y ver su estructura en el Explorer sin tocar la terminal, validando el pipeline UI → Motor → uProot → FS.
+
+---
+
+6. Estrategia de Pruebas (Pirámide de Verificación)
+
+Nivel Comando Tiempo Qué cubre
+Unit (arpia-core) cargo test -p arpia-core < 100 ms Lógica de dominio, serialización de DomainEvent.
+Contract (arpia-engine) cargo test -p arpia-engine < 1 s Adaptadores (fakes) contra las suites de contrato de los puertos.
+arpia-dev (CLI) cargo run --bin arpia-dev -- <cmd> ~1 s Servicios vivos con salida legible y events tail.
+Snapshots (insta) cargo insta test < 1 s Estabilidad de la serialización de DomainEvent.
+UI Headless (nsh-testing) cargo test -p arpia --features ui-test 1-5 s Bridge NSH: eventos → señales, vistas reaccionan correctamente.
+E2E (opt-in) cargo test -p arpia --features e2e 10-30 s Flujo completo con uProot + Ubuntu Base real.
+
+---
+
+7. Conclusión: El Futuro en Tus Manos
+
+Arpía no es solo un IDE; es una plataforma de desarrollo visual que combina la potencia de Linux real con la inmediatez de una UI nativa. Con NSH 0.9 y uProot como cimientos, y una arquitectura diseñada para la extensibilidad, Arpía está posicionada para convertirse en la herramienta definitiva para ingenieros que quieren productividad sin concesiones en Android.
+
+Este documento es el plano. Ahora, el siguiente paso es empezar a construir la Fase 0.
+Tienes razón, faltaron las referencias de los recursos en el documento maestro. A continuación, las añado con las fuentes verificadas de la investigación.
+
+---
+
+📚 Referencias de Recursos para Arpía
+
+Repo de referencia para copiar la implementación de uproot.
+https://github.com/alfredourquia95/qrush-ide
+
+🦅 Framework UI: NSH 0.9
+
+· Repositorio oficial y release v0.9.0: longbridge/nsh v0.9.0 en GitHub . Incluye la unificación de API Rust/TSX, mejoras de rendimiento (listas de 50k filas ~120× más rápidas, montaje 8.9× más rápido) y ReadonlyListSource para listas grandes .
+· Documentación de testing headless: nsh.dev - Testing and Trace . Detalla el uso de nsh-testing con cargo test para Rust y nsh test para TSX, sin emulador ni ventana .
+· Sitio oficial: nsh.dev .
+
+🐧 Runtime Linux: uProot
+
+· Repositorio oficial: wahyuzero/uproot en GitHub . Binario estático de ~770 KB, zero-ptrace, zero-libc, con OverlayFS, namespaces virtuales y sidecar GPU opcional .
+· Licencia: MPL-2.0 .
+
+🐧 Distro Linux: Ubuntu Base 24.04.5 LTS
+
+· Página oficial de descarga: Ubuntu Base 24.04.5 (Noble Numbat) - cdimage.ubuntu.com . Incluye ubuntu-base-24.04.5-base-arm64.tar.gz (~29 MB) y el archivo SHA256SUMS para verificación .
+
+🌿 Git: gix (gitoxide)
+
+· Repositorio oficial: GitoxideLabs/gitoxide en GitHub . Implementación de Git en Rust puro, usable como crate gix para acceso programático .
+
+🤖 Agente IA: Harnesses y SDKs
+
+· agent-harness-rs: yifanes/agent-harness-rs en GitHub . Loop de agente con clientes OpenAI-compatible (Chat Completions y Responses), tools locales con approval gate, MCP y persistencia JSONL .
+· basis: oops-rs/basis en GitHub . Harness embebible como librería; workspace-native, AGENTS.md jerárquico, skills, templates, ~9 MB de binario release . Compatible con ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY y cualquier endpoint OpenAI-compatible .
+
+🧪 Testing: nsh-testing
+
+· Documentación oficial: nsh.dev - Testing and Trace . nsh_testing::Headless::start(config) ejecuta la app en el motor real sin ventana, con pasos como type_text, press, wait_for .
+· Crate en crates.io: nsh-testing (driver headless y runner de nsh test) .
+
+📦 Empaquetado Android: cargo-ndk
+
+· Documentación oficial: cargo-ndk en docs.rs . Extensión de Cargo que configura el NDK, genera la estructura jniLibs/ correcta y compila para aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android e i686-linux-android . Uso típico: cargo ndk -t arm64-v8a -o ./jniLibs build --release .
+
+📝 Nota de citación
+
+Las referencias anteriores corresponden a las fuentes consultadas durante la investigación de esta sesión (diciembre de 2026). Los enlaces a crates.io y documentación oficial se mantienen actualizados por sus respectivos mantenedores.
