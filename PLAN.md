@@ -209,3 +209,82 @@ tokens en vez de literales; press/teclado/foco/disabled/overlays juntos; decisio
 inmediatas como props; rutas loading/empty/error/cancelación representadas; datasets
 largos en `list`; API pública solo ensancha; tests en la capa adecuada (headless y
 plataforma); `fmt` + clippy + `nsh check` + tests passam.
+
+---
+
+## 10. Plan de ejecución — Fase 1 (ajuste 2026-12-17)
+
+Descomposición operativa de la Fase 1 (§8) con criterio de salida por paso.
+Cada paso se considera hecho solo cuando su **chequeo** pasa; el avance se
+registra aquí con fecha.
+
+### Ajustes de alcance (decididos 2026-12-17)
+
+- **A1. Verificación del Explorer se mueve a Fase 2.** El doc maestro (Fase 1,
+  pruebas) pide "los archivos aparecen en el ExplorerService", pero
+  ExplorerService/FileWatcher son entregables de Fase 2. En Fase 1 la creación
+  se verifica hasta: `ProjectCreated` cruza el bridge y se ve en una señal
+  (feedback en UI). La integración con Explorer se prueba en Fase 2.
+- **A2. Deep link `arpia://workspace/new` queda condicional.** Antes de
+  comprometerlo se verifica soporte real de deep links en NSH 0.9 (docs/código
+  del crate resuelto). Si no existe en 0.9, se elimina del alcance de Fase 1
+  (queda para cuando la plataforma lo soporte) — nunca se inventa la API.
+- **A3. El flujo de creación usa `FakeScaffoldPort` en tests headless.**
+  `UprootScaffoldPort` real sigue sin probar (requiere entorno uProot); la
+  Fase 1 no lo bloquea. El binario real puede elegir adaptador por flag.
+
+### Pasos
+
+**P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
+
+- [ ] P1.0.1 `theme.json`: roles semánticos light/dark (background, foreground,
+  card, primary, destructive, border, ring…) + tokens propios git/PR + tokens de
+  motion (150–200 ms, easings, distancias). Inspirado en el theme.json de
+  qrush-ide, paleta propia.
+  *Chequeo:* `nsh check` verde; `grep` sin hex en código de presentación;
+  captura light/dark de un scratch montando `theme()`.
+- [ ] P1.0.2 Capa `src/ui/`: controles estilizados que envuelven su
+  contraparte `nsh/base` — mínimo para Fase 1: `Button`, `Card`, `Input`,
+  `Badge`, `Icon` (una sola familia SVG). Aceptan `variant`/`size`/estados/slots;
+  nunca colores ni radios en llamadas.
+  *Chequeo:* test headless monta cada control y ejerce sus estados
+  (pressed/disabled/focus); `cargo clippy -D warnings` verde.
+- [ ] P1.0.3 `DESIGN.md`: motion inventory de `WorkspaceStartView` (escrito
+  ANTES de su código) + checklist de acabado.
+  *Chequeo:* revisión del inventario contra las guías de diseño de nsh.dev.
+
+**P1.1 — Estado y bridge (la columna vertebral reactiva)**
+
+- [ ] P1.1.1 `AppStore` en la raíz: struct `Copy` de señales, único escritor
+  por método; `use_context` solo en cuerpos.
+  *Chequeo:* test headless: mutación vía store se refleja en binding.
+- [ ] P1.1.2 `src/bridge.rs`: canal bounded tokio + drenador (patrón
+  qrush-bridge), lifecycle al cerrar componente; el engine devuelve valores,
+  el bridge escribe señales.
+  *Chequeo:* test headless con `EngineConfig` stub: inyectar `DomainEvent`
+  → la señal correspondiente cambia → binding lo renderiza.
+
+**P1.2 — WorkspaceStartView**
+
+- [ ] P1.2.1 Tres tarjetas (Rust, TSX, Mixed) con preview de archivos
+  generados; selección con estado visible (señal del store, no local).
+  *Chequeo:* test headless monta la vista, tap en "Rust" deja la tarjeta
+  seleccionada (texto/estado verificable por selector de usuario).
+- [ ] P1.2.2 Inputs de nombre y ubicación (controlled: props + `cx.emit`).
+  *Chequeo:* test headless escribe nombre y el binding lo refleja.
+- [ ] P1.2.3 Tap "Crear" → emite `ProjectCreateRequest` hacia el engine.
+  *Chequeo (criterio de salida §8):* test headless: tap "Rust" + "Crear" →
+  `ProjectCreateRequest` emitido (verificado vía efecto observable, no
+  exportando señales).
+
+**P1.3 — Flujo de creación punta a punta (con A1/A3)**
+
+- [ ] P1.3.1 Acción → `ProjectService.create_project` (fake) → `ProjectCreated`
+  → bridge → señal → feedback en UI (éxito + estado loading).
+  *Chequeo:* test headless end-to-end; ruta de error (`Error` event) también.
+- [ ] P1.3.2 Capturas light/dark de la vista completa + Finishing checklist y
+  Design review checklist de nsh.dev ejecutados y reportados.
+  *Chequeo:* checklist en `DESIGN.md` con cada grupo pasada/corregida.
+
+**Cierre de fase:** `scripts/validate-fast.sh` verde → commits commit-craft →
+push → memoria actualizada.
