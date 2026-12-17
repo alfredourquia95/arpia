@@ -259,12 +259,21 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
   local corre contra fake (A3).
 - [ ] P1-U.4 **Spike en tablet (lo único no verificable local):** pantalla "entorno"
   en la app (`src/spike.rs`: botones *Preparar entorno* / *Probar contenedor*, log en
-  vivo, `libuproot.so` inyectado por CI en `lib/arm64-v8a/`); queda correrla en la tablet.
-  Dentro del
-  Ubuntu de uProot, descargar el tar de nsh v0.9.0 linux-arm64, extraerlo y
-  correr `nsh init spike --template rust`. Más barato: usar el terminal Ubuntu
-  de qrush-ide ya funcional en la tablet. *Chequeo:* el proyecto spike existe
-  dentro del guest con sus archivos garantizados.
+  vivo, `libuproot.so` inyectado por CI en `lib/arm64-v8a/`).
+  **Ejecutado en tablet real (2026-12-17, APK firmado run 49980590764):**
+  - ✅ preparación completa on-demand: Ubuntu Base 24.04.5 (29.936.675 B) + CLI nsh
+    v0.9.0 (85.384.126 B) descargados, SHA-256 verificados y extraídos en
+    `/data/data/com.example.arpia/arpia-env`.
+  - ✅ **glibc dentro de uProot en dispositivo real: `✓ guest glibc: PRETTY_NAME="Ubuntu 24.04.5 LTS"`**
+    — la pregunta que el sandbox no podía responder tiene respuesta afirmativa.
+  - 🐛 bug discoverido y arreglado: uProot **no** mapea el cwd del host al guest
+    (el guest arranca en `/`; reproducido local con rootfs musl). `nsh init spike-app`
+    con DIR relativo creaba el proyecto en `/spike-app` = dentro del rootfs, exit 0.
+    Fix: contrato `init <DIR absoluto>` (binds mantienen paths idénticos host/guest),
+    verificado rojo→verde en `contract_scaffold.rs`; el spike además limpia el huérfano
+    `ubuntu/spike-app` de ejecuciones anteriores.
+  - *Resta:* re-ejecutar *Probar contenedor* en tablet con el APK del fix → esperar
+    `✓✓ entorno confirmado`.
 
 **Resultado del spike local (2026-12-17) — qué se puede y qué no:**
 

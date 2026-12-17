@@ -140,9 +140,26 @@ pub fn probe(log: &SpikeLog) {
     }
 
     log.push("probar: nsh init spike-app dentro del guest…".to_string());
+    // DIR is absolute: uProot does not map the host cwd into the guest (the
+    // guest starts at `/` — tablet P1-U.4 evidence), and the binds keep
+    // host and guest paths identical, so the absolute path lands in projects/.
+    let project = projects.join("spike-app");
+    // A previous run under the old (relative-Dir) contract scaffolded into
+    // the rootfs at `/spike-app`; clean the orphan so storage and evidence
+    // stay honest, and make the probe idempotent for retesting.
+    let orphan = rootfs.join("spike-app");
+    if orphan.exists() {
+        match std::fs::remove_dir_all(&orphan) {
+            Ok(()) => log.push(format!("limpio huérfano del rootfs: {}", orphan.display())),
+            Err(error) => log.push(format!("✗ no puedo limpiar {}: {error}", orphan.display())),
+        }
+    }
+    if project.exists() {
+        let _ = std::fs::remove_dir_all(&project);
+    }
     let args = [
         "init".to_owned(),
-        "spike-app".to_owned(),
+        project.display().to_string(),
         "--template".to_owned(),
         "rust".to_owned(),
     ];
@@ -152,7 +169,12 @@ pub fn probe(log: &SpikeLog) {
         Some(&projects),
     ) {
         Ok(out) if out.code == Some(0) => {
-            let created = projects.join("spike-app");
+            // The guest's own report is evidence too — show its tail.
+            let report = tail(out.stdout.trim(), 300);
+            if !report.is_empty() {
+                log.push(format!("nsh: {report}"));
+            }
+            let created = project.clone();
             for required in ["nsh.json", "Cargo.toml", "src/lib.rs"] {
                 if !created.join(required).is_file() {
                     log.push(format!("✗ falta {}", created.join(required).display()));
@@ -163,12 +185,25 @@ pub fn probe(log: &SpikeLog) {
             log.push("✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot".to_string());
         }
         Ok(out) => log.push(format!(
-            "✗ nsh init code={:?} stderr={}",
+            "✗ nsh init code={:?} stderr={} stdout={}",
             out.code,
-            out.stderr.trim()
+            tail(out.stderr.trim(), 300),
+            tail(out.stdout.trim(), 300)
         )),
         Err(error) => log.push(format!("✗ nsh init: {error}")),
     }
+}
+
+/// The last `max` characters of `text` — enough of a guest report to be
+/// evidence without overflowing the 200-line log.
+fn tail(text: &str, max: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
 }
 
 /// A progress callback that logs in 5% steps (the download UI would subscribe
