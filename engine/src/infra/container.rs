@@ -1,0 +1,292 @@
+//! uProot exec adapter: runs programs inside a Linux rootfs (PLAN.md §10,
+//! P1-U.2). Pattern ported from qrush-ide `qrush-infra-container`, with two
+//! deliberate differences:
+//!
+//! 1. The rootfs is NOT embedded — it is the on-demand Ubuntu Base fetched
+//!    by [`crate::infra::distro`]. Nothing distro-sized ships in the APK.
+//! 2. Only the tiny static `uproot` binary (590 KB aarch64 / 721 KB x86_64)
+//!    is embedded, via `include_bytes!` from `engine/assets/`.
+//!
+//! Android note: on device, qrush-ide runs `uproot` from the APK's extracted
+//! native-library directory because Android forbids executing files from app
+//! data (W^X). Here the binary is written to `work_dir/bin/uproot`, which is
+//! correct on desktop and on the dev sandbox; whether Android needs the
+//! native-library route for Arpía is decided by the P1-U.4 device spike.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::process::Command;
+
+use arpia_core::error::{CoreError, CoreResult};
+use arpia_core::ports::{ExecOutput, ExecPort};
+
+#[cfg(target_arch = "aarch64")]
+const UPROOT_BIN: &[u8] = include_bytes!("../../assets/uproot-aarch64");
+#[cfg(target_arch = "x86_64")]
+const UPROOT_BIN: &[u8] = include_bytes!("../../assets/uproot-x86_64");
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("Arpía embeds the uProot binary for aarch64 and x86_64 only");
+
+/// A host path visible inside the guest at the same (or a different) path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindMount {
+    /// Existing host directory or file.
+    pub host: PathBuf,
+    /// Path the guest should see it at. `None` reuses `host`.
+    pub guest: Option<PathBuf>,
+}
+
+/// Executes programs through uProot against a prepared rootfs.
+pub struct UprootExecPort {
+    /// Where the uProot binary is materialized (`bin/uproot` inside it).
+    work_dir: PathBuf,
+    /// Prepared Ubuntu rootfs (must contain `bin/bash`).
+    rootfs: PathBuf,
+    /// Extra host paths to expose inside the guest.
+    binds: Vec<BindMount>,
+}
+
+impl UprootExecPort {
+    pub fn new(work_dir: impl Into<PathBuf>, rootfs: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            rootfs: rootfs.into(),
+            binds: Vec::new(),
+        }
+    }
+
+    /// Adds a bind mount; builder-style so call sites read top-down.
+    pub fn with_bind(mut self, bind: BindMount) -> Self {
+        self.binds.push(bind);
+        self
+    }
+
+    /// The uProot binary path inside `work_dir` (public for tests).
+    pub fn binary_path(&self) -> PathBuf {
+        self.work_dir.join("bin").join("uproot")
+    }
+
+    /// Writes the embedded binary with exec permissions. Idempotent: an
+    /// existing binary is reused as-is.
+    pub fn ensure_binary(&self) -> CoreResult<PathBuf> {
+        let bin = self.binary_path();
+        if bin.is_file() {
+            return Ok(bin);
+        }
+        let dir = bin
+            .parent()
+            .ok_or_else(|| CoreError::Io("binary path has no parent".into()))?;
+        std::fs::create_dir_all(dir).map_err(|e| CoreError::Io(e.to_string()))?;
+        std::fs::write(&bin, UPROOT_BIN).map_err(|e| CoreError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| CoreError::Io(e.to_string()))?;
+        }
+        Ok(bin)
+    }
+
+    /// The full uProot argv for one execution (public for tests): the binary,
+    /// `-r <rootfs>`, the binds, the `-0 --` separator and the guest command.
+    fn argv(&self, bin: &Path, program: &str, args: &[String]) -> Vec<String> {
+        let mut argv = vec![
+            bin.display().to_string(),
+            "-r".to_owned(),
+            self.rootfs.display().to_string(),
+        ];
+        for bind in &self.binds {
+            let guest = bind.guest.as_ref().unwrap_or(&bind.host);
+            argv.push("-b".to_owned());
+            argv.push(format!("{}:{}", bind.host.display(), guest.display()));
+        }
+        argv.push("-0".to_owned());
+        argv.push("--".to_owned());
+        argv.push(program.to_owned());
+        argv.extend(args.iter().cloned());
+        argv
+    }
+
+    /// True when the rootfs looks prepared (Ubuntu Base unpacked).
+    pub fn is_ready(&self) -> bool {
+        self.rootfs.join("bin").join("bash").is_file()
+    }
+
+    /// Synchronous execution for callers on a background thread (the CLI and
+    /// bootstrap flows). Same contract as the async [`ExecPort::exec`].
+    pub fn exec_blocking(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> CoreResult<ExecOutput> {
+        let bin = self.ensure_binary()?;
+        if !self.is_ready() {
+            return Err(CoreError::ContainerNotReady);
+        }
+        let argv = self.argv(&bin, program, args);
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command
+            .output()
+            .map_err(|e| CoreError::Io(format!("cannot spawn uProot: {e}")))?;
+        Ok(ExecOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+#[async_trait]
+impl ExecPort for UprootExecPort {
+    async fn exec(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> CoreResult<ExecOutput> {
+        let bin = self.ensure_binary()?;
+        if !self.is_ready() {
+            return Err(CoreError::ContainerNotReady);
+        }
+        let argv = self.argv(&bin, program, args);
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let output = command
+            .output()
+            .await
+            .map_err(|e| CoreError::Io(format!("cannot spawn uProot: {e}")))?;
+        Ok(ExecOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Convenience alias for sharing the port behind an `Arc`.
+pub type SharedUprootExec = Arc<UprootExecPort>;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port_with_fake_rootfs() -> (tempfile::TempDir, UprootExecPort) {
+        let work = tempfile::tempdir().unwrap();
+        let rootfs = work.path().join("rootfs");
+        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
+        std::fs::write(rootfs.join("bin/bash"), b"#!/bin/sh\n").unwrap();
+        let port = UprootExecPort::new(work.path().join("container"), &rootfs);
+        (work, port)
+    }
+
+    #[test]
+    fn ensure_binary_writes_executable_and_is_idempotent() {
+        let (_work, port) = port_with_fake_rootfs();
+        let bin = port.ensure_binary().unwrap();
+        assert!(bin.is_file());
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().len(),
+            UPROOT_BIN.len() as u64
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "uproot binary must be executable");
+        }
+        // Second call must not fail nor rewrite.
+        let again = port.ensure_binary().unwrap();
+        assert_eq!(again, bin);
+    }
+
+    #[test]
+    fn argv_composes_rootfs_binds_separator_and_command() {
+        let (_work, port) = port_with_fake_rootfs();
+        let port = port
+            .with_bind(BindMount {
+                host: PathBuf::from("/sdcard/projects"),
+                guest: None,
+            })
+            .with_bind(BindMount {
+                host: PathBuf::from("/data/local/tmp"),
+                guest: Some(PathBuf::from("/tmp")),
+            });
+        let argv = port.argv(
+            Path::new("/w/bin/uproot"),
+            "nsh",
+            &["init".to_owned(), "mi-app".to_owned()],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/w/bin/uproot".to_owned(),
+                "-r".to_owned(),
+                port.rootfs.display().to_string(),
+                "-b".to_owned(),
+                "/sdcard/projects:/sdcard/projects".to_owned(),
+                "-b".to_owned(),
+                "/data/local/tmp:/tmp".to_owned(),
+                "-0".to_owned(),
+                "--".to_owned(),
+                "nsh".to_owned(),
+                "init".to_owned(),
+                "mi-app".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_without_ready_rootfs_reports_container_not_ready() {
+        let work = tempfile::tempdir().unwrap();
+        let port = UprootExecPort::new(work.path().join("container"), work.path().join("nope"));
+        let err = port
+            .exec("nsh", &["init".to_owned(), "x".to_owned()], None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CoreError::ContainerNotReady);
+    }
+
+    // Real in-guest execution (glibc `/bin/sh` or `nsh init`) cannot pass on
+    // the dev sandbox: it is itself a nested proot that blocks the guest's
+    // executable mmap. The device spike (PLAN.md §10 P1-U.4) verifies it on
+    // the tablet; do not add a "real exec" unit test here.
+}
+
+#[cfg(test)]
+mod device_smoke {
+    //! Real-execution smoke test, opt-in via `ARPIA_TEST_ROOTFS`. On the dev
+    //! sandbox only musl guests execute (nested-proot W^X), so the command is
+    //! a musl binary; on the tablet (P1-U.4) the same test covers glibc.
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires ARPIA_TEST_ROOTFS pointing at a prepared rootfs"]
+    async fn smoke_real_uproot_exec() {
+        let rootfs = std::env::var("ARPIA_TEST_ROOTFS").expect("set ARPIA_TEST_ROOTFS");
+        let work = tempfile::tempdir().unwrap();
+        let port = UprootExecPort::new(work.path().join("c"), rootfs);
+        let out = port
+            .exec(
+                "/busybox-musl",
+                &["echo".to_owned(), "UPROOT_EXEC_OK".to_owned()],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+        assert!(
+            out.stdout.contains("UPROOT_EXEC_OK"),
+            "stdout: {}",
+            out.stdout
+        );
+    }
+}

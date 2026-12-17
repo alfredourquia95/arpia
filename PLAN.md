@@ -247,7 +247,7 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
   2026-12-17: tarball OK, hash `a91d5a...` verificado, rootfs extraído); el
   porta se prueba con la suite de qrush (`tests/ubuntu_amd64.rs` como plantilla)
   + `--fake`/temp dir.
-- [ ] P1-U.2 `UprootExecPort` en engine (patrón qrush-infra-container): argv
+- [x] P1-U.2 `UprootExecPort` en engine (patrón qrush-infra-container): argv
   `uproot -r <rootfs> -0 -- <cmd>`, binario uproot embebido (`include_bytes!`,
   asset `engine/assets/uproot-aarch64`), sin NSH.
   *Chequeo local:* contrato del ExecPort con stub (la suite de Fase 0 ya cubre
