@@ -1,0 +1,11 @@
+---
+source: core/tests/events.rs
+expression: event
+---
+ProjectCreated {
+    project: ProjectSummary {
+        name: "mi-app",
+        template: Rust,
+        path: "/workspace/mi-app",
+    },
+}

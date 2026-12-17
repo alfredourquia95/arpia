@@ -1,0 +1,8 @@
+---
+source: core/tests/events.rs
+expression: event
+---
+Error {
+    code: "scaffold.failed",
+    message: "nsh init exited with code 1",
+}

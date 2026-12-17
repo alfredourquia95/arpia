@@ -1,0 +1,7 @@
+---
+source: core/tests/events.rs
+expression: event
+---
+WorkspaceOpened {
+    root: "/workspace/mi-app",
+}
