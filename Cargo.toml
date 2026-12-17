@@ -15,6 +15,10 @@ edition = "2024"
 # NSH; arpia-engine never depends on NSH either (PLAN.md §2, §4).
 
 [dependencies]
+# Dependency rule (inward): app -> engine -> core. The spike screen drives
+# the container bootstrap through the engine's ports (PLAN.md §2, §10).
+arpia-engine = { path = "engine" }
+arpia-core = { path = "core" }
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
 env_logger = "0.11"

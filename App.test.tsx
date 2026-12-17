@@ -3,10 +3,9 @@
 // (`nsh.json` "root").
 import { expect, open, test } from "nsh/test";
 
-test("counts taps", async () => {
+test("muestra la pantalla de entorno", async () => {
   const app = await open(".");
-  expect(app.texts()).toContain("Count: 0");
-  await app.press("Tap");
-  await app.press("Tap");
-  expect(app.texts()).toContain("Count: 2");
+  expect(app.texts()).toContain("Arpía — entorno Linux");
+  expect(app.texts()).toContain("Preparar entorno");
+  expect(app.texts()).toContain("Probar contenedor");
 });

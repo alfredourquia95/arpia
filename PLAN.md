@@ -257,7 +257,10 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
   v0.9.0 + su `.sha256`, descargado al work dir o bind-mount con `-b`).
   *Chequeo:* la suite de contrato corre contra el adaptador real **en dispositivo**;
   local corre contra fake (A3).
-- [ ] P1-U.4 **Spike en tablet (lo único no verificable local):** dentro del
+- [ ] P1-U.4 **Spike en tablet (lo único no verificable local):** pantalla "entorno"
+  en la app (`src/spike.rs`: botones *Preparar entorno* / *Probar contenedor*, log en
+  vivo, `libuproot.so` inyectado por CI en `lib/arm64-v8a/`); queda correrla en la tablet.
+  Dentro del
   Ubuntu de uProot, descargar el tar de nsh v0.9.0 linux-arm64, extraerlo y
   correr `nsh init spike --template rust`. Más barato: usar el terminal Ubuntu
   de qrush-ide ya funcional en la tablet. *Chequeo:* el proyecto spike existe

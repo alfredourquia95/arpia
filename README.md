@@ -23,6 +23,23 @@ Windows. Install the backend's development libraries before building.
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
 
+## Demo: el entorno Linux en la tablet
+
+La pantalla principal (`src/lib.rs` + `src/spike.rs`) es el spike del entorno
+uProot (PLAN.md §10, P1-U.4). El APK de CI lleva `libuproot.so` inyectado en
+`lib/arm64-v8a/`; el rootfs Ubuntu y el CLI `nsh` se descargan bajo demanda a
+`/data/data/com.example.arpia/arpia-env` (nunca van embebidos).
+
+1. Instala el artifact `arpia-apk-arm64-v8a` del workflow (o un release firmado).
+2. Toca **Preparar entorno** — descarga Ubuntu Base 24.04.5 (~30 MB) y el CLI
+   `nsh` v0.9.0 (~85 MB), verifica SHA-256 y extrae. El progreso aparece en vivo.
+3. Toca **Probar contenedor** — dentro del guest: `/bin/sh` de Ubuntu (la prueba
+   de glibc bajo uProot en dispositivo real) y un `nsh init spike-app --template rust`
+   cuyo contrato de archivos se verifica en disco.
+
+La última línea esperada es `✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot`.
+Cualquier `✗` trae el error verbatim — es la evidencia del spike, no un fallo silencioso.
+
 ## A title bar of your own
 
 The window keeps the system's title bar. To draw your own in its place (the window's background up to its top edge,
