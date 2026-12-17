@@ -83,9 +83,10 @@ jobs:
           else
             nsh package --target android --abi "${{ matrix.abi }}"
           fi
-      # Inyección de uProot (nativeLibraryDir): se salta mientras el
-      # adaptador real de uProot no exista (Fase 2+; Fase 0 usa stubs).
-      # Cuando engine/assets/<asset> exista, descomentar/quitar el guard.
+      # Inyección de uProot (nativeLibraryDir): Android (targetSdk 29+) solo
+      # permite execve() desde el directorio de librerías nativas del APK
+      # (W^X). El asset engine/assets/uproot-<abi> existe desde P1-U.2; el
+      # guard se mantiene por si una ABI futura no tiene asset.
       - name: Inject uProot into the APK (nativeLibraryDir) and re-sign
         env:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASS }}

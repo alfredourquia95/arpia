@@ -63,30 +63,55 @@ impl UprootExecPort {
         self
     }
 
-    /// The uProot binary path inside `work_dir` (public for tests).
+    /// The uProot binary path (public for tests).
+    ///
+    /// On Android this is the APK's `nativeLibraryDir` (`libuproot.so`
+    /// injected into `lib/arm64-v8a/` at package time — see the CI
+    /// workflow): the only app-data directory the kernel lets you
+    /// `execve()` from on targetSdk 29+ (W^X). The rootfs still lives in
+    /// the work dir because uProot loads guest binaries in user space —
+    /// only the initial `execve(uproot)` needs an executable directory.
+    /// Pattern proven in qrush-ide `qrush-infra-container`.
     pub fn binary_path(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        {
+            if let Some(dir) = native_library_dir() {
+                return dir.join("libuproot.so");
+            }
+        }
         self.work_dir.join("bin").join("uproot")
     }
 
-    /// Writes the embedded binary with exec permissions. Idempotent: an
-    /// existing binary is reused as-is.
+    /// Materializes the uProot binary. Idempotent: an existing binary is
+    /// reused as-is. On Android the binary ships inside the APK
+    /// (read-only), so this only verifies it arrived.
     pub fn ensure_binary(&self) -> CoreResult<PathBuf> {
         let bin = self.binary_path();
         if bin.is_file() {
             return Ok(bin);
         }
-        let dir = bin
-            .parent()
-            .ok_or_else(|| CoreError::Io("binary path has no parent".into()))?;
-        std::fs::create_dir_all(dir).map_err(|e| CoreError::Io(e.to_string()))?;
-        std::fs::write(&bin, UPROOT_BIN).map_err(|e| CoreError::Io(e.to_string()))?;
-        #[cfg(unix)]
+        #[cfg(target_os = "android")]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| CoreError::Io(e.to_string()))?;
+            return Err(CoreError::Io(format!(
+                "libuproot.so not found at {} — it must be injected into the APK at package time",
+                bin.display()
+            )));
         }
-        Ok(bin)
+        #[cfg(not(target_os = "android"))]
+        {
+            let dir = bin
+                .parent()
+                .ok_or_else(|| CoreError::Io("binary path has no parent".into()))?;
+            std::fs::create_dir_all(dir).map_err(|e| CoreError::Io(e.to_string()))?;
+            std::fs::write(&bin, UPROOT_BIN).map_err(|e| CoreError::Io(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| CoreError::Io(e.to_string()))?;
+            }
+            Ok(bin)
+        }
     }
 
     /// The full uProot argv for one execution (public for tests): the binary,
@@ -175,6 +200,22 @@ impl ExecPort for UprootExecPort {
 
 /// Convenience alias for sharing the port behind an `Arc`.
 pub type SharedUprootExec = Arc<UprootExecPort>;
+
+/// The APK's native library directory, resolved from `/proc/self/maps`:
+/// the directory where Android extracted `libnsh.so` (and, with it, our
+/// injected `libuproot.so`). That directory is executable on targetSdk 29+.
+/// Ported verbatim from qrush-ide `qrush-infra-container` (proven on device).
+#[cfg(target_os = "android")]
+fn native_library_dir() -> Option<PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        if line.contains("libnsh.so") {
+            let path = line.split_whitespace().last()?;
+            return Path::new(path).parent().map(|p| p.to_path_buf());
+        }
+    }
+    None
+}
 #[cfg(test)]
 mod tests {
     use super::*;
