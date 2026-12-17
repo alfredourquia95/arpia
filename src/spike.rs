@@ -139,10 +139,36 @@ pub fn probe(log: &SpikeLog) {
         Err(error) => log.push(format!("✗ guest shell: {error}")),
     }
 
+    // Guest diagnostics: what `nsh` sees inside — cwd, current_exe (via
+    // /proc/self/exe), /proc, the projects bind and the guest environment.
+    // Tablet P1-U.4 evidence gathering: the absolute-Dir `nsh init` failed
+    // with a bare io ENOENT and the log must say what was missing.
+    log.push("diagnóstico del guest…".to_string());
+    let diag = format!(
+        "echo \"cwd=$(pwd)\"; \
+         echo \"exe=$(readlink /proc/self/exe 2>&1)\"; \
+         echo \"proc=$(ls /proc 2>/dev/null | wc -l) entradas\"; \
+         echo \"projects:\"; ls -la {} 2>&1 | head -4; \
+         env | sort | head -6",
+        projects.display()
+    );
+    match port.exec_blocking("/bin/sh", &["-c".to_owned(), diag], None) {
+        Ok(out) => {
+            for line in out.stdout.lines().take(14) {
+                log.push(format!("  {line}"));
+            }
+            if out.code != Some(0) {
+                log.push(format!(
+                    "  (diag code={:?} stderr={})",
+                    out.code,
+                    tail(out.stderr.trim(), 160)
+                ));
+            }
+        }
+        Err(error) => log.push(format!("  ✗ diag: {error}")),
+    }
+
     log.push("probar: nsh init spike-app dentro del guest…".to_string());
-    // DIR is absolute: uProot does not map the host cwd into the guest (the
-    // guest starts at `/` — tablet P1-U.4 evidence), and the binds keep
-    // host and guest paths identical, so the absolute path lands in projects/.
     let project = projects.join("spike-app");
     // A previous run under the old (relative-Dir) contract scaffolded into
     // the rootfs at `/spike-app`; clean the orphan so storage and evidence
@@ -157,40 +183,63 @@ pub fn probe(log: &SpikeLog) {
     if project.exists() {
         let _ = std::fs::remove_dir_all(&project);
     }
-    let args = [
-        "init".to_owned(),
-        project.display().to_string(),
-        "--template".to_owned(),
-        "rust".to_owned(),
+    // Attempt A: absolute DIR (the binds keep host and guest paths
+    // identical). Attempt B: relative DIR with the guest cwd set by
+    // `--workdir` — the shape run 1 proved works (it created /spike-app
+    // from a cwd of `/`). Each attempt runs `-v` so the log carries
+    // nsh's own trace, and every ✗ keeps the verbatim tail.
+    let attempts = [
+        ("A absoluto", project.display().to_string()),
+        ("B relativo", "spike-app".to_owned()),
     ];
-    match port.exec_blocking(
-        &nsh_bin(&toolchain).display().to_string(),
-        &args,
-        Some(&projects),
-    ) {
-        Ok(out) if out.code == Some(0) => {
-            // The guest's own report is evidence too — show its tail.
-            let report = tail(out.stdout.trim(), 300);
-            if !report.is_empty() {
-                log.push(format!("nsh: {report}"));
-            }
-            let created = project.clone();
-            for required in ["nsh.json", "Cargo.toml", "src/lib.rs"] {
-                if !created.join(required).is_file() {
-                    log.push(format!("✗ falta {}", created.join(required).display()));
-                    return;
+    for (label, dir) in attempts {
+        let args = [
+            "init".to_owned(),
+            dir,
+            "--template".to_owned(),
+            "rust".to_owned(),
+            "-v".to_owned(),
+        ];
+        match port.exec_blocking(
+            &nsh_bin(&toolchain).display().to_string(),
+            &args,
+            Some(&projects),
+        ) {
+            Ok(out) if out.code == Some(0) => {
+                let report = tail(out.stdout.trim(), 300);
+                if !report.is_empty() {
+                    log.push(format!("nsh [{label}]: {report}"));
+                }
+                let mut missing = None;
+                for required in ["nsh.json", "Cargo.toml", "src/lib.rs"] {
+                    if !project.join(required).is_file() {
+                        missing = Some(required.to_owned());
+                        break;
+                    }
+                }
+                match missing {
+                    None => {
+                        log.push(format!("✓ proyecto creado en {}", project.display()));
+                        log.push(
+                            "✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot"
+                                .to_string(),
+                        );
+                        break;
+                    }
+                    Some(file) => log.push(format!(
+                        "✗ intento {label}: exit 0 pero falta {}",
+                        project.join(file).display()
+                    )),
                 }
             }
-            log.push(format!("✓ proyecto creado en {}", created.display()));
-            log.push("✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot".to_string());
+            Ok(out) => log.push(format!(
+                "✗ intento {label}: code={:?} stderr={} stdout={}",
+                out.code,
+                tail(out.stderr.trim(), 300),
+                tail(out.stdout.trim(), 300)
+            )),
+            Err(error) => log.push(format!("✗ intento {label}: {error}")),
         }
-        Ok(out) => log.push(format!(
-            "✗ nsh init code={:?} stderr={} stdout={}",
-            out.code,
-            tail(out.stderr.trim(), 300),
-            tail(out.stdout.trim(), 300)
-        )),
-        Err(error) => log.push(format!("✗ nsh init: {error}")),
     }
 }
 
