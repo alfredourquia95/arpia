@@ -235,6 +235,49 @@ registra aquí con fecha.
 
 ### Pasos
 
+**P1-U — Entorno real: uProot + Ubuntu on-demand (prioridad 2026-12-17, antes que las pantallas)**
+
+Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-demand
+(URLs y SHA-256 publicados, mismo patrón que `qrush-infra-distro`). El binario
+`uproot` (590 KB, estático) sí se embebe como asset del engine.
+
+- [ ] P1-U.1 Portar `ensure_ubuntu_rootfs` a `engine/src/infra/`: descarga con
+  progreso, verificación SHA-256, extracción con hardlinks, marker de listo.
+  *Chequeo local:* el download+hash+extract ya está probado a mano (spike
+  2026-12-17: tarball OK, hash `a91d5a...` verificado, rootfs extraído); el
+  porta se prueba con la suite de qrush (`tests/ubuntu_amd64.rs` como plantilla)
+  + `--fake`/temp dir.
+- [ ] P1-U.2 `UprootExecPort` en engine (patrón qrush-infra-container): argv
+  `uproot -r <rootfs> -0 -- <cmd>`, binario uproot embebido (`include_bytes!`,
+  asset `engine/assets/uproot-aarch64`), sin NSH.
+  *Chequeo local:* contrato del ExecPort con stub (la suite de Fase 0 ya cubre
+  la composición); la exec real vive en el gate e2e opt-in.
+- [ ] P1-U.3 `UprootScaffoldPort` real sobre `UprootExecPort`: dentro del guest
+  se necesita el binario `nsh` (asset release `nsh-gpui-linux-arm64.tar.gz`
+  v0.9.0 + su `.sha256`, descargado al work dir o bind-mount con `-b`).
+  *Chequeo:* la suite de contrato corre contra el adaptador real **en dispositivo**;
+  local corre contra fake (A3).
+- [ ] P1-U.4 **Spike en tablet (lo único no verificable local):** dentro del
+  Ubuntu de uProot, descargar el tar de nsh v0.9.0 linux-arm64, extraerlo y
+  correr `nsh init spike --template rust`. Más barato: usar el terminal Ubuntu
+  de qrush-ide ya funcional en la tablet. *Chequeo:* el proyecto spike existe
+  dentro del guest con sus archivos garantizados.
+
+**Resultado del spike local (2026-12-17) — qué se puede y qué no:**
+
+| Prueba | Local (sandbox jcode) | Tablet real |
+|---|---|---|
+| uProot 0.3.2 arranca guests | ✅ (`echo`, musl, bind mounts `-b`) | ✅ (qrush lo demostró) |
+| Ubuntu Base 24.04.5 download+SHA256+extract | ✅ verificado a mano | ✅ (qrush `ensure_ubuntu_rootfs`) |
+| Binarios **musl** dentro del rootfs Ubuntu | ✅ (`MUSL_IN_UBUNTU_OK`) | — |
+| Binarios **glibc** dentro de uProot (`/bin/sh` Ubuntu, `nsh`) | ❌ `libc.so.6: failed to map segment` — el sandbox de dev **ya es proot anidado** (jcode, seccomp ×2, `NoNewPrivs`); el mmap `PROT_EXEC` del guest lo bloquea el host, no uProot | ✅qrush corrió `/bin/sh` de Ubuntu en la tablet (confirmado por el usuario) |
+| `nsh init` dentro del guest | ❌ mismo muro (el `nsh` host es glibc dinámico) | ⚠️ pendiente del spike P1-U.4 |
+
+Conclusión: todo el código del engine (P1-U.1 a P1-U.3) se escribe y se prueba
+local contra stubs/fakes; la única afirmación que exige la tablet es "glibc +
+`nsh init` corren dentro de uProot en dispositivo", y la evidencia de qrush-ide
+hace casi seguro que sí.
+
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 
 - [ ] P1.0.1 `theme.json`: roles semánticos light/dark (background, foreground,
