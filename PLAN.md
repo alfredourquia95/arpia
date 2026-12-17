@@ -252,7 +252,7 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
   asset `engine/assets/uproot-aarch64`), sin NSH.
   *Chequeo local:* contrato del ExecPort con stub (la suite de Fase 0 ya cubre
   la composición); la exec real vive en el gate e2e opt-in.
-- [ ] P1-U.3 `UprootScaffoldPort` real sobre `UprootExecPort`: dentro del guest
+- [x] P1-U.3 `UprootScaffoldPort` real sobre `UprootExecPort`: dentro del guest
   se necesita el binario `nsh` (asset release `nsh-gpui-linux-arm64.tar.gz`
   v0.9.0 + su `.sha256`, descargado al work dir o bind-mount con `-b`).
   *Chequeo:* la suite de contrato corre contra el adaptador real **en dispositivo**;
@@ -271,7 +271,8 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
 | Ubuntu Base 24.04.5 download+SHA256+extract | ✅ verificado a mano | ✅ (qrush `ensure_ubuntu_rootfs`) |
 | Binarios **musl** dentro del rootfs Ubuntu | ✅ (`MUSL_IN_UBUNTU_OK`) | — |
 | Binarios **glibc** dentro de uProot (`/bin/sh` Ubuntu, `nsh`) | ❌ `libc.so.6: failed to map segment` — el sandbox de dev **ya es proot anidado** (jcode, seccomp ×2, `NoNewPrivs`); el mmap `PROT_EXEC` del guest lo bloquea el host, no uProot | ✅qrush corrió `/bin/sh` de Ubuntu en la tablet (confirmado por el usuario) |
-| `nsh init` dentro del guest | ❌ mismo muro (el `nsh` host es glibc dinámico) | ⚠️ pendiente del spike P1-U.4 |
+| `nsh init` dentro del guest | ❌ mismo muro (el CLI `nsh` es glibc dinámico: `/lib/ld-linux-aarch64.so.1` + `libgcc_s.so.1`) | ⚠️ pendiente del spike P1-U.4 |
+| Cadena completa CLI `--uproot` hasta el exec del guest | ✅ verificada local (probe 2026-12-17: toolchain descargado+verificado, bind mounts, uProot lanza y el guest intenta cargar `nsh`; sólo falla el mmap de glibc del sandbox) | ⚠️ P1-U.4 |
 
 Conclusión: todo el código del engine (P1-U.1 a P1-U.3) se escribe y se prueba
 local contra stubs/fakes; la única afirmación que exige la tablet es "glibc +

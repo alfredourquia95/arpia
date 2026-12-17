@@ -6,6 +6,8 @@
 pub mod container;
 pub mod distro;
 pub mod fake;
+pub mod fetch;
 pub mod layout;
 pub mod process;
+pub mod toolchain;
 pub mod uproot;

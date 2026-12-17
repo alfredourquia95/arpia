@@ -19,11 +19,26 @@ use arpia_core::ports::{ExecPort, ProjectScaffoldPort, ScaffoldReport, ScaffoldR
 /// files landed on disk.
 pub struct UprootScaffoldPort {
     exec: Arc<dyn ExecPort>,
+    /// How the guest refers to the `nsh` CLI. The default suits the contract
+    /// suites (PATH-resolved `nsh`); the real uProot wiring passes the
+    /// absolute path of the toolchain it downloaded into the guest
+    /// (`infra::toolchain`), where PATH resolution is not guaranteed.
+    program: String,
 }
 
 impl UprootScaffoldPort {
     pub fn new(exec: Arc<dyn ExecPort>) -> Self {
-        Self { exec }
+        Self {
+            exec,
+            program: "nsh".to_owned(),
+        }
+    }
+
+    /// Builder: absolute (or PATH-resolvable) path of the `nsh` binary the
+    /// [`ExecPort`] can see. Defaults to `"nsh"`.
+    pub fn with_program(mut self, program: impl Into<String>) -> Self {
+        self.program = program.into();
+        self
     }
 
     /// The argv `nsh init` receives (public for the contract suites).
@@ -43,7 +58,7 @@ impl ProjectScaffoldPort for UprootScaffoldPort {
         let output = self
             .exec
             .exec(
-                "nsh",
+                &self.program,
                 &Self::init_args(&request.name, request.template),
                 Some(&request.dest),
             )
