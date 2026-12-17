@@ -82,10 +82,12 @@ impl ExecPort for StubExec {
                 stderr: "stub: nsh init failed".to_owned(),
             });
         }
-        // `nsh init <name> --template <slug>` inside cwd.
-        let name = &args[1];
+        // `nsh init <DIR> --template <slug>`: DIR is resolved verbatim.
+        // The contract passes it absolute because uproot does NOT map the
+        // host cwd into the guest (tablet P1-U.4 evidence: the guest starts
+        // at `/`, so a relative DIR would scaffold into the rootfs).
         let template = ProjectTemplate::parse(&args[3]).expect("stub gets a known template");
-        let dir = cwd.expect("stub runs inside the dest").join(name);
+        let dir = PathBuf::from(&args[1]);
         for file in layout::guaranteed_paths(&dir, template) {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, b"").unwrap();
@@ -115,6 +117,12 @@ async fn uproot_scaffold_passes_the_contract() {
         assert_eq!(args[0], "init");
         assert_eq!(args[2], "--template");
         assert_eq!(cwd.as_deref(), Some(dest.path()));
+        // The DIR argument must be the absolute project path, not a bare
+        // name: the guest cwd is `/`, so only an absolute path under the
+        // binds lands in the dest (P1-U.4 tablet evidence).
+        let dir = Path::new(&args[1]);
+        assert!(dir.is_absolute(), "DIR must be absolute, got {:?}", args[1]);
+        assert_eq!(dir.parent(), Some(dest.path()));
     }
 }
 

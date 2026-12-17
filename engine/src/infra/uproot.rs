@@ -41,11 +41,18 @@ impl UprootScaffoldPort {
         self
     }
 
-    /// The argv `nsh init` receives (public for the contract suites).
-    pub fn init_args(name: &str, template: arpia_core::model::ProjectTemplate) -> Vec<String> {
+    /// The argv `nsh init` receives (public for the contract suites). DIR is
+    /// the **absolute** project path, never a bare name: uProot does not map
+    /// the host cwd into the guest (the guest starts at `/` — tablet P1-U.4
+    /// evidence), and the binds keep host and guest paths identical, so only
+    /// an absolute path under a bind lands in the requested dest.
+    pub fn init_args(
+        project_dir: &std::path::Path,
+        template: arpia_core::model::ProjectTemplate,
+    ) -> Vec<String> {
         vec![
             "init".to_owned(),
-            name.to_owned(),
+            project_dir.display().to_string(),
             "--template".to_owned(),
             template.as_str().to_owned(),
         ]
@@ -55,11 +62,12 @@ impl UprootScaffoldPort {
 #[async_trait]
 impl ProjectScaffoldPort for UprootScaffoldPort {
     async fn scaffold(&self, request: ScaffoldRequest) -> CoreResult<ScaffoldReport> {
+        let project_dir = request.dest.join(&request.name);
         let output = self
             .exec
             .exec(
                 &self.program,
-                &Self::init_args(&request.name, request.template),
+                &Self::init_args(&project_dir, request.template),
                 Some(&request.dest),
             )
             .await?;
@@ -69,7 +77,6 @@ impl ProjectScaffoldPort for UprootScaffoldPort {
                 stderr: output.stderr,
             });
         }
-        let project_dir = request.dest.join(&request.name);
         let files = crate::infra::layout::guaranteed_paths(&project_dir, request.template);
         for file in &files {
             if !file.is_file() {
