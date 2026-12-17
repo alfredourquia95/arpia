@@ -1,0 +1,29 @@
+[package]
+name = "nsh-app-arpia"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[workspace]
+members = ["core", "engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Dependency rule (inward): app -> engine -> core. arpia-core never depends on
+# NSH; arpia-engine never depends on NSH either (PLAN.md §2, §4).
+
+[dependencies]
+nsh-core = "0.9.0"
+nsh-base = "0.9.0"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["svg", "net"] }

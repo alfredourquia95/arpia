@@ -1,0 +1,14 @@
+[package]
+name = "arpia-core"
+description = "Arpía domain: models, DomainEvent, ports. Pure Rust: no NSH, no Android, no IO."
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+# The single deviation from "zero deps": async-trait keeps the ports
+# object-safe (Arc<dyn Port>) without nightly. No runtime, no IO here.
+async-trait = "0.1"
+
+[dev-dependencies]
+insta = "1"

@@ -1,0 +1,18 @@
+[package]
+name = "arpia-engine"
+description = "Arpía services and adapters (host, fake, uProot). No NSH: the engine feeds any UI."
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "arpia-dev"
+path = "src/bin/arpia-dev.rs"
+
+[dependencies]
+arpia-core = { path = "../core" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["process", "rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
