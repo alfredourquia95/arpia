@@ -115,8 +115,13 @@ impl UprootExecPort {
     }
 
     /// The full uProot argv for one execution (public for tests): the binary,
-    /// `-r <rootfs>`, the binds, the `-0 --` separator and the guest command.
-    fn argv(&self, bin: &Path, program: &str, args: &[String]) -> Vec<String> {
+    /// `-r <rootfs>`, the binds, `--workdir=<cwd>` when a guest working
+    /// directory is requested, the `-0 --` separator and the guest command.
+    ///
+    /// uProot does NOT inherit the host cwd into the guest (tablet P1-U.4
+    /// evidence: the child starts at `/` regardless of the host process's
+    /// cwd), so the guest cwd must be passed explicitly with `--workdir`.
+    fn argv(&self, bin: &Path, program: &str, args: &[String], cwd: Option<&Path>) -> Vec<String> {
         let mut argv = vec![
             bin.display().to_string(),
             "-r".to_owned(),
@@ -126,6 +131,9 @@ impl UprootExecPort {
             let guest = bind.guest.as_ref().unwrap_or(&bind.host);
             argv.push("-b".to_owned());
             argv.push(format!("{}:{}", bind.host.display(), guest.display()));
+        }
+        if let Some(cwd) = cwd {
+            argv.push(format!("--workdir={}", cwd.display()));
         }
         argv.push("-0".to_owned());
         argv.push("--".to_owned());
@@ -151,7 +159,7 @@ impl UprootExecPort {
         if !self.is_ready() {
             return Err(CoreError::ContainerNotReady);
         }
-        let argv = self.argv(&bin, program, args);
+        let argv = self.argv(&bin, program, args, cwd);
         let mut command = std::process::Command::new(&argv[0]);
         command.args(&argv[1..]);
         if let Some(cwd) = cwd {
@@ -180,7 +188,7 @@ impl ExecPort for UprootExecPort {
         if !self.is_ready() {
             return Err(CoreError::ContainerNotReady);
         }
-        let argv = self.argv(&bin, program, args);
+        let argv = self.argv(&bin, program, args, cwd);
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
         if let Some(cwd) = cwd {
@@ -265,6 +273,7 @@ mod tests {
             Path::new("/w/bin/uproot"),
             "nsh",
             &["init".to_owned(), "mi-app".to_owned()],
+            Some(Path::new("/sdcard/projects")),
         );
         assert_eq!(
             argv,
@@ -276,6 +285,9 @@ mod tests {
                 "/sdcard/projects:/sdcard/projects".to_owned(),
                 "-b".to_owned(),
                 "/data/local/tmp:/tmp".to_owned(),
+                // uProot does not inherit the host cwd: the guest working
+                // directory must be explicit or the child starts at `/`.
+                "--workdir=/sdcard/projects".to_owned(),
                 "-0".to_owned(),
                 "--".to_owned(),
                 "nsh".to_owned(),
@@ -283,6 +295,9 @@ mod tests {
                 "mi-app".to_owned(),
             ]
         );
+        // Without a cwd request there is no --workdir flag.
+        let argv = port.argv(Path::new("/w/bin/uproot"), "/bin/sh", &[], None);
+        assert!(!argv.iter().any(|arg| arg.starts_with("--workdir")));
     }
 
     #[tokio::test]
