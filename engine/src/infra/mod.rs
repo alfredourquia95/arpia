@@ -1,8 +1,9 @@
 //! Adapters implementing [`arpia_core::ports`]: the host process, the
-//! fakes (contract reference) and the uProot scaffold (Fase 2 adds the
-//! real uProot exec; the embedded-binary pattern follows qrush-ide
-//! `qrush-infra-container`).
+//! fakes (contract reference), the on-demand Ubuntu rootfs bootstrap and
+//! the uProot scaffold (the real uProot exec lands in P1-U.2; the
+//! embedded-binary pattern follows qrush-ide `qrush-infra-container`).
 
+pub mod distro;
 pub mod fake;
 pub mod layout;
 pub mod process;

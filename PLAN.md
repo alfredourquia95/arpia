@@ -241,7 +241,7 @@ Decisión: **sin Alpine embebido**. Solo Ubuntu Base 24.04.5 descargado under-de
 (URLs y SHA-256 publicados, mismo patrón que `qrush-infra-distro`). El binario
 `uproot` (590 KB, estático) sí se embebe como asset del engine.
 
-- [ ] P1-U.1 Portar `ensure_ubuntu_rootfs` a `engine/src/infra/`: descarga con
+- [x] P1-U.1 Portar `ensure_ubuntu_rootfs` a `engine/src/infra/`: descarga con
   progreso, verificación SHA-256, extracción con hardlinks, marker de listo.
   *Chequeo local:* el download+hash+extract ya está probado a mano (spike
   2026-12-17: tarball OK, hash `a91d5a...` verificado, rootfs extraído); el

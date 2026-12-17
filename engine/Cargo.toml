@@ -13,6 +13,12 @@ path = "src/bin/arpia-dev.rs"
 arpia-core = { path = "../core" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["process", "rt-multi-thread", "macros"] }
+# On-demand Ubuntu Base bootstrap (infra::distro, PLAN.md §10 P1-U.1):
+# pure-Rust download (rustls, no OpenSSL), hashing and tar extraction.
+flate2 = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 tempfile = "3"
