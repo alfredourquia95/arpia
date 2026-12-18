@@ -183,63 +183,55 @@ pub fn probe(log: &SpikeLog) {
     if project.exists() {
         let _ = std::fs::remove_dir_all(&project);
     }
-    // Attempt A: absolute DIR (the binds keep host and guest paths
-    // identical). Attempt B: relative DIR with the guest cwd set by
-    // `--workdir` — the shape run 1 proved works (it created /spike-app
-    // from a cwd of `/`). Each attempt runs `-v` so the log carries
-    // nsh's own trace, and every ✗ keeps the verbatim tail.
-    let attempts = [
-        ("A absoluto", project.display().to_string()),
-        ("B relativo", "spike-app".to_owned()),
+    // The device-proven shape (tablet P1-U.4, 2026-12-17): bare relative
+    // name + the guest cwd set by `--workdir=<projects>` (uProot does not
+    // inherit the host cwd — the child starts at `/`). An absolute DIR was
+    // tried on device and fails with a bare io ENOENT. `-v` carries nsh's
+    // own trace, and every ✗ keeps the verbatim tail.
+    let args = [
+        "init".to_owned(),
+        "spike-app".to_owned(),
+        "--template".to_owned(),
+        "rust".to_owned(),
+        "-v".to_owned(),
     ];
-    for (label, dir) in attempts {
-        let args = [
-            "init".to_owned(),
-            dir,
-            "--template".to_owned(),
-            "rust".to_owned(),
-            "-v".to_owned(),
-        ];
-        match port.exec_blocking(
-            &nsh_bin(&toolchain).display().to_string(),
-            &args,
-            Some(&projects),
-        ) {
-            Ok(out) if out.code == Some(0) => {
-                let report = tail(out.stdout.trim(), 300);
-                if !report.is_empty() {
-                    log.push(format!("nsh [{label}]: {report}"));
-                }
-                let mut missing = None;
-                for required in ["nsh.json", "Cargo.toml", "src/lib.rs"] {
-                    if !project.join(required).is_file() {
-                        missing = Some(required.to_owned());
-                        break;
-                    }
-                }
-                match missing {
-                    None => {
-                        log.push(format!("✓ proyecto creado en {}", project.display()));
-                        log.push(
-                            "✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot"
-                                .to_string(),
-                        );
-                        break;
-                    }
-                    Some(file) => log.push(format!(
-                        "✗ intento {label}: exit 0 pero falta {}",
-                        project.join(file).display()
-                    )),
+    match port.exec_blocking(
+        &nsh_bin(&toolchain).display().to_string(),
+        &args,
+        Some(&projects),
+    ) {
+        Ok(out) if out.code == Some(0) => {
+            let report = tail(out.stdout.trim(), 300);
+            if !report.is_empty() {
+                log.push(format!("nsh: {report}"));
+            }
+            let mut missing = None;
+            for required in ["nsh.json", "Cargo.toml", "src/lib.rs"] {
+                if !project.join(required).is_file() {
+                    missing = Some(required.to_owned());
+                    break;
                 }
             }
-            Ok(out) => log.push(format!(
-                "✗ intento {label}: code={:?} stderr={} stdout={}",
-                out.code,
-                tail(out.stderr.trim(), 300),
-                tail(out.stdout.trim(), 300)
-            )),
-            Err(error) => log.push(format!("✗ intento {label}: {error}")),
+            match missing {
+                None => {
+                    log.push(format!("✓ proyecto creado en {}", project.display()));
+                    log.push(
+                        "✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot".to_string(),
+                    );
+                }
+                Some(file) => log.push(format!(
+                    "✗ exit 0 pero falta {}",
+                    project.join(file).display()
+                )),
+            }
         }
+        Ok(out) => log.push(format!(
+            "✗ nsh init code={:?} stderr={} stdout={}",
+            out.code,
+            tail(out.stderr.trim(), 300),
+            tail(out.stdout.trim(), 300)
+        )),
+        Err(error) => log.push(format!("✗ nsh init: {error}")),
     }
 }
 
