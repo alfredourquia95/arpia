@@ -9,5 +9,6 @@ pub mod fake;
 pub mod fetch;
 pub mod layout;
 pub mod process;
+pub mod pty;
 pub mod toolchain;
 pub mod uproot;
