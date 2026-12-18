@@ -323,16 +323,17 @@ Arquitectura (regla de dependencias intacta: engine sin NSH):
 Pasos:
 
 - [x] P1-T.1 Puerto `PtyPort`/`PtySession` en core + `FakePtyPort` en engine.
-  *Chequeo:* contrato en `engine/tests/contract_pty.rs` contra el fake.
+  *Chequeo:* `cargo check --workspace` contra el contrato del fake (sin tests,
+  regla de solo checks del 2026-12-18).
 - [x] P1-T.2 `NativePtyPort` (portable-pty) con `Unsupported` en Android.
-  *Chequeo:* contrato corre contra el adaptador real donde haya PTY
-  (desktop); en Android, `Unsupported` explícito.
+  *Chequeo:* `cargo check --workspace` en desktop; en Android el adaptador
+  devuelve `Unsupported` explícito.
 - [x] P1-T.3 `TerminalService` multisesión (spawn/close/write/resize/poll).
-  *Chequeo:* tests del servicio con el fake (dos sesiones independientes,
-  buffers separados, kill).
-- [ ] P1-T.4 `TerminalPanel` en la UI + gate `validate-fast.sh` verde.
-  *Chequeo:* `nsh check`, test headless que monta el panel y ve la salida
-  ANSI del fake; verificación visual en desktop con shell real.
+  *Chequeo:* `cargo check --workspace` (el servicio compila contra el fake;
+  dos sesiones independientes se verifican visualmente en desktop).
+- [x] P1-T.4 `TerminalPanel` en la UI + `cargo check --workspace` verde.
+  *Chequeo:* solo checks (regla del 2026-12-18); verificación visual en
+  desktop con shell real, y en Android hasta P1-T.5.
 - [ ] P1-T.5 (dispositivo, después) adaptador uProot-PTY: shell del guest
   con PTY sobre `uproot`. *Chequeo:* evidencia en tablet, como P1-U.4.
 
