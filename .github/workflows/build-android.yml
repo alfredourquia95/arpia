@@ -31,11 +31,28 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
           workspaces: .nsh/rust -> target
+      - uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/sccache
+          key: sccache-bin-v0.10.0-${{ runner.os }}-${{ runner.arch }}
       - name: Install sccache
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-x86_64-unknown-linux-musl.tar.gz \
-            | tar -xz --strip-components=1 -C "$HOME/.local/bin" --wildcards '*/sccache'
+          if [ ! -x "$HOME/.local/bin/sccache" ]; then
+            archive="$(mktemp)"
+            trap 'rm -f "$archive"' EXIT
+            curl --retry 5 --retry-delay 5 --retry-all-errors \
+              --connect-timeout 30 --max-time 300 \
+              --fail --location \
+              --output "$archive" \
+              https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-x86_64-unknown-linux-musl.tar.gz
+            tar -tzf "$archive" >/dev/null
+            tar -xzf "$archive" --strip-components=1 -C "$HOME/.local/bin" --wildcards '*/sccache'
+            rm -f "$archive"
+            trap - EXIT
+          fi
+          chmod +x "$HOME/.local/bin/sccache"
+          "$HOME/.local/bin/sccache" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
