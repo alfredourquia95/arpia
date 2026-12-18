@@ -1,0 +1,297 @@
+//! Environment lifecycle: the on-demand bootstrap and the device proof.
+//!
+//! Pure logic, no NSH (PLAN.md §2): every step reports through a callback
+//! the caller supplies, so any UI (or the headless CLI and the tests) can
+//! drive the same service and render the lines its own way.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arpia_core::error::CoreResult;
+
+use crate::infra::container::{BindMount, UprootExecPort};
+use crate::infra::distro::{UbuntuArch, ensure_ubuntu_rootfs};
+use crate::infra::toolchain::{NshCliArch, ensure_nsh_toolchain, nsh_bin};
+
+/// The app's private work dir. On Android this must be internal storage
+/// (exec from the sdcard is blocked) and NSH does not expose `filesDir`
+/// publicly, so the well-known package path is used — the same resolution
+/// qrush-ide proved writable on the tablet.
+pub fn work_dir() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        const PKG: &str = "com.example.arpia";
+        for candidate in [format!("/data/data/{PKG}"), format!("/data/user/0/{PKG}")] {
+            let dir = PathBuf::from(candidate);
+            if dir.exists() {
+                return dir.join("arpia-env");
+            }
+        }
+        PathBuf::from(format!("/data/data/{PKG}/arpia-env"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::temp_dir().join("arpia-env")
+    }
+}
+
+/// Drives the environment lifecycle over a work dir: step 1 prepares it
+/// (Ubuntu Base + NSH CLI on demand), step 2 proves it works (glibc shell
+/// and a real `nsh init` inside the guest). Both steps report every line
+/// through `report` and never fail loudly: each failure is one report line.
+pub struct EnvService {
+    dir: PathBuf,
+}
+
+impl EnvService {
+    /// Binds the service to a work dir; use [`work_dir`] for the app's own.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Step 1 — on-demand Ubuntu Base + NSH CLI under the work dir.
+    /// Idempotent: a prepared environment returns through the fast paths
+    /// without network.
+    pub fn prepare(&self, report: &impl Fn(String)) {
+        let dir = &self.dir;
+        report(format!("trabajo: {}", dir.display()));
+        let result = (|| -> CoreResult<()> {
+            let rootfs = ensure_ubuntu_rootfs(
+                dir.join("ubuntu"),
+                UbuntuArch::current()?,
+                progress_reporter(report),
+            )?;
+            report(format!("ubuntu listo: {}", rootfs.display()));
+            let toolchain =
+                ensure_nsh_toolchain(dir, NshCliArch::current()?, progress_reporter(report))?;
+            report(format!("nsh listo: {}", nsh_bin(&toolchain).display()));
+            Ok(())
+        })();
+        match result {
+            Ok(()) => report("✓ entorno preparado".to_string()),
+            Err(error) => report(format!("✗ fallo al preparar: {error}")),
+        }
+    }
+
+    /// Step 2 — the device proof (P1-U.4): glibc shell and `nsh init`
+    /// inside the guest. Needs [`Self::prepare`] first; reports every
+    /// failure verbatim.
+    pub fn probe(&self, report: &impl Fn(String)) {
+        let dir = &self.dir;
+        let rootfs = dir.join("ubuntu");
+        let toolchain = dir.join("nsh");
+        let projects = dir.join("projects");
+        if let Err(error) = std::fs::create_dir_all(&projects) {
+            report(format!(
+                "✗ no se puede crear {}: {error}",
+                projects.display()
+            ));
+            return;
+        }
+        // Binds keep host and guest paths identical, so the absolute nsh
+        // path and the cwd the scaffold passes mean the same thing on both
+        // sides.
+        let port = UprootExecPort::new(dir, &rootfs)
+            .with_bind(BindMount {
+                host: dir.clone(),
+                guest: None,
+            })
+            .with_bind(BindMount {
+                host: projects.clone(),
+                guest: None,
+            });
+
+        report("probar: /bin/sh del guest (glibc)…".to_string());
+        match port.exec_blocking(
+            "/bin/sh",
+            &["-c".to_owned(), "cat /etc/os-release | head -1".to_owned()],
+            None,
+        ) {
+            Ok(out) if out.code == Some(0) => {
+                report(format!("✓ guest glibc: {}", out.stdout.trim()))
+            }
+            Ok(out) => report(format!(
+                "✗ guest shell code={:?} stderr={}",
+                out.code,
+                out.stderr.trim()
+            )),
+            Err(error) => report(format!("✗ guest shell: {error}")),
+        }
+
+        // Guest diagnostics: what `nsh` sees inside — cwd, current_exe (via
+        // /proc/self/exe), /proc, the projects bind and the guest
+        // environment. Tablet P1-U.4 evidence gathering: the absolute-Dir
+        // `nsh init` failed with a bare io ENOENT and the report must say
+        // what was missing.
+        report("diagnóstico del guest…".to_string());
+        let diag = format!(
+            "echo \"cwd=$(pwd)\"; \
+             echo \"exe=$(readlink /proc/self/exe 2>&1)\"; \
+             echo \"proc=$(ls /proc 2>/dev/null | wc -l) entradas\"; \
+             echo \"projects:\"; ls -la {} 2>&1 | head -4; \
+             env | sort | head -6",
+            projects.display()
+        );
+        match port.exec_blocking("/bin/sh", &["-c".to_owned(), diag], None) {
+            Ok(out) => {
+                for line in out.stdout.lines().take(14) {
+                    report(format!("  {line}"));
+                }
+                if out.code != Some(0) {
+                    report(format!(
+                        "  (diag code={:?} stderr={})",
+                        out.code,
+                        tail(out.stderr.trim(), 160)
+                    ));
+                }
+            }
+            Err(error) => report(format!("  ✗ diag: {error}")),
+        }
+
+        report("probar: nsh init spike-app dentro del guest…".to_string());
+        let project = projects.join("spike-app");
+        // A previous run under the old (relative-Dir) contract scaffolded
+        // into the rootfs at `/spike-app`; clean the orphan so storage and
+        // evidence stay honest, and make the probe idempotent for retesting.
+        let orphan = rootfs.join("spike-app");
+        if orphan.exists() {
+            match std::fs::remove_dir_all(&orphan) {
+                Ok(()) => report(format!("limpio huérfano del rootfs: {}", orphan.display())),
+                Err(error) => report(format!("✗ no puedo limpiar {}: {error}", orphan.display())),
+            }
+        }
+        if project.exists() {
+            let _ = std::fs::remove_dir_all(&project);
+        }
+        // The device-proven shape (tablet P1-U.4, 2026-12-17): bare relative
+        // name + the guest cwd set by `--workdir=<projects>` (uProot does not
+        // inherit the host cwd — the child starts at `/`). An absolute DIR was
+        // tried on device and fails with a bare io ENOENT. `-v` carries nsh's
+        // own trace, and every ✗ keeps the verbatim tail.
+        let args = [
+            "init".to_owned(),
+            "spike-app".to_owned(),
+            "--template".to_owned(),
+            "rust".to_owned(),
+            "-v".to_owned(),
+        ];
+        match port.exec_blocking(
+            &nsh_bin(&toolchain).display().to_string(),
+            &args,
+            Some(&projects),
+        ) {
+            Ok(out) if out.code == Some(0) => {
+                let output = tail(out.stdout.trim(), 300);
+                if !output.is_empty() {
+                    report(format!("nsh: {output}"));
+                }
+                let missing = crate::infra::layout::guaranteed_files(
+                    arpia_core::model::ProjectTemplate::Rust,
+                )
+                .iter()
+                .find(|required| !project.join(required).is_file());
+                match missing {
+                    None => {
+                        report(format!("✓ proyecto creado en {}", project.display()));
+                        report(
+                            "✓✓ entorno confirmado: Ubuntu + nsh viven dentro de uProot"
+                                .to_string(),
+                        );
+                    }
+                    Some(file) => report(format!(
+                        "✗ exit 0 pero falta {}",
+                        project.join(file).display()
+                    )),
+                }
+            }
+            Ok(out) => report(format!(
+                "✗ nsh init code={:?} stderr={} stdout={}",
+                out.code,
+                tail(out.stderr.trim(), 300),
+                tail(out.stdout.trim(), 300)
+            )),
+            Err(error) => report(format!("✗ nsh init: {error}")),
+        }
+    }
+}
+
+/// The last `max` characters of `text` — enough of a guest report to be
+/// evidence without overflowing a capped log.
+fn tail(text: &str, max: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// A progress callback that reports in 5% steps (the download UI would
+/// subscribe to the same numbers later; PLAN.md §10 P1.1).
+fn progress_reporter(report: &impl Fn(String)) -> impl Fn(u64, Option<u64>) + '_ {
+    let last_percent = AtomicU64::new(0);
+    move |bytes: u64, total: Option<u64>| match total.filter(|t| *t > 0) {
+        Some(total) => {
+            let percent = bytes * 20 / total; // 20 steps of 5%
+            if percent > last_percent.load(Ordering::Relaxed) {
+                last_percent.store(percent, Ordering::Relaxed);
+                report(format!(
+                    "  …{}% ({} de {} bytes)",
+                    percent * 5,
+                    bytes,
+                    total
+                ));
+            }
+        }
+        // No Content-Length: stay quiet between megabytes, never per chunk.
+        None => {
+            if bytes / (5 * 1024 * 1024) > last_percent.load(Ordering::Relaxed) {
+                last_percent.store(bytes / (5 * 1024 * 1024), Ordering::Relaxed);
+                report(format!("  …{} bytes", bytes));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn tail_keeps_the_last_max_chars() {
+        assert_eq!(tail("abcdef", 3), "def");
+        assert_eq!(tail("ab", 5), "ab");
+        assert_eq!(tail("", 5), "");
+    }
+
+    #[test]
+    fn progress_reporter_reports_in_five_percent_steps() {
+        let lines = Mutex::new(Vec::new());
+        let collect = |line: String| lines.lock().unwrap().push(line);
+        let reporter = progress_reporter(&collect);
+        reporter(4, Some(100)); // percent=0 — nothing crossed yet, quiet
+        reporter(6, Some(100)); // percent=1 — first step, reports "5%"
+        reporter(6, Some(100)); // same step, quiet
+        reporter(15, Some(100)); // percent=3 — new step, reports "15%"
+        reporter(15, Some(100)); // same step, quiet
+        drop(reporter);
+        let seen = lines.into_inner().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("5%"));
+        assert!(seen[1].contains("15%"));
+    }
+
+    #[test]
+    fn progress_reporter_without_total_stays_quiet_under_a_megabyte() {
+        let lines = Mutex::new(Vec::new());
+        let collect = |line: String| lines.lock().unwrap().push(line);
+        let reporter = progress_reporter(&collect);
+        reporter(1024, None); // under 5 MB — quiet
+        reporter(6 * 1024 * 1024, None); // past 5 MB — one report
+        reporter(6 * 1024 * 1024 + 10, None); // same block — quiet
+        drop(reporter);
+        assert_eq!(lines.into_inner().unwrap().len(), 1);
+    }
+}
