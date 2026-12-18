@@ -42,17 +42,15 @@ impl UprootScaffoldPort {
     }
 
     /// The argv `nsh init` receives (public for the contract suites). DIR is
-    /// the **absolute** project path, never a bare name: uProot does not map
-    /// the host cwd into the guest (the guest starts at `/` — tablet P1-U.4
-    /// evidence), and the binds keep host and guest paths identical, so only
-    /// an absolute path under a bind lands in the requested dest.
-    pub fn init_args(
-        project_dir: &std::path::Path,
-        template: arpia_core::model::ProjectTemplate,
-    ) -> Vec<String> {
+    /// the **bare project name**; the dest goes as the exec `cwd`, which the
+    /// uProot adapter turns into `--workdir=<dest>` (uProot does not inherit
+    /// the host cwd — the guest child starts at `/`). Device-proven shape
+    /// (tablet P1-U.4, 2026-12-17): a relative name + workdir scaffolds into
+    /// the dest; an absolute DIR failed on device with a bare io ENOENT.
+    pub fn init_args(name: &str, template: arpia_core::model::ProjectTemplate) -> Vec<String> {
         vec![
             "init".to_owned(),
-            project_dir.display().to_string(),
+            name.to_owned(),
             "--template".to_owned(),
             template.as_str().to_owned(),
         ]
@@ -67,7 +65,7 @@ impl ProjectScaffoldPort for UprootScaffoldPort {
             .exec
             .exec(
                 &self.program,
-                &Self::init_args(&project_dir, request.template),
+                &Self::init_args(&request.name, request.template),
                 Some(&request.dest),
             )
             .await?;
