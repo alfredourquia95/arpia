@@ -291,6 +291,51 @@ local contra stubs/fakes; la única afirmación que exige la tablet es "glibc +
 `nsh init` corren dentro de uProot en dispositivo", y la evidencia de qrush-ide
 hace casi seguro que sí.
 
+**P1-T — Terminal multisesión (decisión del usuario 2026-12-18: antes que P1.0)**
+
+Primera pieza de Fase 1 por decisión explícita del usuario: un terminal
+**multisesión**, independiente, en su propio componente visual, con el
+elemento `Terminal` de `nsh/base` (verificado en la fuente del crate resuelto
+0.9.0: `src/term/mod.rs`, feature `term` por defecto). El componente NO
+arranca programas: la app le conecta una fuente de bytes (`write_bytes` /
+`on_data` / `on_resize`), igual que el ejemplo de nsh.dev.
+
+Arquitectura (regla de dependencias intacta: engine sin NSH):
+
+- **core**: puerto `PtyPort` + `PtySession` (spawn, write_input, resize,
+  is_alive, kill) — el contrato que todo adaptador cumple.
+- **engine**:
+  - `infra::pty::NativePtyPort` — PTY del host vía `portable-pty` (desktops;
+    `UnixPtySystem` / ConPTY). En Android devuelve `Unsupported` hasta que el
+    adaptador uProot-PTY se pruebe en dispositivo (mismo patrón que el spike).
+  - `infra::fake::FakePtyPort` — referencia de contrato: salida determinista
+    con ANSI de colores + eco de la entrada (así los headless ven "sintaxis de
+    colores" sin shell real).
+  - `services::terminal::TerminalService` — N sesiones vivas; buffer de
+    salida versionado por sesión (patrón producer/drainer de `SpikeLog`),
+    tope por sesión, `poll(id, version)` para el drainer de la UI.
+- **UI (`src/`)**: `TerminalPanel` — componente visual independiente:
+  barra de pestañas (una por sesión + botón nueva), `Terminal` de la sesión
+  activa con `component_ref`, drainer que proyecta bytes→`write_bytes`,
+  `on_data`→`service.write`, `on_resize`→`service.resize`. Colores solo por
+  tokens de tema; sin hex.
+
+Pasos:
+
+- [x] P1-T.1 Puerto `PtyPort`/`PtySession` en core + `FakePtyPort` en engine.
+  *Chequeo:* contrato en `engine/tests/contract_pty.rs` contra el fake.
+- [x] P1-T.2 `NativePtyPort` (portable-pty) con `Unsupported` en Android.
+  *Chequeo:* contrato corre contra el adaptador real donde haya PTY
+  (desktop); en Android, `Unsupported` explícito.
+- [x] P1-T.3 `TerminalService` multisesión (spawn/close/write/resize/poll).
+  *Chequeo:* tests del servicio con el fake (dos sesiones independientes,
+  buffers separados, kill).
+- [ ] P1-T.4 `TerminalPanel` en la UI + gate `validate-fast.sh` verde.
+  *Chequeo:* `nsh check`, test headless que monta el panel y ve la salida
+  ANSI del fake; verificación visual en desktop con shell real.
+- [ ] P1-T.5 (dispositivo, después) adaptador uProot-PTY: shell del guest
+  con PTY sobre `uproot`. *Chequeo:* evidencia en tablet, como P1-U.4.
+
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 
 - [ ] P1.0.1 `theme.json`: roles semánticos light/dark (background, foreground,
