@@ -100,75 +100,90 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
         .bg(move || theme().background)
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .p_2()
+                .flex_col()
                 .bg(move || theme().card)
-                .children(
-                    sessions
-                        .get()
-                        .iter()
-                        .map(|session| {
-                            let is_active = active.get() == Some(session.id);
-                            let tab_active = active;
-                            let tab_id = session.id;
-                            button()
-                                .test_id(&format!("tab-{}", session.id.get()))
-                                .accessibility_label(format!("Sesión {}", session.name))
-                                .h(px(32.0))
-                                .px_2()
-                                .rounded_md()
-                                .bg(move || {
-                                    if is_active {
-                                        theme().primary
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .on_press(move || tab_active.set(Some(tab_id)))
-                                .child(
-                                    text(session.name.clone())
-                                        .text_size(px(12.0))
-                                        .text_color(move || {
-                                            if is_active {
-                                                theme().primary_foreground
-                                            } else {
-                                                theme().foreground
-                                            }
-                                        }),
-                                )
-                                .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .child({
-                    let hub_new = hub.clone();
-                    let active_new = active;
-                    let error_new = error;
-                    button()
-                        .test_id("new-session")
-                        .accessibility_label("Nueva sesión")
-                        .h(px(32.0))
-                        .px_2()
-                        .rounded_md()
-                        .bg(move || theme().muted)
-                        .on_press(move || match hub_new.service().spawn(None) {
-                            Ok(id) => {
-                                error_new.set(SharedString::from(""));
-                                active_new.set(Some(id));
-                            }
-                            Err(e) => error_new.set(SharedString::from(format!("{e}"))),
-                        })
+                // The tab row scrolls sideways on narrow screens (a phone
+                // or a tablet with many sessions) instead of crushing the
+                // buttons; the error line sits below it, outside the scroll.
+                .child(
+                    scroll()
+                        .horizontal()
+                        .scrollbar(false)
                         .child(
-                            text("Nueva sesión")
-                                .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
-                        )
-                })
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .children(
+                                    sessions
+                                        .get()
+                                        .iter()
+                                        .map(|session| {
+                                            let is_active = active.get() == Some(session.id);
+                                            let tab_active = active;
+                                            let tab_id = session.id;
+                                            button()
+                                                .test_id(&format!("tab-{}", session.id.get()))
+                                                .accessibility_label(format!("Sesión {}", session.name))
+                                                .h(px(32.0))
+                                                .px_2()
+                                                .rounded_md()
+                                                .bg(move || {
+                                                    if is_active {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().muted
+                                                    }
+                                                })
+                                                .on_press(move || tab_active.set(Some(tab_id)))
+                                                .child(
+                                                    text(session.name.clone())
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || {
+                                                            if is_active {
+                                                                theme().primary_foreground
+                                                            } else {
+                                                                theme().foreground
+                                                            }
+                                                        }),
+                                                )
+                                                .into_element()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                                .child({
+                                    let hub_new = hub.clone();
+                                    let active_new = active;
+                                    let error_new = error;
+                                    button()
+                                        .test_id("new-session")
+                                        .accessibility_label("Nueva sesión")
+                                        .h(px(32.0))
+                                        .px_2()
+                                        .rounded_md()
+                                        .bg(move || theme().muted)
+                                        .on_press(move || match hub_new.service().spawn(None) {
+                                            Ok(id) => {
+                                                error_new.set(SharedString::from(""));
+                                                active_new.set(Some(id));
+                                            }
+                                            Err(e) => error_new.set(SharedString::from(format!("{e}"))),
+                                        })
+                                        .child(
+                                            text("Nueva sesión")
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().foreground),
+                                        )
+                                }),
+                        ),
+                )
                 .child(
                     text(move || error_text.get())
                         .text_size(px(11.0))
+                        .px_2()
+                        .pb_1()
                         .text_color(move || theme().destructive),
                 ),
         )
