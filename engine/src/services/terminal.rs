@@ -87,7 +87,10 @@ impl OutputBuffer {
             Ok(state) => {
                 let from = since.max(state.start);
                 let offset = (from - state.start) as usize;
-                (state.version, state.bytes.iter().skip(offset).copied().collect())
+                (
+                    state.version,
+                    state.bytes.iter().skip(offset).copied().collect(),
+                )
             }
             Err(_) => (0, Vec::new()),
         }
@@ -160,7 +163,10 @@ impl TerminalService {
         };
         let out = Arc::new(OutputBuffer::new());
         let sink = out.clone();
-        let child = Arc::new(Mutex::new(self.pty.spawn(&request, Arc::new(move |bytes| sink.push(&bytes)))?));
+        let child = Arc::new(Mutex::new(
+            self.pty
+                .spawn(&request, Arc::new(move |bytes| sink.push(&bytes)))?,
+        ));
         let name = name
             .map(str::to_string)
             .unwrap_or_else(|| format!("sesión {}", id.get()));
@@ -251,13 +257,19 @@ impl TerminalService {
 }
 
 /// The shell new sessions start with: `$SHELL` when set, `/bin/sh` otherwise
-/// (Windows gets `cmd`).
+/// (Windows gets `cmd`). On Android the program is a **guest** path: the
+/// uProot PTY adapter (P1-T.5) execs it inside the Ubuntu rootfs, so
+/// interactive bash is the default there.
 fn default_shell() -> (String, Vec<String>) {
+    #[cfg(target_os = "android")]
+    {
+        (String::from("/bin/bash"), vec!["-i".to_owned()])
+    }
     #[cfg(windows)]
     {
         (String::from("cmd"), Vec::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         (shell, Vec::new())

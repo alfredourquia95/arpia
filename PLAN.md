@@ -334,8 +334,13 @@ Pasos:
 - [x] P1-T.4 `TerminalPanel` en la UI + `cargo check --workspace` verde.
   *Chequeo:* solo checks (regla del 2026-12-18); verificación visual en
   desktop con shell real, y en Android hasta P1-T.5.
-- [ ] P1-T.5 (dispositivo, después) adaptador uProot-PTY: shell del guest
-  con PTY sobre `uproot`. *Chequeo:* evidencia en tablet, como P1-U.4.
+- [ ] P1-T.5 (dispositivo) adaptador uProot-PTY: shell del guest con PTY sobre
+  `uproot`. *Implementado 2026-12-18:* `infra::pty::uproot::UprootPtyPort` —
+  PTY Unix98 manual (`posix_openpt`+`grantpt`+`unlockpt`+`TIOCGPTN`; bionic no
+  exporta `openpty`) + `setsid`/`TIOCSCTTY` en `pre_exec`; sesión por defecto
+  `/bin/bash -i` del guest. *Chequeo:* `cargo check` host y
+  `--target aarch64-linux-android` verdes; **falta evidencia en tablet** (como
+  P1-U.4): sesión viva, eco, colores, resize y `kill`.
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 

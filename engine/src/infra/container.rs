@@ -114,14 +114,21 @@ impl UprootExecPort {
         }
     }
 
-    /// The full uProot argv for one execution (public for tests): the binary,
-    /// `-r <rootfs>`, the binds, `--workdir=<cwd>` when a guest working
-    /// directory is requested, the `-0 --` separator and the guest command.
+    /// The full uProot argv for one execution (public for tests and the
+    /// PTY adapter): the binary, `-r <rootfs>`, the binds,
+    /// `--workdir=<cwd>` when a guest working directory is requested, the
+    /// `-0 --` separator and the guest command.
     ///
     /// uProot does NOT inherit the host cwd into the guest (tablet P1-U.4
     /// evidence: the child starts at `/` regardless of the host process's
     /// cwd), so the guest cwd must be passed explicitly with `--workdir`.
-    fn argv(&self, bin: &Path, program: &str, args: &[String], cwd: Option<&Path>) -> Vec<String> {
+    pub fn argv(
+        &self,
+        bin: &Path,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Vec<String> {
         let mut argv = vec![
             bin.display().to_string(),
             "-r".to_owned(),

@@ -22,9 +22,13 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 # Real PTY sessions for the terminal (P1-T). Android is excluded: bionic has
 # no openpty, so portable-pty does not compile there; on Android the engine
-# stubs NativePtyPort as Unsupported until the uProot PTY is proven (P1-T.5).
+# opens the Unix98 PTY manually and runs guests through uProot (infra::pty,
+# P1-T.5), which needs raw libc calls instead.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.9"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

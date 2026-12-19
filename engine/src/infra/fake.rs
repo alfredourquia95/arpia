@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use arpia_core::error::{CoreError, CoreResult};
 use arpia_core::model::ProjectSummary;
-use arpia_core::ports::{PtyPort, PtyRequest, PtySession, ProjectScaffoldPort, ScaffoldReport, ScaffoldRequest};
+use arpia_core::ports::{
+    ProjectScaffoldPort, PtyPort, PtyRequest, PtySession, ScaffoldReport, ScaffoldRequest,
+};
 
 /// A scaffold that creates the guaranteed files directly. Records every
 /// request so tests can assert on the calls.
@@ -83,7 +85,6 @@ impl FakePtyPort {
     pub fn resizes(&self) -> Vec<(u16, u16)> {
         self.resizes.lock().expect("fake mutex").clone()
     }
-
 }
 
 impl PtyPort for FakePtyPort {
@@ -106,7 +107,8 @@ impl PtyPort for FakePtyPort {
 /// The fake's deterministic output: green/yellow/cyan/magenta colors so the
 /// emulator's color path is exercised, plus a plain line for text asserts.
 fn fake_banner() -> Vec<u8> {
-    let mut out = b"\x1b[1;32mArpia\x1b[0m \x1b[33mfake\x1b[0m \x1b[36mpty\x1b[0m listo\r\n".to_vec();
+    let mut out =
+        b"\x1b[1;32mArpia\x1b[0m \x1b[33mfake\x1b[0m \x1b[36mpty\x1b[0m listo\r\n".to_vec();
     out.extend_from_slice(b"sesion lista\r\n");
     out
 }

@@ -1,18 +1,21 @@
 //! Native PTY adapter: real terminal sessions via the host's PTY layer.
 //!
-//! Desktops (unix/windows) spawn a real shell behind `portable-pty`; Android
-//! gets an `Unsupported` stub because bionic has no `openpty` — the Android
-//! terminal will arrive through uProot once proven on device (PLAN.md P1-T.5).
+//! Desktops (unix/windows) spawn a real shell behind `portable-pty`. On
+//! Android, where bionic has no `openpty`, [`uproot::UprootPtyPort`] opens
+//! the Unix98 PTY manually (`posix_openpt` + `grantpt` + `unlockpt` +
+//! `TIOCGPTN`) and execs the guest program through uProot with the slave as
+//! its controlling terminal (PLAN.md P1-T.5).
 //!
 //! This module is the only place in the engine that talks to a PTY directly;
-//! everything above it sees `PtyPort`/`PtySession` (core), never `portable-pty`.
+//! everything above it sees `PtyPort`/`PtySession` (core), never `portable-pty`
+//! or libc PTY calls.
 
 use std::sync::Arc;
 
 use arpia_core::ports::{PtyPort, PtyRequest, PtySession};
 
 #[cfg(target_os = "android")]
-use arpia_core::error::{CoreError, CoreResult};
+use arpia_core::error::CoreResult;
 #[cfg(not(target_os = "android"))]
 use arpia_core::error::CoreResult;
 #[cfg(not(target_os = "android"))]
@@ -21,17 +24,271 @@ use imp::NativeSession;
 #[derive(Debug, Default)]
 pub struct NativePtyPort;
 
-/// Android: no host PTY until the uProot PTY adapter is proven (P1-T.5).
+/// Android: sessions run guest programs through uProot over a manually
+/// opened Unix98 PTY (the `Unsupported` stub is gone — P1-T.5).
 #[cfg(target_os = "android")]
 impl PtyPort for NativePtyPort {
     fn spawn(
         &self,
-        _request: &PtyRequest,
-        _on_output: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        request: &PtyRequest,
+        on_output: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
     ) -> CoreResult<Box<dyn PtySession>> {
-        Err(CoreError::Unsupported(
-            "host PTY on Android awaits the uProot PTY adapter (PLAN.md P1-T.5)",
-        ))
+        uproot::UprootPtyPort::default().spawn(request, on_output)
+    }
+}
+
+/// The Android adapter (PLAN.md P1-T.5): every session is a guest program
+/// executed through uProot with its stdio on a real Unix98 PTY.
+///
+/// bionic has no `openpty()`, so the pair is assembled from the pieces the
+/// kernel does export: `posix_openpt` (master), `grantpt`/`unlockpt`, the
+/// slave name via `TIOCGPTN` on the master, and the slave opened by path.
+/// The child gets `setsid` + `TIOCSCTTY` on fd 0 in `pre_exec` — std has
+/// already duplicated the slave onto 0/1/2 by then — so guest shells get a
+/// real controlling terminal (job control, SIGINT), exactly like
+/// `proot-distro` on Termux.
+#[cfg(target_os = "android")]
+mod uproot {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use arpia_core::error::{CoreError, CoreResult};
+    use arpia_core::ports::{PtyPort, PtyRequest, PtySession};
+
+    use crate::infra::container::{BindMount, UprootExecPort};
+    use crate::services::env::work_dir;
+
+    /// PTY adapter over uProot, wired to the app's work dir: same rootfs,
+    /// binds and binary resolution as [`UprootExecPort`], so a prepared
+    /// environment ("Preparar entorno") is all a session needs.
+    pub struct UprootPtyPort {
+        exec: UprootExecPort,
+    }
+
+    impl Default for UprootPtyPort {
+        fn default() -> Self {
+            let dir = work_dir();
+            let projects = dir.join("projects");
+            let exec = UprootExecPort::new(dir.clone(), dir.join("ubuntu"))
+                // Host and guest paths stay identical (the probe's rule), so
+                // `--workdir` and binds mean the same thing on both sides.
+                .with_bind(BindMount {
+                    host: dir.clone(),
+                    guest: None,
+                })
+                .with_bind(BindMount {
+                    host: projects,
+                    guest: None,
+                });
+            Self { exec }
+        }
+    }
+
+    impl PtyPort for UprootPtyPort {
+        fn spawn(
+            &self,
+            request: &PtyRequest,
+            on_output: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        ) -> CoreResult<Box<dyn PtySession>> {
+            let bin = self.exec.ensure_binary()?;
+            if !self.exec.is_ready() {
+                return Err(CoreError::Io(
+                    "el entorno aún no está preparado: pulsa «Preparar entorno» y reintenta".into(),
+                ));
+            }
+            let argv = self.exec.argv(
+                &bin,
+                &request.program,
+                &request.args,
+                request.cwd.as_deref(),
+            );
+            Session::spawn(&argv, request.cols, request.rows, on_output)
+        }
+    }
+
+    /// One live guest session: master fd for input and size, child for kill,
+    /// and a reader thread streaming master output into the caller's callback.
+    struct Session {
+        master: OwnedFd,
+        child: Mutex<Child>,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Session {
+        fn spawn(
+            argv: &[String],
+            cols: u16,
+            rows: u16,
+            on_output: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+        ) -> CoreResult<Box<dyn PtySession>> {
+            let master = open_master(cols, rows)?;
+            let slave_path = slave_name(master.as_raw_fd())?;
+            let slave = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&slave_path)
+                .map_err(|e| CoreError::Io(format!("cannot open {slave_path}: {e}")))?;
+
+            let mut command = Command::new(&argv[0]);
+            command.args(&argv[1..]);
+            // Colors and 256-color escape support, like a real terminal.
+            command.env("TERM", "xterm-256color");
+            command.env("COLORTERM", "truecolor");
+            command.stdin(Stdio::from(dup_fd(&slave)?));
+            command.stdout(Stdio::from(dup_fd(&slave)?));
+            command.stderr(Stdio::from(dup_fd(&slave)?));
+            // A controlling terminal, like a terminal emulator gives it:
+            // shells need it for job control and keyboard signals. std runs
+            // this after duplicating the slave onto fd 0/1/2.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = command
+                .spawn()
+                .map_err(|e| CoreError::Io(format!("cannot spawn uProot: {e}")))?;
+
+            let alive = Arc::new(AtomicBool::new(true));
+            let thread_alive = Arc::clone(&alive);
+            let read_fd = dup_raw(master.as_raw_fd())?;
+            std::thread::Builder::new()
+                .name("arpia-uproot-pty".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n <= 0 {
+                            break;
+                        }
+                        on_output(buf[..n as usize].to_vec());
+                    }
+                    thread_alive.store(false, Ordering::SeqCst);
+                    unsafe { libc::close(read_fd) };
+                })
+                .map_err(|e| CoreError::Io(format!("reader thread: {e}")))?;
+
+            Ok(Box::new(Self {
+                master,
+                child: Mutex::new(child),
+                alive,
+            }))
+        }
+    }
+
+    impl PtySession for Session {
+        fn write_input(&self, data: &[u8]) {
+            let mut offset = 0;
+            while offset < data.len() {
+                let n = unsafe {
+                    libc::write(
+                        self.master.as_raw_fd(),
+                        data[offset..].as_ptr().cast(),
+                        data.len() - offset,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                offset += n as usize;
+            }
+        }
+
+        fn resize(&self, cols: u16, rows: u16) {
+            set_winsize(self.master.as_raw_fd(), cols, rows);
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn kill(&self) {
+            if let Ok(mut child) = self.child.lock() {
+                let _ = child.kill();
+            }
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Opens the master side of a Unix98 PTY pair: `posix_openpt` +
+    /// `grantpt` + `unlockpt` (the pieces bionic does export) and the size
+    /// set before the child starts.
+    fn open_master(cols: u16, rows: u16) -> CoreResult<OwnedFd> {
+        let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if fd < 0 {
+            return Err(CoreError::Io(format!(
+                "posix_openpt: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let master = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
+            return Err(CoreError::Io(format!(
+                "grantpt: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
+            return Err(CoreError::Io(format!(
+                "unlockpt: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        set_winsize(master.as_raw_fd(), cols, rows);
+        Ok(master)
+    }
+
+    /// The slave's device path for a master fd (`/dev/pts/N` via `TIOCGPTN`;
+    /// the libc crate does not export it on android, where `Ioctl` is a
+    /// bare `c_int`, so the number is the `_IOR('T', 0x30, c_uint)` value).
+    const TIOCGPTN: libc::c_int = 0x8004_5430u32 as libc::c_int;
+
+    fn slave_name(master_fd: libc::c_int) -> CoreResult<String> {
+        let mut index: libc::c_uint = 0;
+        if unsafe { libc::ioctl(master_fd, TIOCGPTN, &mut index) } != 0 {
+            return Err(CoreError::Io(format!(
+                "TIOCGPTN: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(format!("/dev/pts/{index}"))
+    }
+
+    fn set_winsize(fd: libc::c_int, cols: u16, rows: u16) {
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &size) };
+    }
+
+    /// A close-on-exec duplicate of `file`'s fd, for the child's stdio.
+    fn dup_fd(file: &File) -> CoreResult<OwnedFd> {
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_raw(file.as_fd().as_raw_fd())?) })
+    }
+
+    fn dup_raw(fd: libc::c_int) -> CoreResult<libc::c_int> {
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(CoreError::Io(format!(
+                "dup fd: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(copy)
     }
 }
 

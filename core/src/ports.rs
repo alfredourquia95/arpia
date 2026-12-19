@@ -86,9 +86,9 @@ pub trait PtySession: Send {
 }
 
 /// Spawns terminal sessions. Adapters: the host PTY (`NativePtyPort`,
-/// desktops) and fakes (the contract reference); the uProot guest PTY
-/// adapter lands when the device gate proves it. Output bytes reach
-/// `on_output` from a background thread until the program exits.
+/// desktops; on Android it runs guest programs through uProot over a
+/// manually opened Unix98 PTY) and fakes (the contract reference). Output
+/// bytes reach `on_output` from a background thread until the program exits.
 pub trait PtyPort: Send + Sync {
     fn spawn(
         &self,

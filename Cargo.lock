@@ -129,6 +129,7 @@ dependencies = [
  "arpia-core",
  "async-trait",
  "flate2",
+ "libc",
  "portable-pty",
  "sha2 0.10.9",
  "tar",

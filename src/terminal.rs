@@ -106,78 +106,75 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                 // or a tablet with many sessions) instead of crushing the
                 // buttons; the error line sits below it, outside the scroll.
                 .child(
-                    scroll()
-                        .horizontal()
-                        .scrollbar(false)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_1()
-                                .children(
-                                    sessions
-                                        .get()
-                                        .iter()
-                                        .map(|session| {
-                                            let is_active = active.get() == Some(session.id);
-                                            let tab_active = active;
-                                            let tab_id = session.id;
-                                            button()
-                                                .test_id(&format!("tab-{}", session.id.get()))
-                                                .accessibility_label(format!("Sesión {}", session.name))
-                                                .h(px(32.0))
-                                                .px_2()
-                                                .rounded_md()
-                                                .bg(move || {
-                                                    if is_active {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().muted
-                                                    }
-                                                })
-                                                .on_press(move || tab_active.set(Some(tab_id)))
-                                                .child(
-                                                    text(session.name.clone())
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || {
-                                                            if is_active {
-                                                                theme().primary_foreground
-                                                            } else {
-                                                                theme().foreground
-                                                            }
-                                                        }),
-                                                )
-                                                .into_element()
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )
-                                .child({
-                                    let hub_new = hub.clone();
-                                    let active_new = active;
-                                    let error_new = error;
-                                    button()
-                                        .test_id("new-session")
-                                        .accessibility_label("Nueva sesión")
-                                        .h(px(32.0))
-                                        .px_2()
-                                        .rounded_md()
-                                        .bg(move || theme().muted)
-                                        .on_press(move || match hub_new.service().spawn(None) {
-                                            Ok(id) => {
-                                                error_new.set(SharedString::from(""));
-                                                active_new.set(Some(id));
-                                            }
-                                            Err(e) => error_new.set(SharedString::from(format!("{e}"))),
-                                        })
-                                        .child(
-                                            text("Nueva sesión")
-                                                .text_size(px(12.0))
-                                                .text_color(move || theme().foreground),
-                                        )
-                                }),
-                        ),
+                    scroll().horizontal().scrollbar(false).child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .children(
+                                sessions
+                                    .get()
+                                    .iter()
+                                    .map(|session| {
+                                        let is_active = active.get() == Some(session.id);
+                                        let tab_active = active;
+                                        let tab_id = session.id;
+                                        button()
+                                            .test_id(&format!("tab-{}", session.id.get()))
+                                            .accessibility_label(format!("Sesión {}", session.name))
+                                            .h(px(32.0))
+                                            .px_2()
+                                            .rounded_md()
+                                            .bg(move || {
+                                                if is_active {
+                                                    theme().primary
+                                                } else {
+                                                    theme().muted
+                                                }
+                                            })
+                                            .on_press(move || tab_active.set(Some(tab_id)))
+                                            .child(
+                                                text(session.name.clone())
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || {
+                                                        if is_active {
+                                                            theme().primary_foreground
+                                                        } else {
+                                                            theme().foreground
+                                                        }
+                                                    }),
+                                            )
+                                            .into_element()
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                            .child({
+                                let hub_new = hub.clone();
+                                let active_new = active;
+                                let error_new = error;
+                                button()
+                                    .test_id("new-session")
+                                    .accessibility_label("Nueva sesión")
+                                    .h(px(32.0))
+                                    .px_2()
+                                    .rounded_md()
+                                    .bg(move || theme().muted)
+                                    .on_press(move || match hub_new.service().spawn(None) {
+                                        Ok(id) => {
+                                            error_new.set(SharedString::from(""));
+                                            active_new.set(Some(id));
+                                        }
+                                        Err(e) => error_new.set(SharedString::from(format!("{e}"))),
+                                    })
+                                    .child(
+                                        text("Nueva sesión")
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    )
+                            }),
+                    ),
                 )
                 .child(
                     text(move || error_text.get())
@@ -188,36 +185,33 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                 ),
         )
         .child(
-            view()
-                .flex_1()
-                .p_1()
-                .child(
-                    terminal()
-                        .font_family("monospace")
-                        .component_ref(&term_ref)
-                        .flex_1()
-                        .accessibility_label("Terminal")
-                        .on_data({
-                            let hub = hub.clone();
-                            let active = active;
-                            move |data: &SharedString| {
+            view().flex_1().p_1().child(
+                terminal()
+                    .font_family("monospace")
+                    .component_ref(&term_ref)
+                    .flex_1()
+                    .accessibility_label("Terminal")
+                    .on_data({
+                        let hub = hub.clone();
+                        let active = active;
+                        move |data: &SharedString| {
+                            if let Some(id) = active.get_untracked() {
+                                hub.service().write(id, data.as_bytes());
+                            }
+                        }
+                    })
+                    .on_resize({
+                        let hub = hub.clone();
+                        let active = active;
+                        move |e: &TerminalEvent| {
+                            if let TerminalEvent::Resize(cols, rows) = e {
                                 if let Some(id) = active.get_untracked() {
-                                    hub.service().write(id, data.as_bytes());
+                                    hub.service().resize(id, *cols as u16, *rows as u16);
                                 }
                             }
-                        })
-                        .on_resize({
-                            let hub = hub.clone();
-                            let active = active;
-                            move |e: &TerminalEvent| {
-                                if let TerminalEvent::Resize(cols, rows) = e {
-                                    if let Some(id) = active.get_untracked() {
-                                        hub.service().resize(id, *cols as u16, *rows as u16);
-                                    }
-                                }
-                            }
-                        }),
-                ),
+                        }
+                    }),
+            ),
         )
 }
 
