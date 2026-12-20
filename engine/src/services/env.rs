@@ -66,6 +66,36 @@ fn ensure_guest_nsh_link(_rootfs: &Path, _nsh: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+/// The environment's structured state (PLAN.md P1.1): what the UI gates
+/// on — "Iniciar" waits for [`EnvState::Ready`]. The engine emits it via
+/// [`EnvService::prepare_structured`]; the app's bridge projects it into
+/// a signal. The engine returns values, it never touches UI state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvState {
+    /// Checking the work dir: markers, rootfs and symlinks — the fast
+    /// path, a few file stats and no network when ready.
+    Checking,
+    /// A phase is running; `percent` moves in 5 % steps while bytes
+    /// download and holds its last value without `Content-Length`.
+    Preparing { phase: PreparePhase, percent: u8 },
+    /// Ubuntu + nsh are in place and verified.
+    Ready,
+    /// Preparation failed; `message` is the error verbatim (the UI shows
+    /// it with a retry).
+    Failed { message: String },
+}
+
+/// The phase inside [`EnvState::Preparing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparePhase {
+    /// The Ubuntu Base rootfs.
+    Ubuntu,
+    /// The NSH CLI toolchain.
+    Nsh,
+    /// Markers, rootfs and the guest `nsh` symlink.
+    Verify,
+}
+
 /// Drives the environment lifecycle over a work dir: step 1 prepares it
 /// (Ubuntu Base + NSH CLI on demand), step 2 proves it works (glibc shell
 /// and a real `nsh init` inside the guest). Both steps report every line
@@ -84,24 +114,56 @@ impl EnvService {
     /// Idempotent: a prepared environment returns through the fast paths
     /// without network.
     pub fn prepare(&self, report: &impl Fn(String)) {
+        self.prepare_structured(report, &|_| {});
+    }
+
+    /// [`Self::prepare`] with the structured sink (PLAN.md P1.1.3): every
+    /// line crosses `report` as before, and the phase/percent/ready/failed
+    /// transitions additionally cross `state`, so the UI can drive its
+    /// controls off the state instead of parsing lines.
+    pub fn prepare_structured(&self, report: &impl Fn(String), state: &impl Fn(EnvState)) {
         let dir = &self.dir;
+        state(EnvState::Checking);
         report(format!("trabajo: {}", dir.display()));
         let result = (|| -> CoreResult<()> {
+            state(EnvState::Preparing {
+                phase: PreparePhase::Ubuntu,
+                percent: 0,
+            });
             let rootfs = ensure_ubuntu_rootfs(
                 dir.join("ubuntu"),
                 UbuntuArch::current()?,
-                progress_reporter(report),
+                progress_reporter_with(report, state, PreparePhase::Ubuntu),
             )?;
             report(format!("ubuntu listo: {}", rootfs.display()));
-            let toolchain =
-                ensure_nsh_toolchain(dir, NshCliArch::current()?, progress_reporter(report))?;
+            state(EnvState::Preparing {
+                phase: PreparePhase::Nsh,
+                percent: 0,
+            });
+            let toolchain = ensure_nsh_toolchain(
+                dir,
+                NshCliArch::current()?,
+                progress_reporter_with(report, state, PreparePhase::Nsh),
+            )?;
             report(format!("nsh listo: {}", nsh_bin(&toolchain).display()));
+            state(EnvState::Preparing {
+                phase: PreparePhase::Verify,
+                percent: 100,
+            });
             ensure_guest_nsh_link(&rootfs, &nsh_bin(&toolchain))?;
             Ok(())
         })();
         match result {
-            Ok(()) => report("✓ entorno preparado".to_string()),
-            Err(error) => report(format!("✗ fallo al preparar: {error}")),
+            Ok(()) => {
+                state(EnvState::Ready);
+                report("✓ entorno preparado".to_string());
+            }
+            Err(error) => {
+                state(EnvState::Failed {
+                    message: error.to_string(),
+                });
+                report(format!("✗ fallo al preparar: {error}"));
+            }
         }
     }
 
@@ -259,15 +321,25 @@ fn tail(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// A progress callback that reports in 5% steps (the download UI would
-/// subscribe to the same numbers later; PLAN.md §10 P1.1).
-fn progress_reporter(report: &impl Fn(String)) -> impl Fn(u64, Option<u64>) + '_ {
+/// A progress callback that reports in 5% steps, crossing every step as a
+/// log line and as [`EnvState::Preparing`] for `phase` (PLAN.md P1.1.3).
+fn progress_reporter_with<'a>(
+    report: &'a impl Fn(String),
+    state: &'a impl Fn(EnvState),
+    phase: PreparePhase,
+) -> impl Fn(u64, Option<u64>) + 'a {
     let last_percent = AtomicU64::new(0);
     move |bytes: u64, total: Option<u64>| match total.filter(|t| *t > 0) {
         Some(total) => {
             let percent = bytes * 20 / total; // 20 steps of 5%
             if percent > last_percent.load(Ordering::Relaxed) {
                 last_percent.store(percent, Ordering::Relaxed);
+                // percent ≤ 20 while bytes ≤ total; the clamp keeps the
+                // u8 cast lossless even with a lying Content-Length.
+                state(EnvState::Preparing {
+                    phase,
+                    percent: (percent * 5).min(100) as u8,
+                });
                 report(format!(
                     "  …{}% ({} de {} bytes)",
                     percent * 5,
@@ -284,6 +356,13 @@ fn progress_reporter(report: &impl Fn(String)) -> impl Fn(u64, Option<u64>) + '_
             }
         }
     }
+}
+
+/// The line-only reporter the tests drive directly; production goes
+/// through [`progress_reporter_with`] with a structured sink.
+#[cfg(test)]
+fn progress_reporter(report: &impl Fn(String)) -> impl Fn(u64, Option<u64>) + '_ {
+    progress_reporter_with(report, &|_| {}, PreparePhase::Ubuntu)
 }
 
 #[cfg(test)]
