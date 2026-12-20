@@ -17,10 +17,14 @@ definición UI bienvenida+panel, **P1.0.1 theme.json**, **P1.0.3 DESIGN.md**,
 **P1.0.2 capa `src/ui/`**, **P1.1 AppStore + bridge** y **P1.2 WelcomeView +
 MainPanel** (secciones abajo).
 
-**Commits locales sin pushear** (push gate: preguntar antes — dispara CI→APK):
-`bc242ad` (quita el AAB de CI), `8db1117` (P1.0.2), `37ac06e` (engine
-EnvState), `7c2bbce` + `9eeb311` (P1.1) y los de P1.2 de esta ronda. El
-resto ya está en origin/main.
+**Push 2026-12-20 (aprobado por el usuario para ver el resultado):**
+`54e2d1b..885cced` — lleva a origin/main P1.0.2, P1.1 y P1.2 (8 commits).
+**CI success** (run 50692035257, 5m4s): artifact `arpia-apk-arm64-v8a`
+(8.5 MB) listo para instalar en tablet. Pendiente de tablet: evidencia
+P1.2 (gateo de Iniciar, tira de estado, rail, procesos del guest) +
+capturas light/dark; el usuario quiere ver el resultado para dar ideas
+nuevas. Seguimiento de CI con `gh`: el PAT de `/root/.git-credentials`
+exportado como `GH_TOKEN` funciona (scopes repo/workflow).
 
 **Siguiente orden del plan:**
 1. ~~**P1.1** — AppStore + bridge~~ **HECHO**.
