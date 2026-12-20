@@ -372,6 +372,15 @@ Pasos:
   siguiente sesión sin re-preparar). *Chequeo:* fmt + clippy + check + tests
   existentes verdes en host y `aarch64-linux-android`; **falta evidencia en
   tablet**: `apt update` resuelve y descarga índices.
+- [ ] P1-T.8 `nsh` por nombre dentro del guest: el prepare crea el symlink
+  `<rootfs>/usr/local/bin/nsh` → `<work>/nsh/bin/nsh` (`ensure_guest_nsh_link`
+  en `services/env.rs`; `/usr/local/bin` está en el PATH de todo shell y los
+  binds 1:1 resuelven la ruta absoluta dentro del guest — el mismo truco del
+  probe con `nsh init`). Antes el CLI solo era alcanzable con la ruta completa.
+  Idempotente (se recrea en cada prepare); unix-only (no-op en Windows).
+  *Chequeo:* fmt + clippy + check + tests existentes verdes en host y
+  `aarch64-linux-android`; **falta evidencia en tablet**: `nsh --version`
+  dentro de una sesión responde 0.10.1 (tras re-preparar por el marker).
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 

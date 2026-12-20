@@ -4,10 +4,10 @@
 //! the caller supplies, so any UI (or the headless CLI and the tests) can
 //! drive the same service and render the lines its own way.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arpia_core::error::CoreResult;
+use arpia_core::error::{CoreError, CoreResult};
 
 use crate::infra::container::{BindMount, UprootExecPort};
 use crate::infra::distro::{UbuntuArch, ensure_ubuntu_rootfs};
@@ -33,6 +33,37 @@ pub fn work_dir() -> PathBuf {
     {
         std::env::temp_dir().join("arpia-env")
     }
+}
+
+/// Makes `nsh` reachable by bare name inside guest sessions.
+///
+/// The guest's PATH is Ubuntu's default; the CLI lives at
+/// `<work>/nsh/bin/nsh`. `/usr/local/bin` is on every shell's PATH and the
+/// rootfs is host-writable, so a symlink there does it. The 1:1 binds keep
+/// host and guest paths identical, so the absolute target resolves inside
+/// the guest too — the same trick the probe uses to invoke `nsh init`.
+/// Idempotent: the link is (re)created on every prepare.
+///
+/// Unix-only: the uProot guest flow is a unix concept; Windows gets a no-op
+/// (symlinks there need elevated privileges anyway).
+#[cfg(unix)]
+fn ensure_guest_nsh_link(rootfs: &Path, nsh: &Path) -> CoreResult<()> {
+    let link = rootfs.join("usr").join("local").join("bin").join("nsh");
+    // Removes a stale or dangling link (or a real file from an older layout)
+    // so the recreate below always points at the current toolchain.
+    let _ = std::fs::remove_file(&link);
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CoreError::Io(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    std::os::unix::fs::symlink(nsh, &link)
+        .map_err(|e| CoreError::Io(format!("cannot link guest nsh {}: {e}", link.display())))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_guest_nsh_link(_rootfs: &Path, _nsh: &Path) -> CoreResult<()> {
+    Ok(())
 }
 
 /// Drives the environment lifecycle over a work dir: step 1 prepares it
@@ -65,6 +96,7 @@ impl EnvService {
             let toolchain =
                 ensure_nsh_toolchain(dir, NshCliArch::current()?, progress_reporter(report))?;
             report(format!("nsh listo: {}", nsh_bin(&toolchain).display()));
+            ensure_guest_nsh_link(&rootfs, &nsh_bin(&toolchain))?;
             Ok(())
         })();
         match result {

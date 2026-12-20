@@ -90,6 +90,11 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
   y el uso `uproot -r <rootfs> …` es idéntico — sin cambios de argv.
 - `engine/src/infra/container.rs`: comentario de tamaños (787/918 KB).
 - `README.md` y `PLAN.md` (§1 regla de pins): versión actual 0.10.1.
+- **P1-T.8 (pedido del usuario):** `nsh` alcanzable por nombre dentro del
+  guest — el prepare crea el symlink `<rootfs>/usr/local/bin/nsh` →
+  `<work>/nsh/bin/nsh` (`ensure_guest_nsh_link` en `services/env.rs`,
+  unix-only). Antes solo funcionaba con la ruta completa
+  `/data/data/com.example.arpia/arpia-env/nsh/bin/nsh --version`.
 
 ### Verificación hecha
 
@@ -108,7 +113,8 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 - [ ] Tablet (tras el APK): el primer **Preparar entorno** re-descargará nsh
       0.10.1 (~87 MB — el wifi del usuario importa); confirmar que el marker
       viejo (0.9.0) dispara el upgrade y que `nsh --version` dentro del guest
-      dice 0.10.1.
+      dice 0.10.1. Con P1-T.8, además: `nsh --version` por nombre (sin ruta)
+      debe funcionar en cualquier sesión tras el re-prepare.
 - [ ] Confirmar estado de DNS/`apt update` en el guest (ver sección anterior).
 
 ### Decisiones tomadas hoy
