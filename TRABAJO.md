@@ -124,6 +124,28 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
       generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
       Con este APK, una instalación desde cero queda operativa sin chmod manual.
 
+## En progreso (2026-12-20): P1.0.1 — theme.json (paleta qrush-ide)
+
+El usuario decidió: **usar la paleta de qrush-ide** ("QRUSH Midnight",
+`/workspace/qrush-ide/theme.json`) como base de Arpía.
+
+- Creado `/workspace/arpia/theme.json`: roles shadcn completos (light/dark)
+  con los valores exactos de qrush + tokens propios:
+  - git: `git-modified/untracked/ignored` (de qrush) + nuevos `git-deleted`
+    (rojo), `git-renamed` (sky), `git-conflict` (violeta) — overlays M/A/D/U
+    de la Fase 2.
+  - PR (Fase 3): `pr-open` (verde), `pr-merged` (violeta), `pr-closed` (rojo),
+    `pr-draft` (gris). Checks reusan success/warning/destructive.
+  - motion (números, `theme().number(...)`): `motion-fast` 150, `motion-base`
+    200, `motion-distance-sm` 4, `motion-distance-md` 8. Los easings van en
+    DESIGN.md (el parser solo guarda colores/números/fuentes).
+- `nsh.json`: añadida `"theme": "theme.json"`. `appearance` sin fijar (sigue
+  al sistema; qrush fuerza dark — decisión aparte).
+- Validación: scratch en `/tmp/theme-check` (fuera del repo) con
+  `Theme::from_json_lenient` — ignorados vacíos + spot checks.
+- **Pendiente del chequeo P1.0.1:** capturas light/dark — esta VM no tiene
+  DISPLAY (GTK host imposible); irán en la tablet o en máquina con pantalla.
+
 ## Definición acordada (2026-12-20): bienvenida + panel principal
 
 El usuario redefinió la primera configuración de la UI (reemplaza el
