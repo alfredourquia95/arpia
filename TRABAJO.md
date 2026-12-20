@@ -41,7 +41,8 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 - [x] Checks: fmt + clippy + check workspace verdes en host; `aarch64-linux-android` verde
       (de paso: arreglos de clippy del toolchain nuevo en `terminal.rs`/`lib.rs`, commit aparte)
 - [x] Actualizar PLAN.md (entrada P1-T.6)
-- [x] Commit (commit-craft) — pendiente de push → CI genera APK
+- [x] Commit (commit-craft) y **push 2026-12-19** (`2ebe221..441660b`) → CI
+      `build-android.yml` en curso generando el APK
 - [ ] **Tablet (usuario):** instalar APK, preparar entorno, nueva sesión →
       ¿abre en `projects/`? ¿`ls` muestra el bind? ¿`pwd`?
 - [ ] Pendiente tras diagnóstico: arreglar binds en modo PTY si siguen rotos
