@@ -8,7 +8,39 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-19): P1-T.6 — sesión PTY arranca en `projects/` + diagnóstico de binds
+## Estado actual (2026-12-20, tarde)
+
+**Cerrado hoy:** P1-T.7 (DNS guest, doble fix: resolv.conf real + modo 0644),
+P1-T.8 (symlink `nsh` en el guest), P1-T.9 (run de arranque automático —
+evidencia en tablet), actualización nsh 0.9.0→0.10.1 + uProot 0.3.2→0.3.4,
+definición UI bienvenida+panel, **P1.0.1 theme.json** (paleta qrush-ide,
+validado con parser real, `nsh check` verde) y **P1.0.3 DESIGN.md** (motion
+inventories + checklist de acabado).
+
+**Commits locales sin pushear** (push gate: preguntar antes — dispara CI→APK):
+`cbaf59e` (evidencia P1-T.9), `e52f1b4` (UI definition), `35b20ec` (theme.json),
+`70624e9` (docs), + el commit de DESIGN.md/P1.0.3 de esta ronda.
+
+**Siguiente orden del plan:**
+1. **P1.0.2** — capa `src/ui/` (Button, Card, Input, Badge, Icon; variantes/
+   estados; sin colores ni radios en llamadas). DESIGN.md ya fija el feedback
+   por capas que debe implementar.
+2. **P1.1** — AppStore + bridge (señal de estado estructurado del prepare,
+   que la WelcomeView necesita para el botón Iniciar).
+3. **P1.2** — WelcomeView + MainPanel (código después de DESIGN.md, ya escrito).
+
+**Pendiente visual:** capturas light/dark del theme (P1.0.1) — esta VM no
+tiene DISPLAY; irán en tablet o máquina con pantalla.
+
+**Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
+clippy `-D warnings` + check host + check Android de libs:
+`cargo check -p arpia-engine -p nsh-app-arpia --lib --target
+aarch64-linux-android` con wrappers NDK en /tmp); TRABAJO.md vivo; **preguntar
+antes de pushear**.
+
+---
+
+## Cerrado (2026-12-19): P1-T.6 — sesión PTY arranca en `projects/` + diagnóstico de binds
 
 ### Contexto del problema (descubierto hoy en tablet)
 
@@ -65,7 +97,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-20): actualización a nsh 0.10.1 + uProot 0.3.4
+## Cerrado (2026-12-20): actualización a nsh 0.10.1 + uProot 0.3.4
 
 Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 última versión de uproot".
@@ -124,10 +156,12 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
       generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
       Con este APK, una instalación desde cero queda operativa sin chmod manual.
 
-## En progreso (2026-12-20): P1.0.1 — theme.json (paleta qrush-ide)
+## En progreso (2026-12-20): P1.0.1 theme.json (casi cerrado) + P1.0.3 DESIGN.md (cerrado)
 
 El usuario decidió: **usar la paleta de qrush-ide** ("QRUSH Midnight",
 `/workspace/qrush-ide/theme.json`) como base de Arpía.
+
+### P1.0.1 — theme.json
 
 - Creado `/workspace/arpia/theme.json`: roles shadcn completos (light/dark)
   con los valores exactos de qrush + tokens propios:
@@ -136,19 +170,45 @@ El usuario decidió: **usar la paleta de qrush-ide** ("QRUSH Midnight",
     de la Fase 2.
   - PR (Fase 3): `pr-open` (verde), `pr-merged` (violeta), `pr-closed` (rojo),
     `pr-draft` (gris). Checks reusan success/warning/destructive.
-  - motion (números, `theme().number(...)`): `motion-fast` 150, `motion-base`
-    200, `motion-distance-sm` 4, `motion-distance-md` 8. Los easings van en
-    DESIGN.md (el parser solo guarda colores/números/fuentes).
+  - motion (números, `theme().number(...)`), set afinado a la app (herramienta
+    operativa densa, tablet; núcleo 150–200 ms del PLAN.md):
+    `motion-instant` 120, `motion-fast` 150, `motion-base` 200, `motion-slow`
+    300, `motion-stagger` 50, `motion-distance-sm` 4, `-md` 8, `-lg` 16.
+    Los easings son convención de DESIGN.md (el parser solo guarda
+    colores/números/fuentes).
 - `nsh.json`: añadida `"theme": "theme.json"`. `appearance` sin fijar (sigue
   al sistema; qrush fuerza dark — decisión aparte).
 - Validación: scratch en `/tmp/theme-check` (fuera del repo) con
-  `Theme::from_json_lenient` — ignorados vacíos + spot checks. HECHO:
-  cero claves ignoradas, radius 8pt, font-mono, 14 tokens custom +
-  4 números en ambas apariencias.
+  `Theme::from_json_lenient` — cero claves ignoradas, radius 8pt, font-mono,
+  14 tokens custom + 8 números de motion en ambas apariencias.
 - `nsh check` HECHO y verde (exit 0, "✓ No type errors"; el build
   completo tardó 2h29m — primera codegen entera en esta VM, ya cacheada).
 - **Pendiente del chequeo P1.0.1:** capturas light/dark — esta VM no tiene
   DISPLAY (GTK host imposible); irán en la tablet o en máquina con pantalla.
+
+### P1.0.3 — DESIGN.md (HECHO 2026-12-20)
+
+`/workspace/arpia/DESIGN.md`: documento normativo escrito ANTES del código de
+las pantallas (requisito de las guías). Contenido:
+
+1. Tokens de motion (tabla + easings como convención + escalas de press/enter
+   + regla global de reduced motion).
+2. Feedback por capas de los controles (lo que implementará la capa `ui` de
+   P1.0.2: hover wash, press 0.97/0.95, swap de glyph, label fade+rise).
+3. **Motion inventory de WelcomeView** (14 filas: las 9 clases de cambio de la
+   guía, herramienta+tokens y reduced motion por fila; highlights: dot
+   respirante del prepare, barra scaleX, oleada de propuestas, cross-fade de
+   salida).
+4. **Motion inventory de MainPanel** (15 filas; highlights: selección
+   deslizante del rail —motion firma—, cross-fade entre secciones hermanas,
+   oleada cap 10–12 filas, skeleton que cede, ticks de datos SIN motion).
+5. **Checklist de acabado** adaptado (tablet/Rust/light+dark; incluye la
+   decisión de reemplazar los `✓`/`✗` de texto por Badge/Icon de `ui` al
+   mudarse la tira de estado al panel).
+6. Verificación: revisión contra las guías hecha al escribirlo; rows "verificar
+   en la app" diferidas a P1.2.
+
+PLAN.md: P1.0.3 marcado [x] con evidencia.
 
 ## Definición acordada (2026-12-20): bienvenida + panel principal
 
@@ -216,9 +276,8 @@ capa src/ui/, DESIGN.md) → P1.1 estado/bridge → P1.2 pantallas nuevas.
       (4500 kB/s)** — la red del guest está operativa de punta a punta. El fix
       definitivo (normalizar 0644 en cada llamada) va en el commit
       `fix(engine): modo 0644 del resolv.conf del guest`.
-- [ ] **Siguiente (decidido con usuario 2026-12-19): run de arranque
-      automático** — prepare idempotente al iniciar la app con progreso en UI,
-      para que la terminal quede operativa sin pulsar "Preparar entorno".
+- [x] **Siguiente (decidido con usuario 2026-12-19): run de arranque
+      automático** — HECHO como P1-T.9 (sección cerrada arriba).
 
 ### Decisiones tomadas hoy
 

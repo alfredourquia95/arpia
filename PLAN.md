@@ -416,9 +416,15 @@ Pasos:
   nunca colores ni radios en llamadas.
   *Chequeo:* test headless monta cada control y ejerce sus estados
   (pressed/disabled/focus); `cargo clippy -D warnings` verde.
-- [ ] P1.0.3 `DESIGN.md`: motion inventory de `WelcomeView` y `MainPanel`
+- [x] P1.0.3 `DESIGN.md`: motion inventory de `WelcomeView` y `MainPanel`
   (escrito ANTES de su código) + checklist de acabado.
   *Chequeo:* revisión del inventario contra las guías de diseño de nsh.dev.
+  → HECHO 2026-12-20: `DESIGN.md` con tokens de motion (theme.json extendido
+  con `motion-instant/slow/stagger/distance-lg`, validados con el parser real
+  de nsh-base), inventarios de ambas pantallas en el formato de las guías
+  (9 clases de cambio, herramienta+tokens, reduced motion por fila) y
+  checklist de acabado adaptado a tablet/Rust. Verificación en la app
+  diferida a P1.2 (documentado en DESIGN.md §6).
 
 **P1.1 — Estado y bridge (la columna vertebral reactiva)**
 

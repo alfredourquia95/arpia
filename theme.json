@@ -5,10 +5,14 @@
       "radius": "0.5rem",
       "font-sans": "sans-serif",
       "font-mono": "JetBrains Mono, monospace",
+      "motion-instant": 120,
       "motion-fast": 150,
       "motion-base": 200,
+      "motion-slow": 300,
+      "motion-stagger": 50,
       "motion-distance-sm": 4,
-      "motion-distance-md": 8
+      "motion-distance-md": 8,
+      "motion-distance-lg": 16
     },
     "light": {
       "background": "#f8fafc",
