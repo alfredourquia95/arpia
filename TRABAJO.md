@@ -120,6 +120,9 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 
 - [x] Commit (commit-craft), push (`441660b..42e9cc3`, 2026-12-20) y **APK de
       CI generado** (run 50568987974, success, artifact `arpia-apk-arm64-v8a` 7 MB).
+- [x] Fix 0644 + docs pusheados (`42e9cc3..2563461`, 2026-12-20); **APK de CI
+      generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
+      Con este APK, una instalación desde cero queda operativa sin chmod manual.
 - [x] **Evidencia en tablet 2026-12-20 (APK de la actualización):**
       `nsh --version` → `nsh 0.10.1 (b799cb0)` (el marker 0.9.0 disparó el
       re-descarga y el symlink P1-T.8 funciona por nombre); probe
