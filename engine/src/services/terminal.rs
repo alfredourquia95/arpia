@@ -201,19 +201,19 @@ impl TerminalService {
 
     /// Sends user input to a session. Unknown or closed ids are ignored.
     pub fn write(&self, id: SessionId, data: &[u8]) {
-        if let Some(handles) = self.handles(id) {
-            if let Ok(child) = handles.child.lock() {
-                child.write_input(data);
-            }
+        if let Some(handles) = self.handles(id)
+            && let Ok(child) = handles.child.lock()
+        {
+            child.write_input(data);
         }
     }
 
     /// Propagates a window-size change (in cells) to the session's PTY.
     pub fn resize(&self, id: SessionId, cols: u16, rows: u16) {
-        if let Some(handles) = self.handles(id) {
-            if let Ok(child) = handles.child.lock() {
-                child.resize(cols, rows);
-            }
+        if let Some(handles) = self.handles(id)
+            && let Ok(child) = handles.child.lock()
+        {
+            child.resize(cols, rows);
         }
     }
 

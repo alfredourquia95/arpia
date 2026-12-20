@@ -46,12 +46,10 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
     let error = signal(SharedString::from(""));
     let term_ref = component_ref::<Terminal>();
 
-    // First session on mount; an adapter without a PTY (Android, until
-    // P1-T.5) reports through the error line instead of failing silently.
+    // First session on mount; a spawn failure reports through the error
+    // line instead of failing silently.
     {
         let hub = hub.clone();
-        let active = active.clone();
-        let error = error.clone();
         set_timeout(Duration::ZERO, move || {
             if let Err(e) = hub.service().spawn(None) {
                 active.set(None);
@@ -193,7 +191,6 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                     .accessibility_label("Terminal")
                     .on_data({
                         let hub = hub.clone();
-                        let active = active;
                         move |data: &SharedString| {
                             if let Some(id) = active.get_untracked() {
                                 hub.service().write(id, data.as_bytes());
@@ -202,12 +199,11 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                     })
                     .on_resize({
                         let hub = hub.clone();
-                        let active = active;
                         move |e: &TerminalEvent| {
-                            if let TerminalEvent::Resize(cols, rows) = e {
-                                if let Some(id) = active.get_untracked() {
-                                    hub.service().resize(id, *cols as u16, *rows as u16);
-                                }
+                            if let TerminalEvent::Resize(cols, rows) = e
+                                && let Some(id) = active.get_untracked()
+                            {
+                                hub.service().resize(id, *cols as u16, *rows as u16);
                             }
                         }
                     }),

@@ -30,10 +30,9 @@ fn native(registry: &mut Registry) {
 /// desktops, the app's screen off them.
 #[component]
 pub fn App() -> impl IntoElement {
-    // The terminal hub over the native PTY port. Android reports
-    // `Unsupported` there until the uProot PTY lands (PLAN.md P1-T.5), and
-    // the panel shows that as its error line.
-    let hub = terminal::Hub::new(Arc::new(arpia_engine::infra::pty::NativePtyPort::default()));
+    // The terminal hub over the native PTY port: a real shell on desktops,
+    // and the guest bash through uProot on Android (PLAN.md P1-T.5).
+    let hub = terminal::Hub::new(Arc::new(arpia_engine::infra::pty::NativePtyPort));
 
     let log = Arc::new(spike::SpikeLog::default());
     let status = signal(SharedString::from("Listo para preparar el entorno"));
