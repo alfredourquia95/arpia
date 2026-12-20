@@ -124,7 +124,7 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
       generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
       Con este APK, una instalación desde cero queda operativa sin chmod manual.
 
-## En progreso (2026-12-20): P1-T.9 — run de arranque automático
+## Cerrado (2026-12-20): P1-T.9 — run de arranque automático
 
 ### Cambio
 
@@ -140,16 +140,19 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
   inicial: "Comprobando el entorno…".
 - El probe **sigue manual** a propósito: recrea `spike-app` en cada corrida
   (lo borra y regenera) y no debe correr en cada arranque.
-- PLAN.md: entrada P1-T.9 añadida (pendiente de evidencia en tablet).
+- PLAN.md: entrada P1-T.9 **cerrada con evidencia** (tablet 2026-12-20, APK
+  del run 50577757871: al abrir la app sin pulsar nada el prepare corre solo
+  y termina; usuario confirma "excelente funcionó").
 
 ### Estado
 
 - [x] Código + gate verde (fmt, clippy `-D warnings`, check host, check
-      Android de libs con la convención corregida, 11 tests engine).
-- [ ] Commit (commit-craft) + preguntar antes del push.
-- [ ] Tablet (tras APK): abrir la app sin pulsar nada → el status muestra el
-      prepare (rápido si ya está preparado); idealmente probar instalación
-      fresca (borrar datos) → bootstrap solo con abrir la app.
+      Android de libs, 11 tests engine).
+- [x] Commit `5eb994f` pusheado (`2563461..5eb994f`), CI success, APK
+      verificado en tablet.
+- **Con esto cierran todas las tareas T de Fase 1 (P1-T.5…T.9).** Siguiente
+  bloque del plan normativo: **P1.0 — cimientos de UI** (theme.json light/dark,
+  capa `src/ui/`, DESIGN.md) — obligatorio antes de cualquier pantalla nueva.
 - [x] **Evidencia en tablet 2026-12-20 (APK de la actualización):**
       `nsh --version` → `nsh 0.10.1 (b799cb0)` (el marker 0.9.0 disparó el
       re-descarga y el symlink P1-T.8 funciona por nombre); probe
