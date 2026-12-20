@@ -123,6 +123,33 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 - [x] Fix 0644 + docs pusheados (`42e9cc3..2563461`, 2026-12-20); **APK de CI
       generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
       Con este APK, una instalación desde cero queda operativa sin chmod manual.
+
+## En progreso (2026-12-20): P1-T.9 — run de arranque automático
+
+### Cambio
+
+- `src/spike.rs`: `spawn_prepare(&Arc<SpikeLog>) -> bool` con compuerta
+  `PREPARE_IN_FLIGHT: AtomicBool` — una sola corrida de prepare a la vez;
+  si ya hay una en vuelo, reporta "preparación ya en curso…" en vez de
+  pelearse por el work dir. El flag se libera al terminar (éxito o fallo;
+  el servicio ya reporta ambos por el log).
+- `src/lib.rs`: el hook de arranque `Once` dentro de `App()` dispara
+  `spawn_prepare` una vez por proceso (con entorno listo = stats de markers
+  + symlink, ~4 líneas sin red; instalación fresca = bootstrap completo con
+  progreso 5%). El botón "Preparar entorno" usa la misma compuerta. Status
+  inicial: "Comprobando el entorno…".
+- El probe **sigue manual** a propósito: recrea `spike-app` en cada corrida
+  (lo borra y regenera) y no debe correr en cada arranque.
+- PLAN.md: entrada P1-T.9 añadida (pendiente de evidencia en tablet).
+
+### Estado
+
+- [x] Código + gate verde (fmt, clippy `-D warnings`, check host, check
+      Android de libs con la convención corregida, 11 tests engine).
+- [ ] Commit (commit-craft) + preguntar antes del push.
+- [ ] Tablet (tras APK): abrir la app sin pulsar nada → el status muestra el
+      prepare (rápido si ya está preparado); idealmente probar instalación
+      fresca (borrar datos) → bootstrap solo con abrir la app.
 - [x] **Evidencia en tablet 2026-12-20 (APK de la actualización):**
       `nsh --version` → `nsh 0.10.1 (b799cb0)` (el marker 0.9.0 disparó el
       re-descarga y el symlink P1-T.8 funciona por nombre); probe

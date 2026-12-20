@@ -6,9 +6,31 @@
 //! engine-thread drainer in `App` polls it and projects it into signals —
 //! the same producer/drainer shape qrush-ide's bridge proves on NSH 0.9.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arpia_engine::services::env::EnvService;
+
+/// One prepare at a time (P1-T.9): the boot hook and the button share this
+/// gate, so a manual press during an in-flight boot prepare — or the other
+/// way around — reports instead of racing the same work dir.
+static PREPARE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Runs [`prepare`] on a background thread unless one is already running.
+/// Returns whether this call started it. The flag clears when the run ends,
+/// success or failure — the service reports both through the log.
+pub fn spawn_prepare(log: &Arc<SpikeLog>) -> bool {
+    if PREPARE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        log.push("preparación ya en curso…");
+        return false;
+    }
+    let log = Arc::clone(log);
+    std::thread::spawn(move || {
+        prepare(&log);
+        PREPARE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+    true
+}
 
 /// The log both steps write to and the UI polls. Capped at 200 lines.
 #[derive(Default)]

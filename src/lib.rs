@@ -35,7 +35,7 @@ pub fn App() -> impl IntoElement {
     let hub = terminal::Hub::new(Arc::new(arpia_engine::infra::pty::NativePtyPort));
 
     let log = Arc::new(spike::SpikeLog::default());
-    let status = signal(SharedString::from("Listo para preparar el entorno"));
+    let status = signal(SharedString::from("Comprobando el entorno…"));
     let version = signal(0_u64);
 
     // Engine-thread drainer: 150 ms poll, and only a version bump costs a
@@ -53,6 +53,15 @@ pub fn App() -> impl IntoElement {
             }
         });
     }
+
+    // Boot run (P1-T.9): the environment prepares itself at launch — an
+    // idempotent check when ready (a few file stats, no network), the full
+    // bootstrap on a fresh install. `Once` keeps it to one run per process;
+    // the button shares the in-flight gate in `spike`.
+    static BOOT_PREPARE: std::sync::Once = std::sync::Once::new();
+    BOOT_PREPARE.call_once(|| {
+        spike::spawn_prepare(&log);
+    });
 
     let prepare_log = log.clone();
     let probe_log = log.clone();
@@ -87,8 +96,7 @@ pub fn App() -> impl IntoElement {
                                         .on_press({
                                             let log = prepare_log.clone();
                                             move || {
-                                                let log = log.clone();
-                                                std::thread::spawn(move || spike::prepare(&log));
+                                                spike::spawn_prepare(&log);
                                             }
                                         })
                                         .child(

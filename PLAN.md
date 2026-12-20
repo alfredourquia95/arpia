@@ -387,6 +387,19 @@ Pasos:
   *Evidencia en tablet 2026-12-20:* `nsh --version` → `nsh 0.10.1 (b799cb0)`
   en sesión (tras el re-prepare que disparó el upgrade de versión por marker),
   y el probe pasó con `✓✓ entorno confirmado`.
+- [ ] P1-T.9 run de arranque automático: `App()` dispara `prepare` una vez al
+  construirse (`Once` + `spike::spawn_prepare`). Es idempotente: con entorno
+  listo solo hace stats de markers/symlink y reporta (~4 líneas, sin red); en
+  instalación fresca hace el bootstrap completo con progreso 5%. El botón
+  "Preparar entorno" comparte la misma compuerta (`AtomicBool` in-flight):
+  una corrida manual durante el arranque (o viceversa) reporta "ya en curso"
+  en vez de pelearse por el work dir. El probe SIGUE manual a propósito —
+  recrea `spike-app` en cada corrida (lo borra y regenera) y no debe correr
+  en cada arranque.
+  *Chequeo:* fmt + clippy + check verdes en host y check Android de libs
+  (convención TRABAJO.md); en tablet: abrir la app sin pulsar nada → el status
+  muestra el prepare corriendo/terminado; instalación fresca → bootstrap solo
+  con abrir la app.
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 
