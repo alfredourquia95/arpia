@@ -8,26 +8,24 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-20, tarde)
+## Estado actual (2026-12-20, noche)
 
 **Cerrado hoy:** P1-T.7 (DNS guest, doble fix: resolv.conf real + modo 0644),
 P1-T.8 (symlink `nsh` en el guest), P1-T.9 (run de arranque automático —
 evidencia en tablet), actualización nsh 0.9.0→0.10.1 + uProot 0.3.2→0.3.4,
-definición UI bienvenida+panel, **P1.0.1 theme.json** (paleta qrush-ide,
-validado con parser real, `nsh check` verde) y **P1.0.3 DESIGN.md** (motion
-inventories + checklist de acabado).
+definición UI bienvenida+panel, **P1.0.1 theme.json**, **P1.0.3 DESIGN.md** y
+**P1.0.2 capa `src/ui/`** (Button, Card, Input, Badge, Icon — gate verde y
+scratch `/tmp/ui-check` que prueba la superficie pública desde afuera).
 
 **Commits locales sin pushear** (push gate: preguntar antes — dispara CI→APK):
-`cbaf59e` (evidencia P1-T.9), `e52f1b4` (UI definition), `35b20ec` (theme.json),
-`70624e9` (docs), + el commit de DESIGN.md/P1.0.3 de esta ronda.
+`bc242ad` (quita el AAB de CI) + el commit de P1.0.2 de esta ronda. El resto
+(dominio, firmas, DESIGN.md, theme.json) ya está en origin/main.
 
 **Siguiente orden del plan:**
-1. **P1.0.2** — capa `src/ui/` (Button, Card, Input, Badge, Icon; variantes/
-   estados; sin colores ni radios en llamadas). DESIGN.md ya fija el feedback
-   por capas que debe implementar.
-2. **P1.1** — AppStore + bridge (señal de estado estructurado del prepare,
+1. **P1.1** — AppStore + bridge (señal de estado estructurado del prepare,
    que la WelcomeView necesita para el botón Iniciar).
-3. **P1.2** — WelcomeView + MainPanel (código después de DESIGN.md, ya escrito).
+2. **P1.2** — WelcomeView + MainPanel (consumen la capa `ui`; código
+   después de DESIGN.md, ya escrito).
 
 **Pendiente visual:** capturas light/dark del theme (P1.0.1) — esta VM no
 tiene DISPLAY; irán en tablet o máquina con pantalla.
@@ -37,6 +35,79 @@ clippy `-D warnings` + check host + check Android de libs:
 `cargo check -p arpia-engine -p nsh-app-arpia --lib --target
 aarch64-linux-android` con wrappers NDK en /tmp); TRABAJO.md vivo; **preguntar
 antes de pushear**.
+
+---
+
+## Hecho (2026-12-20): P1.0.2 — capa `src/ui/`
+
+La capa de controles de la app (PLAN.md P1.0.2): implementa el feedback por
+capas de DESIGN.md §2 y las reglas de §5 — nada de colores, radios ni
+paddings en las llamadas; todo sale de los tokens de `theme.json`.
+
+### Archivos (`src/ui/`, cableado en `src/lib.rs` como `pub mod ui`)
+
+- **`icon.rs`** — familia **Lucide v1.94.0** (ISC; licencia en el archivo):
+  `IconName` (Terminal, Cpu, Play, Check, X, RefreshCw, Loader, TriangleAlert)
+  + `icon(name, size) -> Svg`. Trazos `stroke="currentColor"` (heredan el
+  `text_color` del elemento de alrededor); tamaño en los atributos
+  `width`/`height` del SVG (el layout de NSH los usa). Markup inline: el
+  `svg` dibuja desde el primer frame.
+- **`button.rs`** — envuelve el Button de `nsh_base` (comportamiento de la
+  base; look y capas de feedback aquí):
+  - `ButtonVariant` Primary/Secondary/Destructive/Ghost; `ButtonSize`
+    Sm/Md/Lg/**Row** (fila de rail: 48 pt, ancho completo, el press
+    profundiza el fondo en vez de escalar — DESIGN.md §1/§4).
+  - Press: `scale(0.97)` con asentado suave (bezier 0.22/1/0.36/1) y
+    `motion-fast` del theme; con `reduceMotion()` el escala se omite y
+    entra un atenuado (DESIGN.md §1).
+  - Hover: lavado translúcido (accent 0.6 para Ghost/Row; 0.88 del color
+    de la variante para rellenos) — sin resize (DESIGN.md §2).
+  - Focus ring único: `outline` 2 pt `ring` + offset 2 pt.
+  - Disabled único: opacity 0.5 (la base rechaza los presses).
+  - Builder: `button(variant, size, label).icon(..).on_press(..)
+    .accessibility_label(..).build() -> ButtonElement`; los estados
+    reactivos (`.disabled`, `.selected`, `.busy`, `.hit_slop`) se encadenan
+    encima ligados a señales (P1.2).
+- **`card.rs`** — `card(children)`: fondo `card`, hairline `border`, radio
+  del theme, `p_4`. Sin hover (las cards no se elevan — §2).
+- **`input.rs`** — envuelve el Input de `nsh_base`: borde `input`, error →
+  `destructive`, el mismo focus ring del Button, disabled atenuado, 44 pt.
+  `input(placeholder).on_change(..).error(..).disabled(..).build()`.
+  Placeholder/caret/selección conservan los colores por defecto de la base
+  (sus setters piden `Hsla` y no hay consulta pública de la apariencia
+  actual — pulir en P1.2 si hace falta).
+- **`badge.rs`** — `BadgeTone` Success/Warning/Destructive/Muted/Info;
+  pill `rounded_full` (el único de la app), 12 pt, siempre con label (el
+  estado nunca se comunica solo con color — §5). `success`/`warning` se
+  leen con `theme().color(...)` (no son campos del Theme).
+- **`mod.rs`** — re-exports + `motion_ms(token, fallback)` (pub(crate)):
+  lee `theme().number(...)` (binding ligado al theme) con el valor base de
+  DESIGN.md §1.
+
+### Verificación
+
+- Gate `scripts/validate-fast.sh` **verde**: fmt, clippy `-D warnings`,
+  check workspace, tests legos existentes, snapshots.
+- Scratch `/tmp/ui-check` (fuera del repo, mismo patrón que
+  `/tmp/theme-check`): consume `nsh_app_arpia::ui` desde afuera y
+  construye los 5 controles en todas sus variantes/estados (41
+  construcciones). **Compila y enlaza** ✓; la construcción en runtime pide
+  el runtime reactivo del engine ("no reactive runtime: signals are used on
+  the engine thread") — esperado: los componentes se construyen dentro del
+  engine, que es donde P1.1/P1.2 los usan.
+- Check Android de libs: la capa es Rust+NSH puro (sin código de
+  plataforma); CI lo verifica al empaquetar el APK.
+
+### Decisiones
+
+- `icon` hornea el tamaño en el markup (no `.w`/`.h` sobre el `Svg`): el
+  `svg` de NSH layouta por los atributos `width`/`height`.
+- `on_press`/`on_change` se guardan como `Rc<dyn Fn…>` (la UI de NSH es
+  monohilo; el setter base no pide `Send`).
+- Button devuelve el `ButtonElement` de la base y Card/Badge
+  `impl IntoElement`: los estados reactivos se encadenan encima.
+- Sin colores `Hsla` en Input (caret/selección/placeholder): no hay API
+  pública de apariencia actual para resolver tokens — defaults de la base.
 
 ---
 

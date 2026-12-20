@@ -18,6 +18,10 @@ use nsh_core::prelude::*;
 
 mod spike;
 pub mod terminal;
+/// The app's UI layer (PLAN.md P1.0.2): the only controls feature code
+/// imports — look and feedback from `theme.json` tokens, behavior from
+/// `nsh/base` (DESIGN.md §5).
+pub mod ui;
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `arpia/native` (`README.md`, "Adding a TSX entry").

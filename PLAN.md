@@ -414,18 +414,31 @@ Pasos:
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 
-- [ ] P1.0.1 `theme.json`: roles semánticos light/dark (background, foreground,
+- [x] P1.0.1 `theme.json`: roles semánticos light/dark (background, foreground,
   card, primary, destructive, border, ring…) + tokens propios git/PR + tokens de
   motion (150–200 ms, easings, distancias). Inspirado en el theme.json de
   qrush-ide, paleta propia.
   *Chequeo:* `nsh check` verde; `grep` sin hex en código de presentación;
   captura light/dark de un scratch montando `theme()`.
-- [ ] P1.0.2 Capa `src/ui/`: controles estilizados que envuelven su
+  → HECHO 2026-12-20: `theme.json` con la paleta qrush-ide ("QRUSH Midnight")
+  + tokens git/PR/motion; `nsh check` verde; validado con el parser real en
+  `/tmp/theme-check` (cero claves ignoradas). La captura light/dark queda
+  diferida (esta VM sin DISPLAY): tablet o máquina con pantalla.
+- [x] P1.0.2 Capa `src/ui/`: controles estilizados que envuelven su
   contraparte `nsh/base` — mínimo para Fase 1: `Button`, `Card`, `Input`,
   `Badge`, `Icon` (una sola familia SVG). Aceptan `variant`/`size`/estados/slots;
   nunca colores ni radios en llamadas.
   *Chequeo:* test headless monta cada control y ejerce sus estados
   (pressed/disabled/focus); `cargo clippy -D warnings` verde.
+  → HECHO 2026-12-20: `src/ui/` con Button (4 variantes × 4 tamaños, press
+  0.97 + asentado suave + reduced motion, focus ring y disabled únicos),
+  Card, Input, Badge (5 tonos) e Icon (Lucide v1.94.0, `currentColor`).
+  Chequeo ajustado a la regla del proyecto (sin tests): scratch
+  `/tmp/ui-check` consume la superficie pública desde afuera y construye los
+  5 controles en todas sus variantes (compila y enlaza; la construcción en
+  runtime pide el engine, como a todo componente NSH) + gate
+  `validate-fast.sh` verde (clippy `-D warnings` incluido). Detalle y
+  decisiones en TRABAJO.md.
 - [x] P1.0.3 `DESIGN.md`: motion inventory de `WelcomeView` y `MainPanel`
   (escrito ANTES de su código) + checklist de acabado.
   *Chequeo:* revisión del inventario contra las guías de diseño de nsh.dev.

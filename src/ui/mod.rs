@@ -1,0 +1,37 @@
+//! La capa `ui` de Arpía (PLAN.md P1.0.2): los únicos controles que el
+//! código de features importa (DESIGN.md §5). Reglas, de DESIGN.md:
+//!
+//! - **Nada de colores, radios, paddings ni fuentes en las llamadas**:
+//!   todo sale de los tokens de `theme.json` (`theme()` y sus
+//!   `color`/`number` para los tokens propios).
+//! - **Cada control envuelve a su contraparte `nsh/base`**: el
+//!   comportamiento (presses, caret, accesibilidad) es de la base; el
+//!   look y las capas de feedback (§2) viven aquí.
+//! - **Un solo `Button`** = un press feedback, un focus ring y un
+//!   disabled en toda la app.
+//! - **`reduceMotion()` se honra en toda la capa** (§1): sin escalas con
+//!   el motion apagado; los estados siguen siendo comprensibles.
+//! - **Iconos solo desde [`icon`]** (una familia, Lucide), coloreados por
+//!   herencia de `text_color`; nunca caracteres de texto ni emoji (§5).
+
+mod badge;
+mod button;
+mod card;
+mod icon;
+mod input;
+
+pub use badge::{BadgeTone, badge};
+pub use button::{ButtonBuilder, ButtonSize, ButtonVariant, button};
+pub use card::card;
+pub use icon::{IconName, icon};
+pub use input::{InputBuilder, input};
+
+use nsh_base::theme;
+
+/// Los milisegundos de un token de motion (`theme.json`,
+/// `cssVars.theme`); cuando el theme no lo trae, el valor base de
+/// DESIGN.md §1. Leerlo así (binding) mantiene el motion ligado al
+/// theme.
+pub(crate) fn motion_ms(token: &str, fallback: f32) -> f32 {
+    theme().number(token).unwrap_or(fallback)
+}
