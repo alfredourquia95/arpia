@@ -109,7 +109,8 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 
 ### Pendiente
 
-- [ ] Commit (commit-craft) y **preguntar antes del push** (regla del usuario).
+- [x] Commit (commit-craft), push (`441660b..42e9cc3`, 2026-12-20) y **APK de
+      CI generado** (run 50568987974, success, artifact `arpia-apk-arm64-v8a` 7 MB).
 - [ ] Tablet (tras el APK): el primer **Preparar entorno** re-descargará nsh
       0.10.1 (~87 MB — el wifi del usuario importa); confirmar que el marker
       viejo (0.9.0) dispara el upgrade y que `nsh --version` dentro del guest
