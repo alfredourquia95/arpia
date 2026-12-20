@@ -13,17 +13,17 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 **Cerrado hoy:** P1-T.7 (DNS guest, doble fix: resolv.conf real + modo 0644),
 P1-T.8 (symlink `nsh` en el guest), P1-T.9 (run de arranque automático —
 evidencia en tablet), actualización nsh 0.9.0→0.10.1 + uProot 0.3.2→0.3.4,
-definición UI bienvenida+panel, **P1.0.1 theme.json**, **P1.0.3 DESIGN.md** y
+definición UI bienvenida+panel, **P1.0.1 theme.json**, **P1.0.3 DESIGN.md**,
 **P1.0.2 capa `src/ui/`** (Button, Card, Input, Badge, Icon — gate verde y
-scratch `/tmp/ui-check` que prueba la superficie pública desde afuera).
+scratch `/tmp/ui-check` que prueba la superficie pública desde afuera) y
+**P1.1 AppStore + bridge** (sección abajo).
 
 **Commits locales sin pushear** (push gate: preguntar antes — dispara CI→APK):
-`bc242ad` (quita el AAB de CI) + el commit de P1.0.2 de esta ronda. El resto
-(dominio, firmas, DESIGN.md, theme.json) ya está en origin/main.
+`bc242ad` (quita el AAB de CI), `8db1117` (P1.0.2), `37ac06e` (engine
+EnvState) y `7c2bbce` (P1.1 app). El resto ya está en origin/main.
 
 **Siguiente orden del plan:**
-1. **P1.1** — AppStore + bridge (señal de estado estructurado del prepare,
-   que la WelcomeView necesita para el botón Iniciar).
+1. ~~**P1.1** — AppStore + bridge~~ **HECHO**.
 2. **P1.2** — WelcomeView + MainPanel (consumen la capa `ui`; código
    después de DESIGN.md, ya escrito).
 
@@ -35,6 +35,64 @@ clippy `-D warnings` + check host + check Android de libs:
 `cargo check -p arpia-engine -p nsh-app-arpia --lib --target
 aarch64-linux-android` con wrappers NDK en /tmp); TRABAJO.md vivo; **preguntar
 antes de pushear**.
+
+---
+
+## Hecho (2026-12-20): P1.1 — AppStore + bridge (commits `37ac06e` + `7c2bbce`)
+
+La columna vertebral reactiva (PLAN.md P1.1): estado estructurado del
+entorno + canal engine→UI para que P1.2 (WelcomeView/panel) lea señales.
+
+### Archivos
+
+- **`src/store.rs`** (nuevo) — `AppStore` `Copy`: señales `env`
+  (`Signal<EnvState>`, inicial `Checking`) y `status`
+  (`Signal<SharedString>`, strip de la última línea). Readers para
+  bindings; writers (`set_env`/`push_line`) los llama **solo** el bridge.
+  `App()` lo crea y lo provee como contexto (los cuerpos lo leen con
+  `use_context` en P1.2).
+- **`src/bridge.rs`** (nuevo) — `BridgeEvent::{Env(EnvState), Line(String)}`
+  (valores, nunca señales). Canal `std::sync::mpsc::sync_channel(256)`
+  (acotado como pide el plan; tokio no cabe en el `Fn` del `set_interval`
+  y `Receiver::try_recv(&self)` sí encaja). Sender por-engine en
+  `RwLock<Option<SyncSender>>` — lección qrush: un `OnceLock` global
+  dejaría publicar al primer engine para siempre. `start(store)` instala
+  el sender y spawna el drainer `set_interval(150 ms)` dueño del componente
+  raíz (cerrar la app cierra el drainer); coalescea cada tick: el último
+  estado y la última línea ganan, ≤1 escritura de señal por tick. Canal
+  lleno → drop (el estado coalescea; nada de backpressure, el PTY no pasa
+  por aquí).
+- **`engine/src/services/env.rs`** — `EnvState`
+  (Checking / Preparing{phase, percent} / Ready / Failed{message}) +
+  `PreparePhase` (Ubuntu/Nsh/Verify); `prepare_structured(report, state)`
+  emite Checking→Preparing{0%}→…→Ready/Failed; `progress_reporter_with`
+  cruza los pasos de 5 % por el sink estructurado (clamp a u8 con
+  Content-Length mentiroso). `prepare(report)` delega con sink vacío —
+  sin ruptura; tests existentes intactos.
+- **`src/spike.rs`** — ya no hay `SpikeLog`: `spawn_prepare()`/
+  `spawn_probe()` emiten `BridgeEvent` en el canal; compuerta
+  `PREPARE_IN_FLIGHT` intacta (P1-T.9).
+- **`src/lib.rs`** — `App()` provee el store, arranca el bridge y el
+  boot-run usa `spawn_prepare()`; la tira de status lee `store.status()`.
+
+### Verificación
+
+- Gate `scripts/validate-fast.sh` **verde** (fmt, clippy `-D warnings`,
+  check workspace, tests legos existentes, snapshots).
+- Chequeo headless del plan (mutación vía store → binding) diferido a
+  P1.2: el store se consume de verdad en WelcomeView/MainPanel (regla
+  "sin tests" del usuario, mismo criterio que P1.0.2). Runtime real
+  (drainer escribe señales) se verifica con el APK en tablet.
+
+### Decisiones
+
+- `sync_channel` de std en vez de tokio/crossbeam: el `Fn` plano del
+  `set_interval` no puede pedir `&mut Receiver`; sin deps nuevas y la
+  misma forma que el canal de qrush.
+- `EVENTS` en `RwLock` por-engine (no global): un segundo engine
+  reemplaza el sender en vez de publicar al vacío.
+- Drop en canal lleno en vez de backpressure: el estado del entorno
+  coalescea a lo último; las líneas de log son display-only.
 
 ---
 

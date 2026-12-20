@@ -449,16 +449,32 @@ Pasos:
   checklist de acabado adaptado a tablet/Rust. Verificación en la app
   diferida a P1.2 (documentado en DESIGN.md §6).
 
-**P1.1 — Estado y bridge (la columna vertebral reactiva)**
+**P1.1 — Estado y bridge (la columna vertebral reactiva)** — HECHO 2026-12-20
 
-- [ ] P1.1.1 `AppStore` en la raíz: struct `Copy` de señales, único escritor
+- [x] P1.1.1 `AppStore` en la raíz: struct `Copy` de señales, único escritor
   por método; `use_context` solo en cuerpos.
   *Chequeo:* test headless: mutación vía store se refleja en binding.
-- [ ] P1.1.2 `src/bridge.rs`: canal bounded tokio + drenador (patrón
+  → `src/store.rs`: `AppStore { env: Signal<EnvState>, status:
+  Signal<SharedString> }` `Copy`; readers (`env()`/`status()`) para
+  bindings, writers (`set_env`/`push_line`) los llama solo el bridge.
+  `App()` lo crea y `provide_context`s. Chequeo headless diferido a P1.2
+  (la mutación-vía-store-se-refleja-se-verifica-consumiendo el store en
+  WelcomeView/MainPanel; regla "sin tests" del usuario).
+- [x] P1.1.2 `src/bridge.rs`: canal bounded + drenador (patrón
   qrush-bridge), lifecycle al cerrar componente; el engine devuelve valores,
   el bridge escribe señales.
   *Chequeo:* test headless con `EngineConfig` stub: inyectar `DomainEvent`
   → la señal correspondiente cambia → binding lo renderiza.
+  → `src/bridge.rs`: `sync_channel(256)` de std (tokio no cabe en el `Fn`
+  de `set_interval`; `Receiver::try_recv(&self)` sí), `BridgeEvent::{Env,
+  Line}`, sender por-engine en `RwLock` (lección qrush: un `OnceLock`
+  global dejaría publicar al primero para siempre). `start()` spawna el
+  drainer `set_interval(150 ms)` dueño del componente raíz → al cerrarse
+  la app se cierra. Coalescea a lo último de cada tick (1 escritura de
+  señal como máximo). `engine/src/services/env.rs`: `EnvState` +
+  `PreparePhase` y `prepare_structured(report, state)` (commit `37ac06e`);
+  `spike.rs` emite `BridgeEvent` (elimina `SpikeLog`). Gate
+  `validate-fast.sh` verde; commits `37ac06e` + `7c2bbce`.
 
 **P1.2 — Pantalla de bienvenida y panel principal (redefinido 2026-12-20 con
 el usuario; reemplaza al antiguo WorkspaceStartView de tarjetas de plantilla)**
