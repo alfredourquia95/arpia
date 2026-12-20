@@ -70,6 +70,43 @@ impl UbuntuArch {
     }
 }
 
+/// Guest DNS: guarantees `<rootfs>/etc/resolv.conf` is a usable regular
+/// file with at least one nameserver.
+///
+/// Ubuntu Base ships `/etc/resolv.conf` as a dangling symlink to the
+/// systemd-resolved stub (no systemd runs inside uProot), and uProot's own
+/// fallback (generate one with public DNS and mount it) did not materialize
+/// inside PTY-mode sessions on device — P1-T.6 evidence: `apt update` failed
+/// with "Temporary failure resolving 'ports.ubuntu.com'". A regular file
+/// inside the rootfs is always visible to the guest (the rootfs is a bind),
+/// so write one whenever none is usable. Idempotent: an existing regular
+/// file that already names a nameserver is left untouched.
+pub fn ensure_guest_resolv_conf(rootfs: &Path) -> CoreResult<()> {
+    let resolv = rootfs.join("etc").join("resolv.conf");
+    let usable = std::fs::metadata(&resolv).is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(&resolv).is_ok_and(|c| c.contains("nameserver"));
+    if usable {
+        return Ok(());
+    }
+    // Removes a dangling symlink or an empty/broken file; writing through a
+    // dangling symlink would fail (or escape the rootfs), so replace it.
+    let _ = std::fs::remove_file(&resolv);
+    let etc = rootfs.join("etc");
+    std::fs::create_dir_all(&etc).map_err(|error| {
+        super::fetch::io_error(
+            format!("cannot create guest DNS directory {}", etc.display()),
+            error,
+        )
+    })?;
+    std::fs::write(&resolv, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n").map_err(|error| {
+        super::fetch::io_error(
+            format!("cannot write guest DNS {}", resolv.display()),
+            error,
+        )
+    })?;
+    Ok(())
+}
+
 /// Ensures that `target_dir` contains an Ubuntu Base 24.04.5 rootfs.
 ///
 /// The presence of `bin/bash` is the cache fast path: an existing rootfs is
@@ -90,6 +127,9 @@ pub fn ensure_ubuntu_rootfs(
 ) -> CoreResult<PathBuf> {
     let target_dir = target_dir.as_ref();
     if target_dir.join("bin/bash").is_file() {
+        // Cached rootfs: still guarantee guest DNS (an install predates the
+        // fix, or its resolv.conf is the dangling base symlink).
+        ensure_guest_resolv_conf(target_dir)?;
         return Ok(target_dir.to_path_buf());
     }
 
@@ -107,6 +147,10 @@ pub fn ensure_ubuntu_rootfs(
     // usable even if the OS refuses to remove this temporary download.
     let _ = std::fs::remove_file(&temporary_archive);
     result?;
+
+    // The base rootfs ships a dangling /etc/resolv.conf symlink; give the
+    // guest a real one before anything (apt, nsh) tries to resolve.
+    ensure_guest_resolv_conf(target_dir)?;
 
     let marker = format!(
         "version={}\narch={}\nsha256={}\n",

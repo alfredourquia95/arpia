@@ -359,6 +359,19 @@ Pasos:
   raíz interna en uProot 0.3.2 queda sin aislar pero el comportamiento es
   correcto. Pendiente aparte (tableta): `Preparar entorno` falla descargando
   el toolchain nsh a mitad de stream (github, 85 MB); ver TRABAJO.md.
+- [ ] P1-T.7 DNS del guest: `/etc/resolv.conf` real. *Evidencia en tablet
+  2026-12-19:* `apt update` dentro del guest falla con "Temporary failure
+  resolving 'ports.ubuntu.com'". Ubuntu Base trae `/etc/resolv.conf` como
+  symlink colgante a systemd-resolved (no corre bajo uProot) y el fallback
+  interno de uProot (generar uno con 8.8.8.8/1.1.1.1 y montarlo) no se
+  materializa en modo PTY. *Cambio:* `ensure_guest_resolv_conf` en
+  `infra/distro.rs` escribe un archivo real en el rootfs (siempre visible por
+  el bind; idempotente: no toca uno que ya tenga nameservers), llamado desde
+  `ensure_ubuntu_rootfs` (rápido y post-extracción) y desde
+  `UprootPtyPort::spawn` (así una instalación anterior al fix sana en la
+  siguiente sesión sin re-preparar). *Chequeo:* fmt + clippy + check + tests
+  existentes verdes en host y `aarch64-linux-android`; **falta evidencia en
+  tablet**: `apt update` resuelve y descarga índices.
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 

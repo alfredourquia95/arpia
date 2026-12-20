@@ -72,13 +72,16 @@ mod uproot {
         /// Guest directory sessions without an explicit cwd start in: the
         /// app's `projects/` folder (P1-T.6).
         projects: PathBuf,
+        /// The rootfs, for the guest-DNS guarantee at spawn time (P1-T.7).
+        rootfs: PathBuf,
     }
 
     impl Default for UprootPtyPort {
         fn default() -> Self {
             let dir = work_dir();
             let projects = dir.join("projects");
-            let exec = UprootExecPort::new(dir.clone(), dir.join("ubuntu"))
+            let rootfs = dir.join("ubuntu");
+            let exec = UprootExecPort::new(dir.clone(), rootfs.clone())
                 // Host and guest paths stay identical (the probe's rule), so
                 // `--workdir` and binds mean the same thing on both sides.
                 .with_bind(BindMount {
@@ -89,7 +92,11 @@ mod uproot {
                     host: projects.clone(),
                     guest: None,
                 });
-            Self { exec, projects }
+            Self {
+                exec,
+                projects,
+                rootfs,
+            }
         }
     }
 
@@ -105,6 +112,13 @@ mod uproot {
                     "el entorno aún no está preparado: pulsa «Preparar entorno» y reintenta".into(),
                 ));
             }
+            // Guest DNS (P1-T.7): the base rootfs ships a dangling
+            // /etc/resolv.conf and uProot's fallback does not materialize in
+            // PTY mode on device, so `apt update` cannot resolve. A regular
+            // file in the rootfs is always visible — guarantee it here too,
+            // not only in prepare, so an install predating the fix heals on
+            // the next session.
+            crate::infra::distro::ensure_guest_resolv_conf(&self.rootfs)?;
             // Sessions without an explicit cwd start in the projects folder
             // (P1-T.6): the `--workdir` shape proven on device in P1-U.4, and
             // a live diagnostic for the PTY-mode binds — uProot resolves
