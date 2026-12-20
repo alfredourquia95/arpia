@@ -142,7 +142,11 @@ El usuario decidió: **usar la paleta de qrush-ide** ("QRUSH Midnight",
 - `nsh.json`: añadida `"theme": "theme.json"`. `appearance` sin fijar (sigue
   al sistema; qrush fuerza dark — decisión aparte).
 - Validación: scratch en `/tmp/theme-check` (fuera del repo) con
-  `Theme::from_json_lenient` — ignorados vacíos + spot checks.
+  `Theme::from_json_lenient` — ignorados vacíos + spot checks. HECHO:
+  cero claves ignoradas, radius 8pt, font-mono, 14 tokens custom +
+  4 números en ambas apariencias.
+- `nsh check` HECHO y verde (exit 0, "✓ No type errors"; el build
+  completo tardó 2h29m — primera codegen entera en esta VM, ya cacheada).
 - **Pendiente del chequeo P1.0.1:** capturas light/dark — esta VM no tiene
   DISPLAY (GTK host imposible); irán en la tablet o en máquina con pantalla.
 
