@@ -53,6 +53,7 @@ mod uproot {
     use std::io;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -68,6 +69,9 @@ mod uproot {
     /// environment ("Preparar entorno") is all a session needs.
     pub struct UprootPtyPort {
         exec: UprootExecPort,
+        /// Guest directory sessions without an explicit cwd start in: the
+        /// app's `projects/` folder (P1-T.6).
+        projects: PathBuf,
     }
 
     impl Default for UprootPtyPort {
@@ -82,10 +86,10 @@ mod uproot {
                     guest: None,
                 })
                 .with_bind(BindMount {
-                    host: projects,
+                    host: projects.clone(),
                     guest: None,
                 });
-            Self { exec }
+            Self { exec, projects }
         }
     }
 
@@ -101,12 +105,18 @@ mod uproot {
                     "el entorno aún no está preparado: pulsa «Preparar entorno» y reintenta".into(),
                 ));
             }
-            let argv = self.exec.argv(
-                &bin,
-                &request.program,
-                &request.args,
-                request.cwd.as_deref(),
-            );
+            // Sessions without an explicit cwd start in the projects folder
+            // (P1-T.6): the `--workdir` shape proven on device in P1-U.4, and
+            // a live diagnostic for the PTY-mode binds — uProot resolves
+            // --workdir through the jail, so a session that opens inside
+            // projects/ has its binds active; one that lands on `/` does not.
+            if !self.projects.is_dir() {
+                let _ = std::fs::create_dir_all(&self.projects);
+            }
+            let cwd = request.cwd.clone().unwrap_or_else(|| self.projects.clone());
+            let argv = self
+                .exec
+                .argv(&bin, &request.program, &request.args, Some(&cwd));
             Session::spawn(&argv, request.cols, request.rows, on_output)
         }
     }
