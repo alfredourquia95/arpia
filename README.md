@@ -31,8 +31,7 @@ uProot (PLAN.md §10, P1-U.4). El APK de CI lleva `libuproot.so` inyectado en
 `/data/data/com.alfredourquia95.arpia/arpia-env` (nunca van embebidos).
 
 1. Instala el artifact `arpia-apk-arm64-v8a` del workflow (o un release firmado).
-   Para Google Play está el artifact `arpia-aab-arm64-v8a` (AAB firmado, no
-   instalable directamente). Ojo: desde el 2026-12-20 el application id es
+   Ojo: desde el 2026-12-20 el application id es
    `com.alfredourquia95.arpia` — una instalación antigua con
    `com.example.arpia` es una app distinta (entorno que se re-descarga; la
    vieja se puede desinstalar).

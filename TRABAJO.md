@@ -96,6 +96,17 @@ El usuario eligió la opción 1: verificación headless con **scratch fuera del
 repo** (como `/tmp/theme-check`), sin tests nuevos — la regla "sin tests" gana
 sobre el "test headless" que menciona el PLAN.md para el chequeo.
 
+### AAB sacado de CI (pedido del usuario, 2026-12-20, tras ver el APK funcionando)
+
+El usuario confirmó que el APK firmado del run 50649086646 funcionó en la
+tablet y pidió quitar la generación del AAB ("aún no la voy a usar"). Se
+eliminaron del workflow los pasos Package AAB / Inject AAB + re-firma /
+Validate bundletool / artifact `arpia-aab-arm64-v8a` y la verificación AAB de
+`release-checks`. **El flujo completo quedó en el commit `54e2d1b`** (historial)
+y descrito arriba — re-agregarlo cuando se vaya a Play es traer esos pasos.
+Los secrets de firma se quedan (firman el APK). El artifact del AAB del run 21
+sigue descargable hasta 2027-03-20 por si acaso.
+
 ---
 
 ## Cerrado (2026-12-19): P1-T.6 — sesión PTY arranca en `projects/` + diagnóstico de binds

@@ -153,18 +153,19 @@ cargo test -p arpia --features e2e     # opt-in: uProot + Ubuntu Base real
 ```
 
 CI (`.github/workflows/build-android.yml`, plantilla de qrush-ide): un solo job
-que compila y empaqueta el APK arm64 firmado (tablet/sideload) **y el AAB
-arm64 firmado** (Google Play; `--format aab`, inyección de `libuproot.so` en
-`base/lib/<abi>/` + re-firma con `jarsigner` — el AAB se firma con JAR signing,
-no apksigner — y validación con bundletool); en tags `v*` publica release con
-APK + `latest.json` para el updater (el AAB queda como artifact del run, no va
-al release público). Secrets de firma `KEYSTORE_BASE64`, `KEYSTORE_PASS`,
-`KEY_ALIAS` **configurados el 2026-12-20** (keystore `arpia-release.jks`,
-alias `arpia`, fuera del repo en `/root/arpia-signing` — respaldar offline).
-Application id desde el 2026-12-20: **`com.alfredourquia95.arpia`**
-(nsh.json, `work_dir()` del engine y `app_id` del bin desktop). Para cada
-subida a Play hay que subir `build` (versionCode) en `nsh.json`.
-Sin job de validación: la validación es local con el gate de arriba.
+que compila y empaqueta el APK arm64 firmado (tablet/sideload); en tags `v*`
+publica release con APK + `latest.json` para el updater. Secrets de firma
+`KEYSTORE_BASE64`, `KEYSTORE_PASS`, `KEY_ALIAS` **configurados el 2026-12-20**
+(keystore `arpia-release.jks`, alias `arpia`, fuera del repo en
+`/root/arpia-signing` — respaldar offline). Application id desde el 2026-12-20:
+**`com.alfredourquia95.arpia`** (nsh.json, `work_dir()` del engine y `app_id`
+del bin desktop). El **AAB para Play se implementó y verificó el 2026-12-20
+(commit `54e2d1b`) pero se quitó a pedido del usuario** hasta que lo necesite;
+el flujo (package `--format aab` + inyección en `base/lib/<abi>/` + re-firma
+con `jarsigner` — el AAB sale con JAR signing, apksigner no firma AABs — +
+`bundletool validate`) quedó documentado en el historial de ese commit y en
+TRABAJO.md. Para cada subida a Play hay que subir `build` (versionCode) en
+`nsh.json`. Sin job de validación: la validación es local con el gate de arriba.
 
 ## 7. Referencia qrush-ide — qué se copia y qué no
 
