@@ -334,13 +334,26 @@ Pasos:
 - [x] P1-T.4 `TerminalPanel` en la UI + `cargo check --workspace` verde.
   *Chequeo:* solo checks (regla del 2026-12-18); verificación visual en
   desktop con shell real, y en Android hasta P1-T.5.
-- [ ] P1-T.5 (dispositivo) adaptador uProot-PTY: shell del guest con PTY sobre
+- [x] P1-T.5 (dispositivo) adaptador uProot-PTY: shell del guest con PTY sobre
   `uproot`. *Implementado 2026-12-18:* `infra::pty::uproot::UprootPtyPort` —
   PTY Unix98 manual (`posix_openpt`+`grantpt`+`unlockpt`+`TIOCGPTN`; bionic no
   exporta `openpty`) + `setsid`/`TIOCSCTTY` en `pre_exec`; sesión por defecto
   `/bin/bash -i` del guest. *Chequeo:* `cargo check` host y
-  `--target aarch64-linux-android` verdes; **falta evidencia en tablet** (como
-  P1-U.4): sesión viva, eco, colores, resize y `kill`.
+  `--target aarch64-linux-android` verdes; **evidencia en tablet 2026-12-19
+  (confirmada por el usuario):** sesión viva sobre el guest, flujo normal
+  (probar contenedor → crear sesión de terminal).
+- [ ] P1-T.6 sesión arranca en `projects/` + diagnóstico de binds en modo PTY.
+  *Evidencia en tablet 2026-12-19:* los binds `-b` NO aparecen dentro de la
+  sesión interactiva (`ls /data` → ENOENT), aunque sí funcionaron en modo exec
+  (probe P1-U.4 listó `projects/`). qrush nunca probó `-b` en tablet; la
+  diferencia con el probe es `--workdir=<projects>` + cwd del host.
+  *Cambio:* `UprootPtyPort` arranca las sesiones sin cwd explícito en
+  `<work>/projects` vía `--workdir` (forma probada en P1-U.4) y crea el dir si
+  falta. *Diagnóstico:* uProot resuelve `--workdir` a través del jail — si la
+  sesión abre dentro de `projects/`, los binds están activos; si abre en `/`,
+  el choral de binds en modo PTY sigue roto (root cause pendiente).
+  *Chequeo:* fmt + clippy + check verdes en host y `aarch64-linux-android`;
+  **falta evidencia en tablet**: ¿abre en `projects/`? ¿`pwd`/`ls`?
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 
