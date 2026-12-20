@@ -51,12 +51,15 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
       (conexión lenta, 85 MB a mitad de stream). El usuario reintentó y
       **preparó/verificó el entorno completo**: `ubuntu/`, `projects/` y
       `spike-app/` dentro — todo funciona en tablet.
-- [ ] Pendiente de confirmar con usuario: ¿`apt update` ya resuelve DNS dentro
-      del guest? (el último intento falló con "Temporary failure resolving
-      'ports.ubuntu.com'"; sospecha: el `resolv.conf` interno de uProot no se
-      materializa en modo PTY). Fix candidato: escribir
-      `<rootfs>/etc/resolv.conf` con nameservers públicos en el prepare
-      (anchor: `env.rs:55` prepare y `pty.rs` al abrir sesión).
+- [x] **Implementado 2026-12-20 (P1-T.7): DNS del guest.**
+      `ensure_guest_resolv_conf` en `infra/distro.rs` escribe un
+      `/etc/resolv.conf` real (8.8.8.8/1.1.1.1) en el rootfs — idempotente,
+      no toca uno que ya tenga nameservers, reemplaza el symlink colgante de
+      Ubuntu Base. Llamado desde `ensure_ubuntu_rootfs` (ambas rutas) y desde
+      `UprootPtyPort::spawn` (una instalación anterior al fix sana en la
+      siguiente sesión sin re-preparar). Gate + tests existentes verdes.
+- [ ] Pendiente de evidencia en tablet (tras el APK): `apt update` resuelve y
+      descarga índices dentro del guest.
 - [ ] Pendiente (decidido con usuario 2026-12-19): run de arranque automático
       (prepare idempotente al iniciar la app, con progreso en UI).
 
