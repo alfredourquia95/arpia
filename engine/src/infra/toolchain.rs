@@ -7,20 +7,20 @@
 //! The tarball is ~85 MB, so nothing is embedded in the APK.
 //!
 //! Hashes below were taken from the release's own `.sha256` assets on
-//! 2026-12-17 (v0.9.0). Bump version + URL + hashes together.
+//! 2026-12-20 (v0.10.1). Bump version + URL + hashes together.
 
 use std::path::{Path, PathBuf};
 
 use arpia_core::error::{CoreError, CoreResult};
 
 /// NSH release this toolchain pins.
-pub const NSH_CLI_VERSION: &str = "0.9.0";
-/// SHA-256 of `nsh-linux-arm64.tar.gz` (v0.9.0 release asset).
+pub const NSH_CLI_VERSION: &str = "0.10.1";
+/// SHA-256 of `nsh-linux-arm64.tar.gz` (v0.10.1 release asset).
 pub const NSH_LINUX_ARM64_SHA256: &str =
-    "5b9b3d87e7d710413bea63b3a50f16906da379d2f5180a9031a9e422ae5445a0";
-/// SHA-256 of `nsh-linux-x86_64.tar.gz` (v0.9.0 release asset).
+    "5930aa77a4ad1d809f06dabf4dafd65f474e6ac0e751d51923c14e68a4e3acbf";
+/// SHA-256 of `nsh-linux-x86_64.tar.gz` (v0.10.1 release asset).
 pub const NSH_LINUX_X86_64_SHA256: &str =
-    "d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200";
+    "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6";
 /// Written inside the work dir only after a successful, verified unpack.
 pub const NSH_TOOLCHAIN_MARKER: &str = ".arpia-nsh-toolchain-ready";
 
@@ -57,10 +57,10 @@ impl NshCliArch {
     pub const fn tarball_url(self) -> &'static str {
         match self {
             Self::Arm64 => {
-                "https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-arm64.tar.gz"
+                "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-linux-arm64.tar.gz"
             }
             Self::Amd64 => {
-                "https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz"
+                "https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-linux-x86_64.tar.gz"
             }
         }
     }
@@ -80,7 +80,10 @@ const TOOLCHAIN_DIR: &str = "nsh";
 /// Ensures that `work_dir` contains the NSH CLI toolchain under
 /// `work_dir/nsh/` (CLI at `bin/nsh`, runtime under `runtime/`).
 ///
-/// Fast path: an existing `nsh/bin/nsh` is returned without network access.
+/// Fast path: an existing `nsh/bin/nsh` is returned without network access —
+/// unless its marker records a different release, in which case the stale
+/// tree is removed and the pinned version is fetched (device upgrade path:
+/// a tablet that cached 0.9.0 must not keep serving it after a bump).
 /// Otherwise the tarball is streamed to a temporary file, SHA-256-checked
 /// before extraction, and [NSH_TOOLCHAIN_MARKER] is written only after a
 /// successful unpack. Idempotent.
@@ -94,8 +97,20 @@ pub fn ensure_nsh_toolchain(
 ) -> CoreResult<PathBuf> {
     let work_dir = work_dir.as_ref();
     let toolchain = work_dir.join(TOOLCHAIN_DIR);
-    if toolchain.join("bin").join("nsh").is_file() {
+    let marker_path = work_dir.join(NSH_TOOLCHAIN_MARKER);
+    let cached = toolchain.join("bin").join("nsh").is_file();
+    // A missing marker means a pre-marker install: trust the cached binary.
+    // A marker from another release means the pin moved: upgrade.
+    let marker_matches = match std::fs::read_to_string(&marker_path) {
+        Ok(marker) => marker.contains(&format!("version={NSH_CLI_VERSION}")),
+        Err(_) => true,
+    };
+    if cached && marker_matches {
         return Ok(toolchain);
+    }
+    if cached {
+        // Remove the stale tree so the unpack cannot mix releases.
+        let _ = std::fs::remove_dir_all(&toolchain);
     }
 
     std::fs::create_dir_all(work_dir).map_err(|e| {

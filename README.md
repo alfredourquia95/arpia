@@ -32,7 +32,7 @@ uProot (PLAN.md §10, P1-U.4). El APK de CI lleva `libuproot.so` inyectado en
 
 1. Instala el artifact `arpia-apk-arm64-v8a` del workflow (o un release firmado).
 2. Toca **Preparar entorno** — descarga Ubuntu Base 24.04.5 (~30 MB) y el CLI
-   `nsh` v0.9.0 (~85 MB), verifica SHA-256 y extrae. El progreso aparece en vivo.
+   `nsh` v0.10.1 (~87 MB), verifica SHA-256 y extrae. El progreso aparece en vivo.
 3. Toca **Probar contenedor** — dentro del guest: `/bin/sh` de Ubuntu (la prueba
    de glibc bajo uProot en dispositivo real) y un `nsh init spike-app --template rust`
    cuyo contrato de archivos se verifica en disco.

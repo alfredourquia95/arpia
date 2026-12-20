@@ -16,7 +16,7 @@ Consecuencias que manda nsh.dev:
 - No hay QuickJS ni TSX en runtime; todo el dominio en Rust.
 - `cargo check --all-targets` y `cargo test` cubren la UI real.
 - Ediciones Rust bajo `nsh run` = rebuild + restart (no hay hot update).
-- Las deps `nsh-*` se mantienen **siempre** en la versión del `nsh` instalado (0.9.0);
+- Las deps `nsh-*` se mantienen **siempre** en la versión del `nsh` instalado (0.10.1);
   un mismatch es un problema de build, no algo que rodear con un pin.
 - Se conserva `App.test.tsx` (`open(".")`) solo para correr flujos en plataforma real
   con `nsh test --target android`.
