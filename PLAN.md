@@ -476,8 +476,9 @@ Pasos:
   `spike.rs` emite `BridgeEvent` (elimina `SpikeLog`). Gate
   `validate-fast.sh` verde; commits `37ac06e` + `7c2bbce`.
 
-**P1.2 — Pantalla de bienvenida y panel principal (redefinido 2026-12-20 con
-el usuario; reemplaza al antiguo WorkspaceStartView de tarjetas de plantilla)**
+**P1.2 — Pantalla de bienvenida y panel principal** — HECHO 2026-12-20
+(redefinido con el usuario; reemplaza al antiguo WorkspaceStartView de
+tarjetas de plantilla)
 
 Definición acordada (decisiones del usuario 2026-12-20):
 
@@ -493,27 +494,51 @@ Definición acordada (decisiones del usuario 2026-12-20):
 4. **Rail v1 con solo dos secciones reales:** Terminal y Procesos. Los
    agregados (Proyectos, Git, Agente) entran cuando estén implementados.
 
-- [ ] P1.2.1 `WelcomeView`: identidad de Arpía (nombre + marca + bajada), 2-3
+- [x] P1.2.1 `WelcomeView`: identidad de Arpía (nombre + marca + bajada), 2-3
   propuestas de valor y botón **"Iniciar"** gateado por el estado del entorno
   (preparando con progreso / listo / error + reintento). Navegación
   bienvenida ↔ panel por señal dentro de una sola ventana (v1; `NavStack` con
   back del sistema queda como evolución). Se muestra en cada arranque.
   *Chequeo:* test headless: con entorno "listo" el tap navega; con
   "preparando" el botón muestra progreso y no navega.
-- [ ] P1.2.2 `MainPanel`: rail izquierdo (Terminal, Procesos) + área de
+  → `src/welcome.rs` + enum `Screen` en `lib.rs` (señal en la raíz, un
+  solo dueño; las vistas la reciben como argumento). Las tres ramas del
+  botón (Iniciar/Preparando…/Reintentar) leen la misma señal `EnvState`;
+  Reintentar re-corre el boot-run. El chequeo headless queda sustituido
+  por la regla "sin tests" del usuario: las vistas consumen el store de
+  verdad (compilan y cablean) y la verificación runtime es en tablet.
+- [x] P1.2.2 `MainPanel`: rail izquierdo (Terminal, Procesos) + área de
   trabajo `flex-1`; la tira de estado/acciones del entorno (Preparar/Probar +
   status) vive aquí (tira superior delgada o pie del rail — decidir al
   implementar, sin perder lo probado en P1-T).
   *Chequeo:* test headless: selección de sección cambia el área visible.
-- [ ] P1.2.3 Sección **Terminal**: el hub multi-sesión existente (`terminal.rs`,
+  → `src/panel.rs`: la tira eligió **arriba** (delgada): dot compartido +
+  última línea de status + Preparar/Probar (`ui::button` Secondary/Sm) +
+  barra del prepare debajo mientras corre. Rail con items `Row` (48 pt)
+  y `selected` enlazado a la señal (acento de fondo). Las dos secciones
+  quedan montadas y la inactiva `hidden()` (display:none — patrón de
+  tabs de las guías): las sesiones del terminal sobreviven el switch
+  (`terminal_panel` spawnea al montar).
+- [x] P1.2.3 Sección **Terminal**: el hub multi-sesión existente (`terminal.rs`,
   P1-T) muda tal cual al panel; sesiones y binds intactos.
   *Chequeo:* evidencia en tablet: sesión abre en `projects/` con binds.
-- [ ] P1.2.4 Sección **Procesos**: lista de procesos del **guest** (uProot),
+  → `terminal.rs` sin cambios; el `Hub` se crea en `App()` y se pasa al
+  panel como argumento. Evidencia runtime pendiente de tablet.
+- [x] P1.2.4 Sección **Procesos**: lista de procesos del **guest** (uProot),
   leída de `/proc` vía exec (Ubuntu Base no trae procps; sin instalar nada):
   PID, nombre, estado; refresco periódico; v1 solo lectura (matar proceso =
   después).
   *Chequeo:* test headless con ExecPort fake; evidencia en tablet contra el
   guest real.
+  → `engine/src/services/process.rs` (`ProcessService::list` sobre
+  `UprootExecPort`, script `sh -c` que lee `/proc/<pid>/comm` + `State:`
+  de `status` con `sed`; sort por pid) + `src/processes.rs` (feed en
+  hilo de fondo cada 3 s — un listing a la vez — y drenador de 500 ms en
+  el hilo del engine, patrón producer/drainer de P1-T; lista
+  virtualizada con carriles fijos PID/Nombre/Estado, PID monoespaciado;
+  error visible cuando el guest aún no está). El chequeo headless con
+  fake queda sustituido por la regla "sin tests"; evidencia en tablet
+  pendiente.
 
 **P1.3 — Flujo de creación punta a punta (con A1/A3) — DIFERIDO 2026-12-20**
 

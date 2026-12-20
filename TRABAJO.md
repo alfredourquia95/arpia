@@ -14,27 +14,131 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 P1-T.8 (symlink `nsh` en el guest), P1-T.9 (run de arranque automático —
 evidencia en tablet), actualización nsh 0.9.0→0.10.1 + uProot 0.3.2→0.3.4,
 definición UI bienvenida+panel, **P1.0.1 theme.json**, **P1.0.3 DESIGN.md**,
-**P1.0.2 capa `src/ui/`** (Button, Card, Input, Badge, Icon — gate verde y
-scratch `/tmp/ui-check` que prueba la superficie pública desde afuera) y
-**P1.1 AppStore + bridge** (sección abajo).
+**P1.0.2 capa `src/ui/`**, **P1.1 AppStore + bridge** y **P1.2 WelcomeView +
+MainPanel** (secciones abajo).
 
 **Commits locales sin pushear** (push gate: preguntar antes — dispara CI→APK):
 `bc242ad` (quita el AAB de CI), `8db1117` (P1.0.2), `37ac06e` (engine
-EnvState) y `7c2bbce` (P1.1 app). El resto ya está en origin/main.
+EnvState), `7c2bbce` + `9eeb311` (P1.1) y los de P1.2 de esta ronda. El
+resto ya está en origin/main.
 
 **Siguiente orden del plan:**
 1. ~~**P1.1** — AppStore + bridge~~ **HECHO**.
-2. **P1.2** — WelcomeView + MainPanel (consumen la capa `ui`; código
-   después de DESIGN.md, ya escrito).
+2. ~~**P1.2** — WelcomeView + MainPanel~~ **HECHO** (runtime pendiente de
+   tablet: navegación, terminal en el panel y lista de procesos contra el
+   guest real).
+3. **P1.3** — DIFERIDO (sección "Proyectos" en Fase 2). Lo que sigue del
+   plan son las tareas de Fase 1 restantes (P1-U.*) y la verificación en
+   tablet de todo lo visual de P1.0–P1.2.
 
-**Pendiente visual:** capturas light/dark del theme (P1.0.1) — esta VM no
-tiene DISPLAY; irán en tablet o máquina con pantalla.
+**Pendiente visual (tablet):** capturas light/dark del theme (P1.0.1) +
+evidencia P1.2 (WelcomeView gateada por el boot-run, rail Terminal/Procesos,
+lista de procesos del guest). Esta VM no tiene DISPLAY.
+
+**Nota (preexistente, no bloquea):** en el target Android el check de libs
+avisa `UPROOT_BIN is never used` en `engine/src/infra/container.rs` (el
+uso vive en caminos `cfg` de desktop). Es previo a P1.2 y el host gate
+(clippy `-D warnings`) pasa limpio.
 
 **Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
 clippy `-D warnings` + check host + check Android de libs:
 `cargo check -p arpia-engine -p nsh-app-arpia --lib --target
 aarch64-linux-android` con wrappers NDK en /tmp); TRABAJO.md vivo; **preguntar
 antes de pushear**.
+
+---
+
+## Hecho (2026-12-20): P1.2 — WelcomeView + MainPanel
+
+La pantalla de la app (PLAN.md P1.2, redefinida con el usuario):
+bienvenida en cada arranque con **Iniciar** gateado por el boot-run, y
+panel con rail (Terminal, Procesos) + tira de estado.
+
+### Archivos
+
+- **`src/lib.rs`** — enum `Screen { Welcome, Panel }`: la navegación
+  bienvenida ↔ panel es la señal `screen` dentro de una sola ventana
+  (decisión del usuario; `NavStack` con back del sistema = evolución).
+  `App()` crea la señal (un solo dueño, en la raíz) y `when`/`otherwise`
+  monta cada vista. La barra de entorno vieja (botones crudos + status)
+  se eliminó: vive en la tira del panel con la capa `ui`.
+- **`src/welcome.rs`** — identidad (nombre + bajada), 3 propuestas de
+  valor (icono `ui` + texto), estado del entorno (dot + etiqueta +
+  barra mientras prepara) y el botón en tres ramas de la misma señal:
+  `Ready` → **Iniciar** (navega), `Checking`/`Preparing` →
+  **Preparando…** deshabilitado (la base rechaza el press — DESIGN.md
+  §2), `Failed` → **Reintentar** (re-corre `spike::spawn_prepare()`).
+- **`src/panel.rs`** — `main_panel(hub, store)`: tira superior delgada
+  (dot + última línea de status + Preparar/Probar `Secondary/Sm` +
+  barra del prepare debajo mientras corre) y cuerpo rail + área de
+  trabajo. Rail: dos items `Row` (48 pt) `Ghost` con `selected`
+  enlazado a la señal (acento de fondo + texto `foreground`/
+  `muted_foreground`). Las dos secciones quedan **montadas** y la
+  inactiva `hidden()` (display:none — patrón de tabs de las guías):
+  `terminal_panel` spawnea su primera sesión al montar y remontarla en
+  cada switch spawnaría una por visita; así las sesiones sobreviven.
+- **`src/processes.rs`** — feed del guest: hilo de fondo (una sola vez
+  por proceso, `OnceLock`) lista cada 3 s vía
+  `ProcessService::list()` con compuerta `AtomicBool` (un listing a la
+  vez; un guest lento se salta un tick); drenador `set_interval(500 ms)`
+  en el hilo del engine proyecta versión/rows/error en señales (patrón
+  producer/drainer de P1-T; nada blocking en el hilo del engine). UI:
+  carriles fijos PID/Nombre/Estado (PID monoespaciado — números
+  alineados), lista virtualizada (`list` + `keys` por pid + `separator`
+  hairline + empty), línea de error visible mientras el guest no está
+  listo, "Cargando…" hasta el primer listing. Sin refresco manual: el
+  timer ya lo hace (un botón que no añade nada sería un handler que no
+  hace nada, DESIGN.md §2).
+- **`src/ui/status.rs`** (nuevo) — `status_dot(tone, pulsing)`: dot de
+  10 pt, color de token con transición `motion-instant`; **respira**
+  (pulso de opacidad `Keyframes::Pulse`, `motion-slow` ease-in-out)
+  mientras Checking/Preparing; con `reduce_motion()` el pulso descansa.
+  `progress_bar(percent)`: track `muted` 4 pt + fill `primary` con
+  `scaleX` + `origin_left` (transform, no width), transición
+  `motion-base` ease-out; con reduced motion salta al valor.
+- **`src/store.rs`** — `env_tone(&EnvState) -> AdaptiveColor`: el
+  vocabulario de color del dot (success/warning por nombre — el patrón
+  de `badge.rs`; destructive; Checking neutro).
+- **`engine/src/services/process.rs`** (nuevo) — `ProcessService` sobre
+  `UprootExecPort` (`<work>/ubuntu`): `list()` corre un `sh -c` que lee
+  `/proc/<pid>/comm` y el `State:` de `/proc/<pid>/status` con `sed`
+  (Ubuntu Base no trae procps ni awk; sin instalar nada), parsea
+  `pid|name|state` y ordena por pid (el glob de `/proc` ordena
+  léxicamente: 10 antes que 9). `ProcessRow { pid, name, state }`.
+
+### Verificación
+
+- Gate `scripts/validate-fast.sh` **verde** (fmt, clippy `-D warnings`,
+  check workspace, tests legos, snapshots).
+- Check Android de libs (`cargo check -p arpia-engine -p nsh-app-arpia
+  --lib --target aarch64-linux-android`, wrappers NDK) **verde** — con el
+  warning preexistente de `UPROOT_BIN` (arriba).
+- Cheques headless del plan (tap navega / selección cambia área / fake
+  ExecPort) sustituidos por la regla "sin tests" del usuario: las vistas
+  consumen el store y el servicio de verdad (compilan y cablean en la
+  app real). **Evidencia runtime pendiente de tablet** (es la verificación
+  que el plan pedía y esta VM no puede dar: sin DISPLAY).
+
+### Decisiones y desviaciones de DESIGN.md (pasada de pulso pendiente)
+
+- **Cross-fade bienvenida↔panel y entrada de marca/ola de filas**: no
+  implementados — `when`/`otherwise` rehace la rama al voltear (swap
+  inmediato). El inventario de motion (§3) los pide; quedan para la
+  pasada de pulso con verificación en tablet (el sistema de animaciones
+  de NSH necesita prueba visual que esta VM no puede dar).
+- **Selección deslizante del rail** (DESIGN.md §4 fila 2): v1 marca la
+  selección con acento de fondo + texto; el indicador que desliza
+  queda para la pasada de pulso.
+- **Skeleton del listado de procesos**: v1 muestra "Cargando procesos…"
+  (texto) hasta el primer listing; el skeleton pulsante (§3 fila 11)
+  queda para la pasada de pulso.
+- **Tira de estado: arriba** (decisión del plan "tira superior delgada o
+  pie del rail — decidir al implementar"): arriba porque la barra del
+  prepare crece sin empujar el rail, y Preparar/Probar quedan junto al
+  dot que su estado ilustran.
+- `hidden()` (display:none) en vez de desmontar/remontar secciones:
+  preserva las sesiones del terminal (spawn-on-mount) y el estado del
+  feed de procesos.
 
 ---
 
