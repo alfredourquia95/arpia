@@ -1,0 +1,160 @@
+//! MainPanel (PLAN.md P1.2.2): el rail izquierdo (Terminal, Procesos) +
+//! el área de trabajo `flex-1`; la tira de estado/acciones del entorno
+//! vive arriba (delgada), conservando lo probado en P1-T (Preparar /
+//! Probar + la última línea de status).
+//!
+//! Las dos secciones quedan montadas y la inactiva se oculta con
+//! `hidden()` (`display:none` — el patrón de tabs de las guías): las
+//! sesiones del terminal sobreviven el cambio de sección, porque
+//! `terminal_panel` spawnea su primera sesión al montar y remontarla en
+//! cada switch spawnaría una por visita.
+
+use arpia_engine::services::env::EnvState;
+use nsh_base::theme;
+use nsh_core::prelude::*;
+
+use crate::processes;
+use crate::spike;
+use crate::store::{AppStore, env_tone};
+use crate::terminal;
+use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
+
+/// Las secciones del rail (v1: solo las dos reales — PLAN.md P1.2; los
+/// agregados llegan cuando exista algo real que agregar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// La terminal multisesión (P1-T): el componente existente, sin
+    /// cambios (P1.2.3).
+    Terminal,
+    /// Los procesos del guest (P1.2.4).
+    Processes,
+}
+
+/// El panel: tira de estado arriba, rail + área de trabajo abajo.
+pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
+    let section = signal(Section::Terminal);
+    view().flex_1().flex_col().child(env_strip(store)).child(
+        view()
+            .flex_1()
+            .flex_row()
+            .child(rail(section))
+            .child(
+                view()
+                    .flex_1()
+                    .style_when(move || section.get() != Section::Terminal, |s| s.hidden())
+                    .child(terminal::terminal_panel(hub.clone())),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .style_when(move || section.get() != Section::Processes, |s| s.hidden())
+                    .child(processes::processes_panel()),
+            ),
+    )
+}
+
+/// La tira del entorno (DESIGN.md §4 filas 5/12): el dot compartido +
+/// la última línea de status + las dos acciones de P1-T; la barra del
+/// prepare crece debajo mientras corre.
+fn env_strip(store: AppStore) -> impl IntoElement {
+    let env = store.env();
+    view()
+        .flex_col()
+        .bg(move || theme().card)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(ui::status_dot(
+                    move || env_tone(&env.get()),
+                    move || matches!(env.get(), EnvState::Checking | EnvState::Preparing { .. }),
+                ))
+                .child(
+                    text(move || store.status().get())
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Preparar")
+                        .accessibility_label("Preparar el entorno (Ubuntu + nsh)")
+                        .on_press(move || {
+                            spike::spawn_prepare();
+                        })
+                        .build(),
+                )
+                .child(
+                    ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Probar")
+                        .accessibility_label("Probar el contenedor (glibc + nsh init)")
+                        .on_press(move || {
+                            spike::spawn_probe();
+                        })
+                        .build(),
+                ),
+        )
+        .child(when(
+            move || matches!(env.get(), EnvState::Preparing { .. }),
+            move || {
+                view()
+                    .px_3()
+                    .pb_2()
+                    .child(ui::progress_bar(move || match env.get() {
+                        EnvState::Preparing { percent, .. } => percent,
+                        _ => 0,
+                    }))
+            },
+        ))
+}
+
+/// El rail izquierdo: dos items `Row` (48 pt de objetivo táctil,
+/// DESIGN.md §5 "Touch"). La selección deslizante de DESIGN.md §4 fila 2
+/// queda para la pasada de pulso; v1 marca la selección con el acento de
+/// fondo (la fila ya se profundiza al press — tamaño `Row`).
+fn rail(section: Signal<Section>) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .w(px(200.0))
+        .bg(move || theme().card)
+        .child(rail_item(
+            section,
+            Section::Terminal,
+            "Terminal",
+            IconName::Terminal,
+        ))
+        .child(rail_item(
+            section,
+            Section::Processes,
+            "Procesos",
+            IconName::Cpu,
+        ))
+}
+
+/// Un item del rail: el botón `Row` de la capa `ui` con el estado
+/// `selected` enlazado a la señal (la selección y el texto leen la
+/// misma señal: un solo dueño).
+fn rail_item(
+    section: Signal<Section>,
+    target: Section,
+    label: &'static str,
+    icon: IconName,
+) -> impl IntoElement {
+    ui::button(ButtonVariant::Ghost, ButtonSize::Row, label)
+        .icon(icon)
+        .accessibility_label(label)
+        .on_press(move || section.set(target))
+        .build()
+        .selected(move || section.get() == target)
+        .selected_style(|s| s.bg(move || theme().accent))
+        .text_color(move || {
+            if section.get() == target {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        })
+}

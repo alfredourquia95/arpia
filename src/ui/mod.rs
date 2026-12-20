@@ -19,12 +19,14 @@ mod button;
 mod card;
 mod icon;
 mod input;
+mod status;
 
 pub use badge::{BadgeTone, badge};
 pub use button::{ButtonBuilder, ButtonSize, ButtonVariant, button};
 pub use card::card;
 pub use icon::{IconName, icon};
 pub use input::{InputBuilder, input};
+pub use status::{progress_bar, status_dot};
 
 use nsh_base::theme;
 

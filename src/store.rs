@@ -6,7 +6,21 @@
 //! `use_context::<AppStore>()`.
 
 use arpia_engine::services::env::EnvState;
+use nsh_base::theme;
 use nsh_core::prelude::*;
+
+/// El color del dot de estado para un estado del entorno (DESIGN.md §3
+/// fila 6): `warning` mientras prepara, `success` listo, `destructive`
+/// en error; `Checking` es neutro. Los tokens `success`/`warning` no
+/// son campos del Theme: se leen por nombre (el patrón de `badge.rs`).
+pub fn env_tone(state: &EnvState) -> AdaptiveColor {
+    match state {
+        EnvState::Checking => theme().muted_foreground,
+        EnvState::Preparing { .. } => theme().color("warning").unwrap_or(theme().muted_foreground),
+        EnvState::Ready => theme().color("success").unwrap_or(theme().muted_foreground),
+        EnvState::Failed { .. } => theme().destructive,
+    }
+}
 
 /// Arpía's signals: what the spike UI shows today, what the P1.2 views
 /// (welcome + panel) will gate and read tomorrow. `Copy` so components
