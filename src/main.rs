@@ -17,7 +17,7 @@ fn main() -> impl std::process::Termination {
         platform::AppOptions {
             title: "Arpia".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "com.example.arpia".to_owned(),
+            app_id: "com.alfredourquia95.arpia".to_owned(),
             size: (480, 640),
             ..Default::default()
         },

@@ -20,7 +20,7 @@ use crate::infra::toolchain::{NshCliArch, ensure_nsh_toolchain, nsh_bin};
 pub fn work_dir() -> PathBuf {
     #[cfg(target_os = "android")]
     {
-        const PKG: &str = "com.example.arpia";
+        const PKG: &str = "com.alfredourquia95.arpia";
         for candidate in [format!("/data/data/{PKG}"), format!("/data/user/0/{PKG}")] {
             let dir = PathBuf::from(candidate);
             if dir.exists() {

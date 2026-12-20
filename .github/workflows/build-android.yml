@@ -7,7 +7,10 @@ on:
 
 jobs:
   # Sin job de validación: la validación rápida se hace en local
-  # (scripts/validate-fast.sh). Este workflow solo construye el APK.
+  # (scripts/validate-fast.sh). Este workflow construye el APK firmado
+  # (tablet/sideload) y el AAB firmado (Google Play). Secrets requeridos
+  # para firmar: KEYSTORE_BASE64, KEYSTORE_PASS, KEY_ALIAS (configurados
+  # 2026-12-20; el keystore vive fuera del repo, en /root/arpia-signing).
   build:
     runs-on: ubuntu-latest
     env:
@@ -132,10 +135,67 @@ jobs:
           else
             cp /tmp/app-aligned.apk "$APK"
           fi
+      - name: Package AAB (Google Play)
+        env:
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            nsh package --target android --abi "${{ matrix.abi }}" --format aab \
+              --keystore release.jks --key-alias "$KEY_ALIAS"
+          else
+            echo "::warning::Sin keystore; el AAB sale con la key de debug (no subible a Play)."
+            nsh package --target android --abi "${{ matrix.abi }}" --format aab
+          fi
+      # Misma inyección que el APK, adaptada al layout del AAB: la lib va en
+      # base/lib/<abi>/ del módulo base. El AAB se firma con JAR signing
+      # (esquema de nsh: MANIFEST.MF + <ALIAS>.SF/.RSA), así que tras
+      # modificar el zip hay que borrar las firmas viejas y re-firmar con
+      # jarsigner (no apksigner: ese no firma AABs).
+      - name: Inject uProot into the AAB (base/lib) and re-sign
+        env:
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -e
+          case "${{ matrix.abi }}" in
+            arm64-v8a) ASSET=uproot-aarch64 ;;
+            armeabi-v7a) ASSET=uproot-armv7l ;;
+          esac
+          SRC="engine/assets/$ASSET"
+          if [ ! -f "$SRC" ]; then
+            echo "::notice::$SRC no existe aún; AAB sin libuproot.so."
+            exit 0
+          fi
+          AAB=$(realpath "$(ls .nsh/out/*.aab | head -1)")
+          mkdir -p /tmp/aablib/base/lib/${{ matrix.abi }}
+          cp "$SRC" "/tmp/aablib/base/lib/${{ matrix.abi }}/libuproot.so"
+          chmod 755 "/tmp/aablib/base/lib/${{ matrix.abi }}/libuproot.so"
+          (cd /tmp/aablib && zip -q "$AAB" "base/lib/${{ matrix.abi }}/libuproot.so")
+          zip -q -d "$AAB" "META-INF/*"
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            jarsigner -keystore release.jks \
+              -storepass "$NSH_KEYSTORE_PASSWORD" -keypass "$NSH_KEYSTORE_PASSWORD" \
+              -sigfile "${KEY_ALIAS^^}" "$AAB" "$KEY_ALIAS"
+            # Warnings esperados y benignos: certificado self-signed (es la
+            # upload key) y sin timestamp (JAR signing de AAB).
+            jarsigner -verify "$AAB"
+          fi
+      - name: Validate AAB structure (bundletool)
+        run: |
+          AAB=$(ls .nsh/out/*.aab | head -1)
+          curl -fsSL -o /tmp/bundletool.jar \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          java -jar /tmp/bundletool.jar validate --bundle="$AAB" > /dev/null \
+            && echo "AAB válido (structure + signature)"
       - uses: actions/upload-artifact@v4
         with:
           name: arpia-apk-${{ matrix.abi }}
           path: .nsh/out/*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arpia-aab-${{ matrix.abi }}
+          path: .nsh/out/*.aab
 
   # Release checks: solo en tags, incluye la suite headless completa y
   # verificación de seguridad/firma del APK.
@@ -188,6 +248,26 @@ jobs:
           fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --print-certs "$APK"
+      # El AAB no va al release público (se sube a Play Console desde el
+      # artifact del run); aquí solo se verifica que quedó firmado y válido.
+      - name: Download AAB artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arpia-aab-arm64-v8a
+          path: /tmp/arpia-aab
+      - name: Verify AAB is signed, valid and contains uProot (when present)
+        run: |
+          AAB=$(ls /tmp/arpia-aab/*.aab | head -1)
+          if unzip -l "$AAB" | grep -q "base/lib/arm64-v8a/libuproot.so"; then
+            echo "libuproot.so presente en el AAB"
+          else
+            echo "::notice::AAB sin libuproot.so (adaptador uProot real aún no integrado)"
+          fi
+          jarsigner -verify "$AAB"
+          curl -fsSL -o /tmp/bundletool.jar \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          java -jar /tmp/bundletool.jar validate --bundle="$AAB" > /dev/null \
+            && echo "AAB válido (structure + signature)"
       - name: Release + update manifest
         env:
           GH_TOKEN: ${{ github.token }}

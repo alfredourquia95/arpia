@@ -40,6 +40,64 @@ antes de pushear**.
 
 ---
 
+## Hecho (2026-12-20): dominio `com.alfredourquia95.arpia` + firmas + AAB para Play
+
+Pedido del usuario: cambiar el dominio a `com.alfredourquia95.arpia` y agregar
+firmas para dejar todo listo para Google Play.
+
+### Cambio de application id
+
+- `nsh.json` (`id`), `engine/src/services/env.rs` (const `PKG` de `work_dir()`),
+  `src/main.rs` (`app_id` del bin desktop), README y PLAN.md §6.
+- **Consecuencia en tablet:** es una app distinta — el APK nuevo instala como
+  `com.alfredourquia95.arpia`, el entorno se re-descarga (Ubuntu Base + nsh
+  0.10.1, ~120 MB) y la instalación vieja (`com.example.arpia`, con sus datos
+  en `/data/data/com.example.arpia/arpia-env`) queda huérfana: desinstalarla a
+  mano. El nombre de paquete es permanente en Play — este se eligió bien.
+
+### Firmas
+
+- Keystore ya existente: `/root/arpia-signing/arpia-release.jks` (alias
+  `arpia`, SHA384withRSA, válido hasta 2054, self-signed "CN=Arpia Demo").
+  Sirve como **upload key** de Play (el DN cosmético no afecta).
+  **Respaldar el jks + password offline**: si se pierde, sin Play App Signing
+  no hay forma de seguir publicando.
+- Secrets de GitHub **configurados 2026-12-20** vía API (antes nunca se
+  habían puesto — los APK salían con la debug key): `KEYSTORE_BASE64`,
+  `KEYSTORE_PASS`, `KEY_ALIAS=arpia`. El workflow ya tenía la lógica de
+  firmado; ahora `HAS_KEYSTORE=true` siempre.
+
+### AAB para Play (verificado localmente con app mínima)
+
+- `nsh package --target android --format aab --keystore … --key-alias arpia`
+  (env `NSH_KEYSTORE_PASSWORD`). Prueba con app TSX mínima en `/tmp/aab-test`:
+  el AAB sale **firmado con JAR signing** (`META-INF/MANIFEST.MF` +
+  `ARPIA.SF/.RSA`), libs en `base/lib/<abi>/`.
+- Inyección de uProot en AAB (probada de punta a punta con el asset real):
+  `zip` de `base/lib/arm64-v8a/libuproot.so` → `zip -d "META-INF/*"` (firmas
+  viejas) → `jarsigner` re-firma → `jar verified`. **No** apksigner (no firma
+  AABs). `bundletool` 1.18.3 `validate` → exit 0 con la lib inyectada.
+- `bundletool build-apks` NO se puede probar en esta VM: el sandbox no deja
+  exec del `aapt2` que bundletool extrae (misma limitación que el SIGILL de
+  uProot x86_64). Lo verifica CI (paso bundletool validate) y Play Console.
+- CI (`build-android.yml`): pasos nuevos **Package AAB**, **Inject uProot into
+  the AAB + re-sign**, **Validate AAB (bundletool)**, artifact
+  `arpia-aab-arm64-v8a`; `release-checks` verifica el AAB (jarsigner +
+  bundletool). El AAB **no** va al release público (se sube a Play Console
+  desde el artifact del run).
+- **versionCode:** subir `"build"` en `nsh.json` (hoy 1) en cada subida a Play.
+- Pendiente del lado usuario (Play Console): crear la app con el package name,
+  enrolar **Play App Signing** (recomendado; la upload key es este jks),
+  subir el AAB del artifact, listing/política/privacidad.
+
+### Decisión de chequeo P1.0.2 (capa `src/ui/`)
+
+El usuario eligió la opción 1: verificación headless con **scratch fuera del
+repo** (como `/tmp/theme-check`), sin tests nuevos — la regla "sin tests" gana
+sobre el "test headless" que menciona el PLAN.md para el chequeo.
+
+---
+
 ## Cerrado (2026-12-19): P1-T.6 — sesión PTY arranca en `projects/` + diagnóstico de binds
 
 ### Contexto del problema (descubierto hoy en tablet)

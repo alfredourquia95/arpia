@@ -152,9 +152,18 @@ nsh test --target android              # plataforma real (dispositivo/emulador)
 cargo test -p arpia --features e2e     # opt-in: uProot + Ubuntu Base real
 ```
 
-CI (`.github/workflows/build-android.yml`, plantilla de qrush-ide): un solo job que
-compila y empaqueta el APK arm64 firmado (secrets `KEYSTORE_BASE64`, `KEYSTORE_PASS`,
-`KEY_ALIAS`); en tags `v*` publica release con APK + `latest.json` para el updater.
+CI (`.github/workflows/build-android.yml`, plantilla de qrush-ide): un solo job
+que compila y empaqueta el APK arm64 firmado (tablet/sideload) **y el AAB
+arm64 firmado** (Google Play; `--format aab`, inyección de `libuproot.so` en
+`base/lib/<abi>/` + re-firma con `jarsigner` — el AAB se firma con JAR signing,
+no apksigner — y validación con bundletool); en tags `v*` publica release con
+APK + `latest.json` para el updater (el AAB queda como artifact del run, no va
+al release público). Secrets de firma `KEYSTORE_BASE64`, `KEYSTORE_PASS`,
+`KEY_ALIAS` **configurados el 2026-12-20** (keystore `arpia-release.jks`,
+alias `arpia`, fuera del repo en `/root/arpia-signing` — respaldar offline).
+Application id desde el 2026-12-20: **`com.alfredourquia95.arpia`**
+(nsh.json, `work_dir()` del engine y `app_id` del bin desktop). Para cada
+subida a Play hay que subir `build` (versionCode) en `nsh.json`.
 Sin job de validación: la validación es local con el gate de arriba.
 
 ## 7. Referencia qrush-ide — qué se copia y qué no

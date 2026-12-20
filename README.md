@@ -28,9 +28,14 @@ the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrad
 La pantalla principal (`src/lib.rs` + `src/spike.rs`) es el spike del entorno
 uProot (PLAN.md §10, P1-U.4). El APK de CI lleva `libuproot.so` inyectado en
 `lib/arm64-v8a/`; el rootfs Ubuntu y el CLI `nsh` se descargan bajo demanda a
-`/data/data/com.example.arpia/arpia-env` (nunca van embebidos).
+`/data/data/com.alfredourquia95.arpia/arpia-env` (nunca van embebidos).
 
 1. Instala el artifact `arpia-apk-arm64-v8a` del workflow (o un release firmado).
+   Para Google Play está el artifact `arpia-aab-arm64-v8a` (AAB firmado, no
+   instalable directamente). Ojo: desde el 2026-12-20 el application id es
+   `com.alfredourquia95.arpia` — una instalación antigua con
+   `com.example.arpia` es una app distinta (entorno que se re-descarga; la
+   vieja se puede desinstalar).
 2. Toca **Preparar entorno** — descarga Ubuntu Base 24.04.5 (~30 MB) y el CLI
    `nsh` v0.10.1 (~87 MB), verifica SHA-256 y extrae. El progreso aparece en vivo.
 3. Toca **Probar contenedor** — dentro del guest: `/bin/sh` de Ubuntu (la prueba
