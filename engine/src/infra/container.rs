@@ -4,7 +4,8 @@
 //!
 //! 1. The rootfs is NOT embedded — it is the on-demand Ubuntu Base fetched
 //!    by [`crate::infra::distro`]. Nothing distro-sized ships in the APK.
-//! 2. Only the tiny static `uproot` binary (590 KB aarch64 / 721 KB x86_64)
+//! 2. Only the tiny static `uproot` binary (787 KB aarch64 / 918 KB x86_64,
+//!    uProot 0.3.4)
 //!    is embedded, via `include_bytes!` from `engine/assets/`.
 //!
 //! Android note: on device, qrush-ide runs `uproot` from the APK's extracted
