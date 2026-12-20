@@ -85,25 +85,37 @@ pub fn ensure_guest_resolv_conf(rootfs: &Path) -> CoreResult<()> {
     let resolv = rootfs.join("etc").join("resolv.conf");
     let usable = std::fs::metadata(&resolv).is_ok_and(|m| m.is_file())
         && std::fs::read_to_string(&resolv).is_ok_and(|c| c.contains("nameserver"));
-    if usable {
-        return Ok(());
+    if !usable {
+        // Removes a dangling symlink or an empty/broken file; writing through a
+        // dangling symlink would fail (or escape the rootfs), so replace it.
+        let _ = std::fs::remove_file(&resolv);
+        let etc = rootfs.join("etc");
+        std::fs::create_dir_all(&etc).map_err(|error| {
+            super::fetch::io_error(
+                format!("cannot create guest DNS directory {}", etc.display()),
+                error,
+            )
+        })?;
+        std::fs::write(&resolv, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n").map_err(|error| {
+            super::fetch::io_error(
+                format!("cannot write guest DNS {}", resolv.display()),
+                error,
+            )
+        })?;
     }
-    // Removes a dangling symlink or an empty/broken file; writing through a
-    // dangling symlink would fail (or escape the rootfs), so replace it.
-    let _ = std::fs::remove_file(&resolv);
-    let etc = rootfs.join("etc");
-    std::fs::create_dir_all(&etc).map_err(|error| {
-        super::fetch::io_error(
-            format!("cannot create guest DNS directory {}", etc.display()),
-            error,
-        )
-    })?;
-    std::fs::write(&resolv, "nameserver 8.8.8.8\nnameserver 1.1.1.1\n").map_err(|error| {
-        super::fetch::io_error(
-            format!("cannot write guest DNS {}", resolv.display()),
-            error,
-        )
-    })?;
+    // uProot's own fallback writes this file 0644; std::fs::write inherits the
+    // app's umask (0077 on Android), leaving it owner-only. Guest processes
+    // run as root under uProot, but 0644 keeps it readable for any guest user
+    // and matches the fallback's mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&resolv, std::fs::Permissions::from_mode(0o644)).map_err(
+            |error| {
+                super::fetch::io_error(format!("cannot set mode on {}", resolv.display()), error)
+            },
+        )?;
+    }
     Ok(())
 }
 

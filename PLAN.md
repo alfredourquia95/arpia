@@ -359,7 +359,8 @@ Pasos:
   raíz interna en uProot 0.3.2 queda sin aislar pero el comportamiento es
   correcto. Pendiente aparte (tableta): `Preparar entorno` falla descargando
   el toolchain nsh a mitad de stream (github, 85 MB); ver TRABAJO.md.
-- [ ] P1-T.7 DNS del guest: `/etc/resolv.conf` real. *Evidencia en tablet
+- [x] P1-T.7 DNS del guest: `/etc/resolv.conf` real y legible. *Evidencia en
+  tablet
   2026-12-19:* `apt update` dentro del guest falla con "Temporary failure
   resolving 'ports.ubuntu.com'". Ubuntu Base trae `/etc/resolv.conf` como
   symlink colgante a systemd-resolved (no corre bajo uProot) y el fallback
@@ -369,18 +370,23 @@ Pasos:
   el bind; idempotente: no toca uno que ya tenga nameservers), llamado desde
   `ensure_ubuntu_rootfs` (rápido y post-extracción) y desde
   `UprootPtyPort::spawn` (así una instalación anterior al fix sana en la
-  siguiente sesión sin re-preparar). *Chequeo:* fmt + clippy + check + tests
-  existentes verdes en host y `aarch64-linux-android`; **falta evidencia en
-  tablet**: `apt update` resuelve y descarga índices.
-- [ ] P1-T.8 `nsh` por nombre dentro del guest: el prepare crea el symlink
+  siguiente sesión sin re-preparar). *Segundo hallazgo (tablet 2026-12-20):*
+  con el archivo ya escrito, `apt` seguía fallando igual — el modo heredaba el
+  umask de la app (0600) y el método http de apt corre sandbox como usuario
+  `_apt`, que no puede leerlo (`getent` como root sí resolvía; la red del
+  guest estaba probada: TCP 443/53 OK). `ensure_guest_resolv_conf` ahora
+  normaliza el modo a **0644** en cada llamada. *Evidencia de cierre:* tras
+  `chmod 644 /etc/resolv.conf`, `apt update` descargó 39.1 MB en 9 s
+  (4500 kB/s) — red del guest operativa de punta a punta.
+- [x] P1-T.8 `nsh` por nombre dentro del guest: el prepare crea el symlink
   `<rootfs>/usr/local/bin/nsh` → `<work>/nsh/bin/nsh` (`ensure_guest_nsh_link`
   en `services/env.rs`; `/usr/local/bin` está en el PATH de todo shell y los
   binds 1:1 resuelven la ruta absoluta dentro del guest — el mismo truco del
   probe con `nsh init`). Antes el CLI solo era alcanzable con la ruta completa.
   Idempotente (se recrea en cada prepare); unix-only (no-op en Windows).
-  *Chequeo:* fmt + clippy + check + tests existentes verdes en host y
-  `aarch64-linux-android`; **falta evidencia en tablet**: `nsh --version`
-  dentro de una sesión responde 0.10.1 (tras re-preparar por el marker).
+  *Evidencia en tablet 2026-12-20:* `nsh --version` → `nsh 0.10.1 (b799cb0)`
+  en sesión (tras el re-prepare que disparó el upgrade de versión por marker),
+  y el probe pasó con `✓✓ entorno confirmado`.
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 

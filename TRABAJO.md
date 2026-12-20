@@ -104,19 +104,37 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
 - Binarios uproot 0.3.4 sha256 OK; `uProot 0.3.4 (ABI v3)` en las strings.
   (El x86_64 da SIGILL en esta VM — mismo comportamiento que 0.3.2, limitación
   del host, no regresión; la verificación real es en tablet.)
-- Gate: fmt + clippy + check (host y `aarch64-linux-android`) verdes; suite
-  existente de tests pasa (11 engine + 5 core + contract/service 8).
+- Gate host: fmt + clippy + check verdes; suite existente de tests pasa
+  (11 engine + 5 core + contract/service 8).
+- **Convención del check Android (corregida 2026-12-20):** el bin desktop de
+  la raíz (`nsh-app-arpia`, `src/main.rs`) tiene un `compile_error!`
+  intencional para targets no-desktop (Android se consume vía cdylib/lib +
+  entrada TSX; CI construye con `nsh package --target android`, que nunca
+  compila ese bin). Por eso `cargo check --workspace --target
+  aarch64-linux-android` SIEMPRE falla en el bin — los reportes "verdes"
+  anteriores fueron un artefacto del filtro grep. El check correcto es:
+  `cargo check -p arpia-engine -p nsh-app-arpia --lib --target
+  aarch64-linux-android` (con wrappers NDK) — verde.
 
 ### Pendiente
 
 - [x] Commit (commit-craft), push (`441660b..42e9cc3`, 2026-12-20) y **APK de
       CI generado** (run 50568987974, success, artifact `arpia-apk-arm64-v8a` 7 MB).
-- [ ] Tablet (tras el APK): el primer **Preparar entorno** re-descargará nsh
-      0.10.1 (~87 MB — el wifi del usuario importa); confirmar que el marker
-      viejo (0.9.0) dispara el upgrade y que `nsh --version` dentro del guest
-      dice 0.10.1. Con P1-T.8, además: `nsh --version` por nombre (sin ruta)
-      debe funcionar en cualquier sesión tras el re-prepare.
-- [ ] Confirmar estado de DNS/`apt update` en el guest (ver sección anterior).
+- [x] **Evidencia en tablet 2026-12-20 (APK de la actualización):**
+      `nsh --version` → `nsh 0.10.1 (b799cb0)` (el marker 0.9.0 disparó el
+      re-descarga y el symlink P1-T.8 funciona por nombre); probe
+      `✓✓ entorno confirmado`.
+- [x] **DNS/apt cerrado (P1-T.7 con segundo hallazgo):** el resolv.conf del
+      fix salió con modo 0600 (umask de la app) y el método http de apt corre
+      sandbox como `_apt`, que no puede leerlo → mismo error
+      "Temporary failure resolving" pese a que `getent` (root) resolvía. Con
+      `chmod 644` manual en tablet, `apt update` descargó **39.1 MB en 9 s
+      (4500 kB/s)** — la red del guest está operativa de punta a punta. El fix
+      definitivo (normalizar 0644 en cada llamada) va en el commit
+      `fix(engine): modo 0644 del resolv.conf del guest`.
+- [ ] **Siguiente (decidido con usuario 2026-12-19): run de arranque
+      automático** — prepare idempotente al iniciar la app con progreso en UI,
+      para que la terminal quede operativa sin pulsar "Preparar entorno".
 
 ### Decisiones tomadas hoy
 
