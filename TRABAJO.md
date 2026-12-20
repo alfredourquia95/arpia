@@ -47,20 +47,66 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
       (`cd ..` + `ls` muestra `projects` y `ubuntu`; dentro se ve el rootfs completo).
       El `--workdir` era la pieza que faltaba para que los mounts se hicieran visibles
       en modo PTY (causa raíz interna en uProot 0.3.2 no aislada; comportamiento correcto).
-- [ ] **NUEVO (tableta, 2026-12-19): `Preparar entorno` falla descargando el toolchain nsh:**
-      `✗ fallo al preparar: io error: failed while downloading
-      https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-arm64...`
-      (texto cortado en la transcripción del usuario). Ubuntu sí bajó (30 MB, cdimage);
-      nsh (85 MB, github) se corta a mitad de stream. El work dir quedó con
-      `projects/` y `ubuntu/` pero **sin `nsh/`**. Pendiente: el error completo
-      (causa tras la URL) y reintento (prepare es idempotente); si persiste,
-      agregar reintentos con backoff en `fetch_verified_tarball`.
-      El terminal NO depende de nsh (bash del rootfs), así que se puede seguir probando.
-- [ ] Pendiente: probar `apt update` dentro del guest (red/DNS de uProot) — último
-      requisito para que la terminal sea "operativa" de verdad
+- [x] **Resuelto 2026-12-19:** la descarga de nsh falló por el wifi del usuario
+      (conexión lenta, 85 MB a mitad de stream). El usuario reintentó y
+      **preparó/verificó el entorno completo**: `ubuntu/`, `projects/` y
+      `spike-app/` dentro — todo funciona en tablet.
+- [ ] Pendiente de confirmar con usuario: ¿`apt update` ya resuelve DNS dentro
+      del guest? (el último intento falló con "Temporary failure resolving
+      'ports.ubuntu.com'"; sospecha: el `resolv.conf` interno de uProot no se
+      materializa en modo PTY). Fix candidato: escribir
+      `<rootfs>/etc/resolv.conf` con nameservers públicos en el prepare
+      (anchor: `env.rs:55` prepare y `pty.rs` al abrir sesión).
 - [ ] Pendiente (decidido con usuario 2026-12-19): run de arranque automático
-      (prepare idempotente al iniciar la app, con progreso en UI) — DESPUÉS de
-      arreglar el bind
+      (prepare idempotente al iniciar la app, con progreso en UI).
+
+---
+
+## En progreso (2026-12-20): actualización a nsh 0.10.1 + uProot 0.3.4
+
+Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
+última versión de uproot".
+
+### Cambios hechos
+
+- `Cargo.toml`: deps `nsh-core`, `nsh-base`, `nsh-platform-{linux,macos,windows}`
+  0.9.0 → **0.10.1** (compila sin ruptura de API).
+- `.github/workflows/build-android.yml`: `NSH_VERSION=v0.9.0` → `v0.10.1` (2 sitios).
+- `engine/src/infra/toolchain.rs`: `NSH_CLI_VERSION` 0.10.1, URLs v0.10.1 y
+  SHA-256 nuevos tomados de los assets `.sha256` oficiales de la release:
+  - arm64: `5930aa77a4ad1d809f06dabf4dafd65f474e6ac0e751d51923c14e68a4e3acbf`
+  - x86_64: `2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6`
+- **Upgrade path en `ensure_nsh_toolchain`:** el fast path ahora lee el marker
+  (`.arpia-nsh-toolchain-ready`); si registra otra versión, borra el árbol
+  viejo y re-descarga. Sin esto, la tablet se quedía sirviendo el CLI 0.9.0
+  cacheado para siempre. Marker ausente = instalación pre-marker = se confía
+  (así pasa el test existente `cached_toolchain_skips_network_and_is_idempotent`).
+- `engine/assets/uproot-{aarch64,x86_64}`: binarios **uProot 0.3.4**
+  (`wahyuzero/uproot`, release 2026-12-12), sha256 verificados contra el
+  `SHA256SUMS` oficial (aarch64 `6b6e0f7c…`, x86_64 `9d72af26…`). ABI sigue v3
+  y el uso `uproot -r <rootfs> …` es idéntico — sin cambios de argv.
+- `engine/src/infra/container.rs`: comentario de tamaños (787/918 KB).
+- `README.md` y `PLAN.md` (§1 regla de pins): versión actual 0.10.1.
+
+### Verificación hecha
+
+- Tarball nsh 0.10.1 x86_64 descargado y sha256 verificado contra el `.sha256`
+  oficial; estructura confirmada: extrae `nsh/bin/nsh` + `nsh/runtime/` (igual
+  que 0.9.0, compatible con `TOOLCHAIN_DIR`).
+- Binarios uproot 0.3.4 sha256 OK; `uProot 0.3.4 (ABI v3)` en las strings.
+  (El x86_64 da SIGILL en esta VM — mismo comportamiento que 0.3.2, limitación
+  del host, no regresión; la verificación real es en tablet.)
+- Gate: fmt + clippy + check (host y `aarch64-linux-android`) verdes; suite
+  existente de tests pasa (11 engine + 5 core + contract/service 8).
+
+### Pendiente
+
+- [ ] Commit (commit-craft) y **preguntar antes del push** (regla del usuario).
+- [ ] Tablet (tras el APK): el primer **Preparar entorno** re-descargará nsh
+      0.10.1 (~87 MB — el wifi del usuario importa); confirmar que el marker
+      viejo (0.9.0) dispara el upgrade y que `nsh --version` dentro del guest
+      dice 0.10.1.
+- [ ] Confirmar estado de DNS/`apt update` en el guest (ver sección anterior).
 
 ### Decisiones tomadas hoy
 
