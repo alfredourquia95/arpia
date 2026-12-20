@@ -342,7 +342,7 @@ Pasos:
   `--target aarch64-linux-android` verdes; **evidencia en tablet 2026-12-19
   (confirmada por el usuario):** sesión viva sobre el guest, flujo normal
   (probar contenedor → crear sesión de terminal).
-- [ ] P1-T.6 sesión arranca en `projects/` + diagnóstico de binds en modo PTY.
+- [x] P1-T.6 sesión arranca en `projects/` + diagnóstico de binds en modo PTY.
   *Evidencia en tablet 2026-12-19:* los binds `-b` NO aparecen dentro de la
   sesión interactiva (`ls /data` → ENOENT), aunque sí funcionaron en modo exec
   (probe P1-U.4 listó `projects/`). qrush nunca probó `-b` en tablet; la
@@ -353,7 +353,12 @@ Pasos:
   sesión abre dentro de `projects/`, los binds están activos; si abre en `/`,
   el choral de binds en modo PTY sigue roto (root cause pendiente).
   *Chequeo:* fmt + clippy + check verdes en host y `aarch64-linux-android`;
-  **falta evidencia en tablet**: ¿abre en `projects/`? ¿`pwd`/`ls`?
+  **evidencia en tablet 2026-12-19 (APK de CI):** la sesión abre directo en
+  `projects/` y los **binds están activos** (`cd ..` + `ls` muestra `projects`
+  y `ubuntu`). El `--workdir` era la pieza faltante en modo PTY; la causa
+  raíz interna en uProot 0.3.2 queda sin aislar pero el comportamiento es
+  correcto. Pendiente aparte (tableta): `Preparar entorno` falla descargando
+  el toolchain nsh a mitad de stream (github, 85 MB); ver TRABAJO.md.
 
 **P1.0 — Cimientos de UI (§3, obligatorios antes que cualquier pantalla)**
 

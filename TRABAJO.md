@@ -41,13 +41,23 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 - [x] Checks: fmt + clippy + check workspace verdes en host; `aarch64-linux-android` verde
       (de paso: arreglos de clippy del toolchain nuevo en `terminal.rs`/`lib.rs`, commit aparte)
 - [x] Actualizar PLAN.md (entrada P1-T.6)
-- [x] Commit (commit-craft) y **push 2026-12-19** (`2ebe221..441660b`) → CI
-      `build-android.yml` en curso generando el APK
-- [ ] **Tablet (usuario):** instalar APK, preparar entorno, nueva sesión →
-      ¿abre en `projects/`? ¿`ls` muestra el bind? ¿`pwd`?
-- [ ] Pendiente tras diagnóstico: arreglar binds en modo PTY si siguen rotos
-- [ ] Pendiente: probar `apt update` dentro del guest (red/DNS) — requisito para
-      que la terminal sea "operativa" de verdad
+- [x] Commit (commit-craft), push (`2ebe221..441660b`) y **APK de CI instalado en tablet**
+- [x] **Evidencia en tablet 2026-12-19 (P1-T.6 RESUELTO):** la sesión abre directo en
+      `/data/data/com.example.arpia/arpia-env/projects` y los **binds están activos**
+      (`cd ..` + `ls` muestra `projects` y `ubuntu`; dentro se ve el rootfs completo).
+      El `--workdir` era la pieza que faltaba para que los mounts se hicieran visibles
+      en modo PTY (causa raíz interna en uProot 0.3.2 no aislada; comportamiento correcto).
+- [ ] **NUEVO (tableta, 2026-12-19): `Preparar entorno` falla descargando el toolchain nsh:**
+      `✗ fallo al preparar: io error: failed while downloading
+      https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-arm64...`
+      (texto cortado en la transcripción del usuario). Ubuntu sí bajó (30 MB, cdimage);
+      nsh (85 MB, github) se corta a mitad de stream. El work dir quedó con
+      `projects/` y `ubuntu/` pero **sin `nsh/`**. Pendiente: el error completo
+      (causa tras la URL) y reintento (prepare es idempotente); si persiste,
+      agregar reintentos con backoff en `fetch_verified_tarball`.
+      El terminal NO depende de nsh (bash del rootfs), así que se puede seguir probando.
+- [ ] Pendiente: probar `apt update` dentro del guest (red/DNS de uProot) — último
+      requisito para que la terminal sea "operativa" de verdad
 - [ ] Pendiente (decidido con usuario 2026-12-19): run de arranque automático
       (prepare idempotente al iniciar la app, con progreso en UI) — DESPUÉS de
       arreglar el bind
