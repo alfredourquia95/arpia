@@ -124,6 +124,31 @@ Pedido del usuario: "actualizar todo el proyecto arpia a nsh 0.10.1, y usar la
       generado** (run 50576126906, success, artifact `arpia-apk-arm64-v8a` 7 MB).
       Con este APK, una instalación desde cero queda operativa sin chmod manual.
 
+## Definición acordada (2026-12-20): bienvenida + panel principal
+
+El usuario redefinió la primera configuración de la UI (reemplaza el
+WorkspaceStartView de tarjetas del plan anterior). Decisiones suyas:
+
+1. **"Iniciar" espera el entorno** — el botón de bienvenida muestra el
+   progreso del boot-run y solo navega cuando el entorno está listo
+   (error → reintento). Requiere una señal de estado estructurado del
+   prepare (hoy solo hay líneas de log) — encaja con P1.1 (AppStore/bridge).
+2. **Bienvenida en cada arranque** (landing de la app).
+3. **Rail izquierdo** en el panel principal (archetype "sidebar workspace"
+   de las Design Guides NSH: navegación estable + área flex-1).
+4. **Rail v1 solo con Terminal + Procesos** — sin placeholders. Terminal =
+   el hub P1-T tal cual. Procesos = lista de procesos del guest leída de
+   /proc vía exec (Ubuntu Base no trae procps), v1 solo lectura.
+
+PLAN.md reescrito: P1.2 nueva (WelcomeView, MainPanel, Terminal, Procesos),
+P1.3 (flujo de creación con plantillas) DIFERIDO a una futura sección
+"Proyectos" (Fase 2 del maestro), P1.0.3 apunta a WelcomeView/MainPanel.
+
+**Orden de implementación (sin cambios):** P1.0 cimientos (theme.json,
+capa src/ui/, DESIGN.md) → P1.1 estado/bridge → P1.2 pantallas nuevas.
+
+---
+
 ## Cerrado (2026-12-20): P1-T.9 — run de arranque automático
 
 ### Cambio

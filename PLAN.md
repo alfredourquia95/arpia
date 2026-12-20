@@ -416,8 +416,8 @@ Pasos:
   nunca colores ni radios en llamadas.
   *Chequeo:* test headless monta cada control y ejerce sus estados
   (pressed/disabled/focus); `cargo clippy -D warnings` verde.
-- [ ] P1.0.3 `DESIGN.md`: motion inventory de `WorkspaceStartView` (escrito
-  ANTES de su código) + checklist de acabado.
+- [ ] P1.0.3 `DESIGN.md`: motion inventory de `WelcomeView` y `MainPanel`
+  (escrito ANTES de su código) + checklist de acabado.
   *Chequeo:* revisión del inventario contra las guías de diseño de nsh.dev.
 
 **P1.1 — Estado y bridge (la columna vertebral reactiva)**
@@ -431,20 +431,53 @@ Pasos:
   *Chequeo:* test headless con `EngineConfig` stub: inyectar `DomainEvent`
   → la señal correspondiente cambia → binding lo renderiza.
 
-**P1.2 — WorkspaceStartView**
+**P1.2 — Pantalla de bienvenida y panel principal (redefinido 2026-12-20 con
+el usuario; reemplaza al antiguo WorkspaceStartView de tarjetas de plantilla)**
 
-- [ ] P1.2.1 Tres tarjetas (Rust, TSX, Mixed) con preview de archivos
-  generados; selección con estado visible (señal del store, no local).
-  *Chequeo:* test headless monta la vista, tap en "Rust" deja la tarjeta
-  seleccionada (texto/estado verificable por selector de usuario).
-- [ ] P1.2.2 Inputs de nombre y ubicación (controlled: props + `cx.emit`).
-  *Chequeo:* test headless escribe nombre y el binding lo refleja.
-- [ ] P1.2.3 Tap "Crear" → emite `ProjectCreateRequest` hacia el engine.
-  *Chequeo (criterio de salida §8):* test headless: tap "Rust" + "Crear" →
-  `ProjectCreateRequest` emitido (verificado vía efecto observable, no
-  exportando señales).
+Definición acordada (decisiones del usuario 2026-12-20):
 
-**P1.3 — Flujo de creación punta a punta (con A1/A3)**
+1. **"Iniciar" espera el entorno:** el botón de la bienvenida muestra el
+   progreso del boot-run (preparando X% / listo / error con reintento) y solo
+   navega al panel cuando el entorno está preparado. El estado estructurado lo
+   publica el prepare (hoy son líneas de log; hace falta una señal de estado —
+   encaja con P1.1 AppStore/bridge).
+2. **Bienvenida en cada arranque** (es la landing de la app; el boot-run ya
+   corre en segundo plano mientras se ve).
+3. **Panel principal con rail izquierdo** — archetype "sidebar workspace" de
+   las Design Guides (navegación estable + área de trabajo `flex-1`).
+4. **Rail v1 con solo dos secciones reales:** Terminal y Procesos. Los
+   agregados (Proyectos, Git, Agente) entran cuando estén implementados.
+
+- [ ] P1.2.1 `WelcomeView`: identidad de Arpía (nombre + marca + bajada), 2-3
+  propuestas de valor y botón **"Iniciar"** gateado por el estado del entorno
+  (preparando con progreso / listo / error + reintento). Navegación
+  bienvenida ↔ panel por señal dentro de una sola ventana (v1; `NavStack` con
+  back del sistema queda como evolución). Se muestra en cada arranque.
+  *Chequeo:* test headless: con entorno "listo" el tap navega; con
+  "preparando" el botón muestra progreso y no navega.
+- [ ] P1.2.2 `MainPanel`: rail izquierdo (Terminal, Procesos) + área de
+  trabajo `flex-1`; la tira de estado/acciones del entorno (Preparar/Probar +
+  status) vive aquí (tira superior delgada o pie del rail — decidir al
+  implementar, sin perder lo probado en P1-T).
+  *Chequeo:* test headless: selección de sección cambia el área visible.
+- [ ] P1.2.3 Sección **Terminal**: el hub multi-sesión existente (`terminal.rs`,
+  P1-T) muda tal cual al panel; sesiones y binds intactos.
+  *Chequeo:* evidencia en tablet: sesión abre en `projects/` con binds.
+- [ ] P1.2.4 Sección **Procesos**: lista de procesos del **guest** (uProot),
+  leída de `/proc` vía exec (Ubuntu Base no trae procps; sin instalar nada):
+  PID, nombre, estado; refresco periódico; v1 solo lectura (matar proceso =
+  después).
+  *Chequeo:* test headless con ExecPort fake; evidencia en tablet contra el
+  guest real.
+
+**P1.3 — Flujo de creación punta a punta (con A1/A3) — DIFERIDO 2026-12-20**
+
+El flujo de creación con tarjetas de plantilla (Rust/TSX/Mixed), inputs de
+nombre/ubicación y `ProjectCreateRequest` se difiere: la primera configuración
+del usuario es bienvenida + panel (Terminal/Procesos). La creación de proyectos
+vive en una futura sección "Proyectos" (territorio de la Fase 2 del documento
+maestro: Explorer + detección de proyectos). Las tareas P1.3.1/P1.3.2 quedan
+como estaban, pendientes de reactivar con esa sección.
 
 - [ ] P1.3.1 Acción → `ProjectService.create_project` (fake) → `ProjectCreated`
   → bridge → señal → feedback en UI (éxito + estado loading).
