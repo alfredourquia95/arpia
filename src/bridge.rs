@@ -1,0 +1,82 @@
+//! The engine bridge (PLAN.md P1.1.2, the qrush-bridge pattern):
+//! background threads produce [`BridgeEvent`]s on a bounded channel; the
+//! drainer — a `set_interval` owned by the root component — coalesces
+//! whatever arrived each tick and writes the [`AppStore`] signals. The
+//! engine returns values; only the drainer writes signals, and nothing
+//! heavy runs on the engine thread.
+//!
+//! The channel is `std::sync::mpsc::sync_channel` — bounded, like the
+//! PLAN.md "tokio" wording intends, but tokio's `Receiver::try_recv`
+//! needs `&mut` while `set_interval` takes a plain `Fn`; std's
+//! `Receiver::try_recv(&self)` fits it with no dependencies (the shape
+//! qrush's crossbeam channel had). A full channel drops events instead
+//! of stalling producers: the env state coalesces to the latest and the
+//! log lines are display-only.
+
+use std::sync::RwLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::Duration;
+
+use arpia_engine::services::env::EnvState;
+use nsh_core::prelude::*;
+
+use crate::store::AppStore;
+
+/// What background threads tell the UI: the structured environment state
+/// and log lines. Values, never signals — the drainer projects them.
+#[derive(Debug)]
+pub enum BridgeEvent {
+    /// The structured environment state (WelcomeView's "Iniciar" gate).
+    Env(EnvState),
+    /// One log line (the status strip shows the latest).
+    Line(String),
+}
+
+/// The current engine's sender. A per-engine `RwLock` on purpose (qrush's
+/// lesson): a global `OnceLock` would keep the first engine's sender
+/// forever — a second engine would publish into the void.
+static EVENTS: RwLock<Option<SyncSender<BridgeEvent>>> = RwLock::new(None);
+
+/// Where background threads publish events; `None` before [`start`].
+pub fn event_sender() -> Option<SyncSender<BridgeEvent>> {
+    EVENTS.read().ok().and_then(|guard| guard.clone())
+}
+
+/// Emits one event: a full channel or no bridge drops it (the env state
+/// coalesces to the latest; nothing here needs backpressure — the PTY is
+/// not on this channel).
+pub fn emit(event: BridgeEvent) {
+    if let Some(tx) = event_sender() {
+        let _ = tx.try_send(event);
+    }
+}
+
+/// Starts the bridge for one engine: installs a fresh sender and spawns
+/// the drainer. The drainer's `set_interval` is owned by the calling
+/// component — closing that component closes the drainer (PLAN.md P1.1.2
+/// lifecycle), so call it from the root's body.
+pub fn start(store: &AppStore) {
+    let (tx, rx) = sync_channel::<BridgeEvent>(256);
+    if let Ok(mut guard) = EVENTS.write() {
+        *guard = Some(tx);
+    }
+    let store = *store;
+    set_interval(Duration::from_millis(150), move || {
+        // Coalesce the tick: the latest state and the latest line win,
+        // one signal write per tick at most.
+        let mut env = None;
+        let mut line = None;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                BridgeEvent::Env(state) => env = Some(state),
+                BridgeEvent::Line(text) => line = Some(text),
+            }
+        }
+        if let Some(state) = env {
+            store.set_env(state);
+        }
+        if let Some(text) = line {
+            store.push_line(text);
+        }
+    });
+}
