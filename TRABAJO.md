@@ -8,7 +8,70 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.3a CERRADA — agente vivo en tablet, sigue P1.3b
+## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 1 (contrato + feed persistente)
+
+### Tanda 1 de P1.3b (2026-12-21): huecos de contrato + `proc_feed` persistente
+
+- **Contrato (huecos 1–4 y 6 resueltos, `core/src/agent.rs`):**
+  - `hello` y `hello_ack` llevan `id: Option<u64>` (hueco 2): el cliente
+    manda el hello con id 0 (constante, no colisiona con `next_id` que
+    arranca en 1) y el handshake correlaciona por id; tolerante con
+    daemons viejos que no ecoan.
+  - `ServerMessage::Error` lleva `id` (hueco 1): los errores del dispatch
+    (`not_implemented` vía `ClientMessage::correlation_id()`, errores de
+    exec) entran a la ruta de correlación y resuelven su waiter en vez de
+    caer al canal de eventos por timeout.
+  - `ServerMessage::ExecResult.killed: bool` (hueco 4): el daemon marca
+    `killed: true` cuando el timeout mata al proceso (`code: None`).
+  - `proc/delta` **sale de `response_id`** en el dispatcher del motor
+    (hueco 3): los deltas siempre son pushes; el id del watch queda solo
+    como trazabilidad.
+  - Hueco 6 decidido: **la validación de `compatibility_key` vive en el
+    cliente** (el daemon anuncia el suyo; el motor compara con el manifest
+    del store) — documentado en el campo `hello.compatibility_key`.
+  - Hueco 5 (reconexión idempotente): el daemon ya responde a cada `hello`
+    (re-hello = re-ack); la sesión reutilizable real queda posposta — el
+    respawn crea PipeSession nueva, que es lo que consume `proc_feed`.
+- **`engine/src/services/proc_feed.rs` (nuevo):** feed persistente — hilo
+  dueño de un `AgentClient` que conecta (config del manifest, mismos
+  prerequisitos que Diagnósticos), se suscribe `proc/watch` (500 ms,
+  cpu+mem) y aplica snapshot/deltas a una tabla versionada tras `Mutex`.
+  Respawn con backoff: muerte o handshake fallido → 1 s ×2 tope 30 s,
+  reset tras handshake exitoso; prerequisito faltante (rootfs/manifest/
+  binario) reintenta cada 5 s sin tormenta de errores (el boot-run lo
+  arregla solo). Los últimos rows quedan visibles mientras reconecta.
+- **`services/process.rs` ELIMINADO** (el scrape sed vive en el historial,
+  commit anterior a este): `ProcessRow` ahora sale de `ProcessInfo` del
+  daemon y trae `cpu_pct` + `mem_rss_kb`.
+- **UI (`src/processes.rs`):** consume `ProcFeed` (drainer 500 ms sigue
+  igual, compara `version()` y clonea solo en cambio); nueva columna
+  **CPU%** (1 decimal, "–" sin muestra aún).
+- **Asset del daemon regenerado:** cross-build
+  `aarch64-unknown-linux-gnu` static-pie strip (NEEDED=0, 1.5 MB) con los
+  cambios de contrato; smoke de round-trip en el host (python, frames
+  reales): hello_ack con id, pong, snapshot 11 procesos, delta, exec
+  timeout → `killed: true`, `not_implemented` con id, shutdown 0.
+- **Limitación hallada en el smoke (posponer):** el `duration_ms` de un
+  exec que muere por timeout incluye el drenaje de los pipes hasta EOF —
+  si el hijo deja nietos con el pipe abierto, el resultado llega tarde
+  (el daemon solo mata al hijo directo). Candidato: matar el grupo de
+  procesos (`setsid`/`killpg`) o no esperar EOF tras kill.
+- Gates: `validate-fast.sh` verde, check Android de libs verde (solo el
+  warning preexistente `UPROOT_BIN`), sin tests nuevos. Wrapper nuevo del
+  check Android: `/tmp/ndk-ar.sh` (llvm-ar) — `CC_aarch64_linux_android` +
+  `AR_aarch64_linux_android` son las vars que usa cc-rs.
+
+### Falta de P1.3b (después de la tanda 1)
+
+1. Explorador estilo Files (§11.5): FS nativo + notify + gix.
+2. Kill de sesión con árbol (supervisor de sesiones + `session/kill`).
+3. RAM libre/total real en la vista (mezcla real-vs-fake, D3).
+4. (de P1.3a) Toolchain rustup/cargo en el store: el manifest lo declara;
+   la instalación real vía rustup dentro del guest falta.
+
+---
+
+## Estado anterior (2026-12-21): P1.3a CERRADA — agente vivo en tablet
 
 Plan aprobado por el usuario (agente + fast-path FS + workspace/store) e
 integrado en **PLAN.md §11** con correcciones verificadas contra el código:
@@ -61,7 +124,7 @@ renumberado (diferido a Fase 2 "Proyectos").
 - Gates del orquestador: `validate-fast.sh` verde, check Android
   engine+app verde (solo el warning preexistente `UPROOT_BIN`).
 
-### Huecos de contrato reportados por C y D (resolver en P1.3b)
+### Huecos de contrato reportados por C y D — RESUELTOS en la tanda 1 de arriba
 
 1. `ServerMessage::Error` sin `id`: los errores no se correlacionan con su
    petición (caen al canal de eventos; el waiter falla por timeout).
@@ -125,13 +188,7 @@ Guion que se corrió:
 5. **Regresión**: Terminal y Procesos deben seguir funcionando (los binds
    lógicos son aditivos pero cambian el set de mounts de las sesiones).
 
-### Siguiente (P1.3b)
-
-1. Respawn con backoff, client persistente, vista Tasks/Procesos con
-   `proc/watch` real (reemplaza el scrape sed de ProcessService), huecos de
-   contrato (sección "Huecos" arriba).
-2. Toolchain rustup/cargo en el store (manifest ya lo declara; la instalación
-   real vía rustup dentro del guest falta).
+### Siguiente — ver "Falta de P1.3b" al inicio del archivo
 
 **Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
 clippy `-D warnings` + check host + check Android de libs + gate
