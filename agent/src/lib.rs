@@ -150,12 +150,15 @@ where
         'main: loop {
             match read_client_message(input) {
                 Ok(ClientMessage::Hello {
-                    protocol_version, ..
+                    id,
+                    protocol_version,
+                    ..
                 }) => {
                     if protocol_version != PROTOCOL_VERSION {
                         send(
                             &msg_tx,
                             ServerMessage::Error {
+                                id,
                                 code: error_codes::VERSION_MISMATCH.to_owned(),
                                 message: format!(
                                     "el daemon habla el protocolo v{PROTOCOL_VERSION}; el cliente se identificó con v{protocol_version}"
@@ -166,6 +169,7 @@ where
                         send(
                             &msg_tx,
                             ServerMessage::HelloAck {
+                                id,
                                 agent_version: env!("CARGO_PKG_VERSION").to_owned(),
                                 pid: std::process::id(),
                                 rootfs_id: ident.rootfs_id.clone(),
@@ -220,7 +224,8 @@ where
                 Ok(other) => {
                     // Superficies de P1.3b/c: `not_implemented` en vez de
                     // omitirse en silencio (política de capacidades, doc del
-                    // módulo).
+                    // módulo). El `id` de la petición se ecoa para que el
+                    // cliente correlacione el error con su waiter.
                     let _ = msg_tx.send(WriterCmd::Msg(not_implemented(&other)));
                 }
                 Err(err) => {
@@ -234,9 +239,12 @@ where
                         // Header/Json: responder y continuar.
                         FrameError::Header(_) | FrameError::Json(_) => {}
                     }
+                    // Sin id: el frame era ilegible, no hay petición que
+                    // correlacionar.
                     send(
                         &msg_tx,
                         ServerMessage::Error {
+                            id: None,
                             code: error_codes::INVALID_REQUEST.to_owned(),
                             message: err.to_string(),
                         },
@@ -284,6 +292,7 @@ fn not_implemented(msg: &ClientMessage) -> ServerMessage {
         _ => ("petición", "milestone no mapeado"),
     };
     ServerMessage::Error {
+        id: msg.correlation_id(),
         code: error_codes::NOT_IMPLEMENTED.to_owned(),
         message: format!(
             "{feature} no está implementado en el esqueleto P1.3a; llega en {milestone}"

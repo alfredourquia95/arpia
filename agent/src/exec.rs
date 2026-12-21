@@ -16,8 +16,9 @@
 //!
 //! Con `timeout_ms` el worker sondea `try_wait` cada 20 ms; al vencer hace
 //! `kill()` + `wait()` (rejoen explícito: nunca quedan hijos zombis ni
-//! colgando del timeout) y reporta `code: None` —la convención del protocolo
-//! es que `None` significa "murió por señal o timeout". Se elige sondeo en
+//! colgando del timeout) y reporta `code: None` con `killed: true` —la
+//! convención del protocolo es que `None` significa "murió por señal o
+//! timeout" y `killed` distingue el timeout del resto. Se elige sondeo en
 //! vez de `recv_timeout` de un hilo waiter porque el waiter quedaría **dueño
 //! del `Child`** y este hilo no podría matarlo (no hay API std para matar por
 //! pid sin `libc`).
@@ -61,6 +62,9 @@ pub(crate) struct Request {
 /// un spawn imposible se reporta como [`ServerMessage::Error`] de IO.
 pub(crate) fn spawn(out: &Sender<WriterCmd>, req: Request) {
     let out_for_closure = out.clone();
+    // El id se copia antes de mover `req` al closure: la ruta de error del
+    // spawn lo necesita para correlacionar.
+    let err_id = req.id;
     let handle = std::thread::Builder::new()
         .name("exec".to_owned())
         .spawn(move || run(&out_for_closure, req));
@@ -68,6 +72,7 @@ pub(crate) fn spawn(out: &Sender<WriterCmd>, req: Request) {
         // El hilo no pudo crearse (agotamiento de recursos del guest):
         // reportar como error de IO en vez de dejar un resultado silencioso.
         let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+            id: err_id,
             code: error_codes::IO.to_owned(),
             message: "no se pudo crear el hilo de exec".to_owned(),
         }));
@@ -95,6 +100,7 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
             // pide `ExecResult`, pero sin child no hay stdout/code que
             // reportar; `Error { io }` es la señal honesta para la UI.
             let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+                id: req.id,
                 code: error_codes::IO.to_owned(),
                 message: format!("no se pudo spawn {:?}: {err}", req.cmd),
             }));
@@ -114,9 +120,10 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
     // `Child` y este hilo no podría hacer `kill()` al vencer (no hay API std
     // para matar por pid sin `libc`). El sondeo de 20 ms da la misma
     // garantía: al vencer, `kill()` + `wait()` explícitos (rejoen: nunca
-    // quedan zombis ni hijos colgando del timeout) y `code: None`.
-    let status = match req.timeout_ms {
-        None => child.wait().ok(),
+    // quedan zombis ni hijos colgando del timeout), `code: None` y
+    // `killed: true`.
+    let (status, killed) = match req.timeout_ms {
+        None => (child.wait().ok(), false),
         Some(timeout_ms) => wait_with_timeout(&mut child, timeout_ms),
     };
 
@@ -128,6 +135,7 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
     let _ = out.send(WriterCmd::Msg(ServerMessage::ExecResult {
         id: req.id,
         code,
+        killed,
         stdout,
         stderr,
         duration_ms,
@@ -136,24 +144,25 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
 
 /// Sondeo `try_wait` con suelo de timeout: al vencer, `kill()` + `wait()`
 /// explícitos (mata y rejoen: nunca zombis ni hijos colgando del timeout).
-/// Devuelve `None` en timeout (la convención del protocolo es `code: None`
-/// para señal/timeout).
-fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> Option<ExitStatus> {
+/// Devuelve `(None, true)` en timeout; `(Some(status), false)` en términos
+/// normales. Un error de wait impráctico se reporta como término sin
+/// exit-code.
+fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> (Option<ExitStatus>, bool) {
     const POLL: Duration = Duration::from_millis(20);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
+            Ok(Some(status)) => return (Some(status), false),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait(); // rejoen explícito
-                    return None;
+                    return (None, true);
                 }
                 std::thread::sleep(POLL);
             }
             // Error de wait (impráctico en Linux): tratar como término.
-            Err(_) => return None,
+            Err(_) => return (None, false),
         }
     }
 }

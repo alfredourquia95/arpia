@@ -18,9 +18,9 @@
 //! no `PR_SET_PDEATHSIG`, §11.8.1), so the dispatcher ends the stream with
 //! an [`AgentEvent::Died`] and wakes every pending waiter with
 //! [`AgentError::Dead`]; [`AgentClient::is_alive`] then reports `false`.
-//! Automatic respawn with backoff is P1.3b — the seam is exactly that:
-//! observe `Died` (or `is_alive() == false`) and call [`AgentClient::connect`]
-//! again.
+//! The persistent connection with respawn and backoff lives in
+//! [`crate::services::proc_feed`] (P1.3b): it observes the death and calls
+//! [`AgentClient::connect`] again.
 //!
 //! Errors: a dedicated [`AgentError`] instead of [`arpia_core::error::CoreError`],
 //! because the protocol needs variants core does not have (handshake
@@ -103,8 +103,10 @@ pub enum AgentError {
     Handshake(String),
     /// No correlated response arrived within the configured timeout.
     Timeout,
-    /// The agent stream ended (EOF/IO): the client is dead. Respawning
-    /// with backoff is P1.3b; reconnect via [`AgentClient::connect`].
+    /// The agent stream ended (EOF/IO): the client is dead. The
+    /// persistent feed ([`crate::services::proc_feed`]) respawns with
+    /// backoff; for an ephemeral client, reconnect via
+    /// [`AgentClient::connect`].
     Dead,
 }
 
@@ -149,6 +151,9 @@ struct AgentIdentity {
 pub struct ExecOutcome {
     /// Exit code; `None` when the process died by signal or timeout.
     pub code: Option<i32>,
+    /// `true` when the daemon killed the process because `timeout_ms`
+    /// elapsed (P1.3b: distinguishes timeout from a plain signal).
+    pub killed: bool,
     /// Captured stdout.
     pub stdout: String,
     /// Captured stderr.
@@ -202,12 +207,17 @@ impl AgentClient {
             .take_receiver()
             .ok_or_else(|| AgentError::Transport("inbound channel missing".to_owned()))?;
 
+        // Id fijo del handshake: el `next_id` del cliente arranca en 1, así
+        // que 0 nunca colisiona con una petición correlacionada (P1.3b: el
+        // hello viaja por la ruta de correlación).
+        const HANDSHAKE_ID: u64 = 0;
         let hello = ClientMessage::Hello {
+            id: Some(HANDSHAKE_ID),
             protocol_version: PROTOCOL_VERSION,
             client: CLIENT_NAME.to_owned(),
             compatibility_key: config.compatibility_key.clone(),
         };
-        let identity = match Self::handshake(&session, &mut rx, hello, config) {
+        let identity = match Self::handshake(&session, &mut rx, hello, HANDSHAKE_ID, config) {
             Ok(identity) => identity,
             Err(err) => {
                 Self::dispose(session);
@@ -246,13 +256,16 @@ impl AgentClient {
         })
     }
 
-    /// Sends `hello` and waits for a matching `hello_ack`. The handshake
-    /// runs before the dispatcher starts because neither `hello` nor
-    /// `hello_ack` carry an id to correlate by (contract gap, reported).
+    /// Sends `hello` and waits for the `hello_ack` echoing the handshake
+    /// id (P1.3b: the handshake rides the correlation route — an `error`
+    /// echoing the id surfaces its message; a version-mismatch `error`
+    /// without id is also accepted during the handshake for robustness
+    /// against older daemons).
     fn handshake(
         session: &PipeSession,
         rx: &mut Receiver<PipeIn>,
         hello: ClientMessage,
+        id: u64,
         config: &AgentConfig,
     ) -> Result<AgentIdentity, AgentError> {
         session
@@ -261,12 +274,17 @@ impl AgentClient {
         let ack = loop {
             match rx.recv_timeout(config.handshake_timeout) {
                 Ok(PipeIn::Frame(ServerMessage::HelloAck {
+                    id: ack_id,
                     agent_version,
                     pid,
                     rootfs_id,
                     compatibility_key,
                     capabilities,
                 })) => {
+                    // Tolerante: un daemon viejo no ecoa el id.
+                    if ack_id.is_some_and(|echoed| echoed != id) {
+                        continue;
+                    }
                     break AgentIdentity {
                         agent_version,
                         pid,
@@ -277,7 +295,14 @@ impl AgentClient {
                 }
                 // The daemon answers a version mismatch with `error`
                 // (version_mismatch); surface its message.
-                Ok(PipeIn::Frame(ServerMessage::Error { code, message })) => {
+                Ok(PipeIn::Frame(ServerMessage::Error {
+                    id: err_id,
+                    code,
+                    message,
+                })) => {
+                    if err_id.is_some_and(|echoed| echoed != id) {
+                        continue;
+                    }
                     return Err(AgentError::Handshake(format!("{code}: {message}")));
                 }
                 // Unsolicited frame before the ack: ignore and keep waiting.
@@ -425,12 +450,14 @@ impl AgentClient {
         )? {
             ServerMessage::ExecResult {
                 code,
+                killed,
                 stdout,
                 stderr,
                 duration_ms,
                 ..
             } => Ok(ExecOutcome {
                 code,
+                killed,
                 stdout,
                 stderr,
                 duration_ms,
@@ -528,13 +555,15 @@ fn now_ms() -> u64 {
 }
 
 /// Extracts the correlation id of a server frame, when it carries one.
-/// `ServerMessage::Error` has no id (contract gap, reported): error frames
-/// land on the event channel instead of resolving a pending request.
+/// `ProcDelta` is deliberately absent (P1.3b contract fix): deltas always
+/// ride the event channel as pushes — they carry the watch id for
+/// traceability but must never resolve a pending request, or a slow
+/// snapshot could be "answered" by a delta.
 fn response_id(msg: &ServerMessage) -> Option<u64> {
     match msg {
         ServerMessage::Pong { id, .. }
         | ServerMessage::ProcSnapshot { id, .. }
-        | ServerMessage::ProcDelta { id, .. }
+        | ServerMessage::Error { id, .. }
         | ServerMessage::FsMutateAck { id, .. }
         | ServerMessage::ExecResult { id, .. } => *id,
         _ => None,

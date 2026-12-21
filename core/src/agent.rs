@@ -101,13 +101,22 @@ pub enum ClientMessage {
     /// Handshake de conexión/sesión: identifica al cliente y la distro.
     #[serde(rename = "hello")]
     Hello {
+        /// Id opcional: el daemon lo ecoa en [`ServerMessage::HelloAck`]
+        /// (o en el `error` de version mismatch) para correlacionar el
+        /// handshake por la misma ruta que el resto de peticiones
+        /// (hueco de contrato 2, resuelto en P1.3b).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
         /// Versión de protocolo del cliente; el daemon la compara con
         /// [`PROTOCOL_VERSION`] y responde `error` si no coincide.
         protocol_version: u32,
         /// Quién habla: `arpia-engine`, `arpia-cli`…
         client: String,
         /// [`CompatibilityKey`](arpia_core::store::CompatibilityKey) del
-        /// rootfs (ej. `ubuntu-noble-arm64`).
+        /// rootfs (ej. `ubuntu-noble-arm64`). El daemon NO lo valida:
+        /// anuncia el suyo en `hello_ack` y el motor compara con el
+        /// manifest del store (decisión P1.3b: la validación vive en el
+        /// cliente, que es quien conoce el manifest).
         compatibility_key: String,
     },
     /// Latencia/latido: el daemon responde [`ServerMessage::Pong`] con el
@@ -218,6 +227,29 @@ pub enum ClientMessage {
     Shutdown,
 }
 
+impl ClientMessage {
+    /// El id de correlación de la petición, si la lleva (P1.3b: los
+    /// errores generados en el dispatch —`not_implemented`, frames
+    /// corruptos— lo ecoan para poder resolverse como respuesta).
+    #[must_use]
+    pub fn correlation_id(&self) -> Option<u64> {
+        match self {
+            Self::Hello { id, .. }
+            | Self::Ping { id, .. }
+            | Self::ProcWatch { id, .. }
+            | Self::FsMutate { id, .. }
+            | Self::ExecOneShot { id, .. } => *id,
+            Self::AptSubscribeProgress
+            | Self::LspStart { .. }
+            | Self::LspMsg { .. }
+            | Self::LspStop { .. }
+            | Self::SessionList
+            | Self::SessionKill { .. }
+            | Self::Shutdown => None,
+        }
+    }
+}
+
 /// Guest → client (PLAN.md §11.3). Discriminador en el campo `type`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -225,6 +257,9 @@ pub enum ServerMessage {
     /// Respuesta al `hello`: identidad y capacidades del daemon.
     #[serde(rename = "hello_ack")]
     HelloAck {
+        /// Id ecoado del `hello` (P1.3b: correlación del handshake).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
         /// Versión del binario arpia-agent.
         agent_version: String,
         /// Pid del daemon dentro del guest.
@@ -319,6 +354,11 @@ pub enum ServerMessage {
         id: Option<u64>,
         /// Exit code; `None` cuando el proceso murió por señal o timeout.
         code: Option<i32>,
+        /// `true` cuando el daemon mató al proceso por vencer
+        /// `timeout_ms` (P1.3b: distingue timeout de señal en el
+        /// [`code`](Self::code) `None`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        killed: bool,
         /// stdout capturado completo.
         stdout: String,
         /// stderr capturado completo.
@@ -342,11 +382,24 @@ pub enum ServerMessage {
     /// Error genérico: código de [`error_codes`] + mensaje legible.
     #[serde(rename = "error")]
     Error {
+        /// Id de la petición que originó el error, cuando se puede
+        /// correlacionar (P1.3b: los errores entran a la ruta de
+        /// correlación en vez de caer siempre al canal de eventos).
+        /// `None` para errores sin petición (frame corrupto, error
+        /// previo al `hello`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
         /// Código_machine entre los de [`error_codes`].
         code: String,
         /// Mensaje legible para el registro y la UI.
         message: String,
     },
+}
+
+/// `skip_serializing_if` para el flag `killed` (el campo omitido en el
+/// cable cuando es `false` mantiene los frames cortos).
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Por qué un frame no se pudo leer o escribir.
