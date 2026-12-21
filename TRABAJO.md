@@ -8,7 +8,36 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 2 (RAM + kill) verificada en tablet
+## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 3 (bug del cierre + contadores), commit `3036090` SIN pushear
+
+### Tanda 3 de P1.3b (2026-12-21): fix del segundo toque + contador de procesos
+
+Reporte del usuario con el APK de la tanda 2: "cuando toque la segunda
+vez no desapareció" (la fila se arma en rojo "?" pero el segundo toque
+no cierra) y pide un indicador de memoria + contador de procesos para
+ver si un kill "resta o mantiene igual".
+
+- **Diagnóstico:** la RAM por fila SÍ funciona — el daemon llena
+  `mem_rss_kb` (verificado en host: 9/11 procesos con valor;
+  `procfs.rs:read_vm_rss_kb` desde `/proc/<pid>/status`). El bug del
+  cierre apunta al botón de dos ramas `when/otherwise`: al armar la
+  fila nsh reconstruía el elemento y el segundo toque no llegaba a su
+  handler. No se pudo reproducir en guest en esta VM (el rootfs de
+  jcode rompe el init de std del daemon bajo uProot; en tablet sí
+  corre) — el fix va por simplicidad estructural.
+- **Fix (`src/processes.rs`, commit `3036090`):** `close_button` es
+  ahora **un solo botón estable** por fila — un único `on_press` que
+  lee `confirm` en el momento del press y decide armar o matar; el
+  look (color, glifo ✕/?) es reactivo sobre la misma señal. Ningún
+  rebuild puede comerse el segundo toque.
+- **Contador (pedido del usuario):** línea de estado bajo el header:
+  `N procesos · X MB en RAM` (recuento vivo + suma de RSS). Al matar
+  un proceso la fila desaparece Y el total baja — forma de verificar
+  que el kill quedó aplicado.
+- Gates: `validate-fast.sh` verde, check Android del app verde (solo
+  el warning preexistente `env_logger`). Sin cambios en `agent/` →
+  asset NO se regeneró (no hace falta). **Commit local, falta push +
+  CI → APK.**
 
 ### Tanda 2 de P1.3b (2026-12-21): columna RAM + cerrar proceso
 
