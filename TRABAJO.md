@@ -8,7 +8,54 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-20, noche)
+## Estado actual (2026-12-21): P1.3 — Conexión 1:1 ARRANCADA
+
+Plan aprobado por el usuario (agente + fast-path FS + workspace/store) e
+integrado en **PLAN.md §11** con correcciones verificadas contra el código:
+fases **P1.3a Cimientos / P1.3b Superficies / P1.3c Avanzado**, decisiones
+D1 (agente = asset embebido cross-compilado en CI), D2 (no mover `nsh/`;
+`store/` en paralelo), D3 (Recursos mezcla real-vs-fake), D4 (transporte del
+agente con evidencia, §11.8.1). El viejo "P1.3 Flujo de creación" queda
+renumberado (diferido a Fase 2 "Proyectos").
+
+### Hecho hoy con subagentes (2026-12-21)
+
+- **A (investigación uProot) — RESUELTO: pipes persistentes GO.** uProot 0.3.4
+  no toca el stdio del guest (hereda fds; el código TTY es aditivo,
+  `main.c:4069-4080`); supervisor subreaper mantiene vivo el árbol
+  `app → supervisor → guest` y **reenvía señales** al guest. Kill correcto =
+  **SIGTERM al supervisor** (SIGKILL lo dejaría huérfano vivo). No hay
+  PDEATHSIG: si la app muere, el agente debe salir en EOF/EPIPE.
+  `--anti-lmkd` sacrifica al guest (posponer), `--bg` añade latencia (no para
+  daemon RPC), `--kill-on-exit` siempre. qrush-ide no tiene patrón de agente
+  (solo one-shot + PTY). Detalle completo y 7 huecos de tablet en PLAN.md
+  §11.8.1-8; fuente del repo en `/tmp/uproot-src`.
+- **B (código core) — HECHO:** `core/src/path_resolver.rs` (lógico ↔ físico,
+  guardián de rutas virtuales `/proc /sys /dev /run`, `WorkDirs` con los
+  nombres físicos reales `ubuntu/projects/nsh/bin/store`) y `core/src/store.rs`
+  (`StoreManifest` serde con validación, newtype `CompatibilityKey`
+  `distro-codename-arch`, `StoreSubdir`, `CacheCategory`, `profile_script()`
+  generado del manifest). Deps nuevas en core: serde + serde_json (documentado).
+  Gate `validate-fast.sh` verde; 5 tests existentes pasan; sin tests nuevos.
+
+### Siguiente (tras A y B)
+
+1. `engine/src/infra/agent.rs` (cliente del protocolo: framing LSP,
+   hello/ping, respawn) + crate `arpia-agent` esqueleto (/proc snapshot).
+2. Transporte del agente según evidencia de A (PipePort o PTY raw).
+3. Layout `store/` + enlaces Prepare (`/workspace`, `/opt/arpia`,
+   `/etc/profile.d/arpia.sh`) + toolchain rustup/cargo en store.
+4. Verificaciones de tablet (§11.8.2-5: supervivencia LMK, latencias, mapeo,
+   progreso apt) — requieren dispositivo del usuario.
+
+**Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
+clippy `-D warnings` + check host + check Android de libs + gate
+`scripts/validate-fast.sh`); TRABAJO.md vivo; **preguntar antes de pushear**
+(docs-only → `[skip ci]`, código → CI genera APK de tablet).
+
+---
+
+## Estado anterior (2026-12-20, noche)
 
 **Cerrado hoy:** P1-T.7 (DNS guest, doble fix: resolv.conf real + modo 0644),
 P1-T.8 (symlink `nsh` en el guest), P1-T.9 (run de arranque automático —

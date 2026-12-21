@@ -540,7 +540,9 @@ Definición acordada (decisiones del usuario 2026-12-20):
   fake queda sustituido por la regla "sin tests"; evidencia en tablet
   pendiente.
 
-**P1.3 — Flujo de creación punta a punta (con A1/A3) — DIFERIDO 2026-12-20**
+**Flujo de creación punta a punta (con A1/A3) — DIFERIDO 2026-12-20**
+(renumberado 2026-12-21: el número **P1.3** lo ocupa ahora "Conexión 1:1", §11;
+este flujo sigue diferido al territorio "Proyectos" de la Fase 2 del maestro)
 
 El flujo de creación con tarjetas de plantilla (Rust/TSX/Mixed), inputs de
 nombre/ubicación y `ProjectCreateRequest` se difiere: la primera configuración
@@ -558,3 +560,222 @@ como estaban, pendientes de reactivar con esa sección.
 
 **Cierre de fase:** `scripts/validate-fast.sh` verde → commits commit-craft →
 push → memoria actualizada.
+---
+
+## 11. P1.3 — Conexión 1:1 (Agente + Fast-Path FS + Workspace/Store)
+
+Aprobado 2026-12-21 (plan del usuario + correcciones verificadas contra el
+código). Objetivo: de "terminal funcional dentro de uProot" a **entorno de
+desarrollo casi nativo** para Rust en Android: UI reactiva con sensación de
+gestor real, tres planos desacoplados, workspace global de dependencias fuera
+del rootfs y explorador de archivos propio.
+
+### 11.1 Nomenclatura (corrección)
+
+`/workspace/arpia` es la ruta del **IDE de desarrollo**, no del guest. Rutas
+lógicas canónicas dentro del guest:
+
+| Ruta lógica (guest/UI) | Ruta física (Android, privado) |
+| --- | --- |
+| `/` | `arpia-env/rootfs/` (hoy: `arpia-env/ubuntu/`) |
+| `/workspace` | `arpia-env/projects/` (ya existe, probado P1-U.4/P1-T.6) |
+| `/opt/arpia` | `arpia-env/store/` (nuevo) |
+| `/root` o `/home/arpia` | dentro de `rootfs/` |
+
+Físico: `/data/data/com.alfredourquia95.arpia/arpia-env/`. Reglas: `projects/`
+y `store/` viven **fuera** del rootfs; el rootfs solo lleva sistema, config de
+distro y `/var/lib/dpkg`; nunca `target/` de Cargo ni `node_modules` nativos
+dentro de `store/`; `store/` particionable por `compatibility-key`
+(ej. `ubuntu-noble-arm64`). Preparar recrea enlaces/montajes lógicos y perfiles
+de entorno tras cada actualización de rootfs. **La UI nunca expone rutas crudas
+`/data/data/...` salvo bajo demanda técnica.**
+
+### 11.2 Los tres planos
+
+**Plano de datos — Fast-Path FS nativo (Android/Rust).** Listados, navegación,
+preview, búsqueda y `git status/diff` vía **gix** leen el rootfs/projects/store
+**directo desde Android** (objetivo sub-ms, cero round-trips). Cambios observados
+con **notify** sobre el storage privado (inotify del lado Android; el inotify
+dentro de proot no se confía). Frontera de escritura (regla dura): lecturas y
+estado git nativos; mutaciones sensibles (chmod/chown, escrituras de sistema,
+git writes/hooks, apt/dpkg) **siempre vía daemon**; escrituras simples dentro de
+`projects/` pueden ser nativas si no hay overlay afectando esa ruta; rutas
+virtuales del kernel (`/proc /sys /dev /run`) nunca nativas — por daemon u
+ocultas en el explorador; con `--upper/--lower/--ephemeral` las vistas
+sistema/overlay se resuelven por daemon (uProot 0.3.4 tiene OverlayFS real —
+verificado en strings del binario).
+
+**Plano de control — daemon `arpia-agent` en el guest.** Binario Rust estático
+aarch64 (musl), instalado en `/opt/arpia/bin/arpia-agent`. Responsabilidades:
+`/proc` real del guest con snapshots/deltas estructurados (reemplaza el
+scraping `sed` de `ProcessService`); progreso apt/dpkg normalizado a eventos;
+multiplexado LSP (framing Content-Length); mutaciones FS sensibles y comandos
+one-shot con semántica Linux real; supervisor de sesiones. Transporte:
+**preferido stdio persistente con pipes (sin PTY)**; fallback `PtyPort` en modo
+raw (`cfmakeraw`, sin eco, sin ONLCR, `setsid()`, SIGHUP ignorado) — decisión
+pendiente de la verificación §11.8.1. Ciclo de vida: spawn lazy al primer uso
+de control (excepción: durante Preparar para streamear progreso, con
+idle-timeout); handshake idempotente `hello/hello_ack`; idle-timeout 60–120 s +
+RPC `shutdown`; respawn por el motor si el pipe muere. Flags uProot recomendados
+(todos **verificados** en el binario 0.3.4): `--anti-lmkd`, `--fake-ram`,
+`--fake-cpus`, `--max-procs`, `--cpu-pin`, y de paso `--kill-on-exit` (mata el
+árbol del guest al salir — criterio de aceptación 11.10), `--bg/--low-prio`,
+`--oom-adj`, `--hard-ram`.
+
+**Plano de ejecución — PTYs interactivos.** Terminales sobre `PtyPort` (probado
+en tablet, P1-T.5/T.6), resize/kill/callback intactos; "Abrir terminal aquí"
+desde el explorador abre PTY en la ruta lógica; tareas largas (cargo build/test,
+apt) como one-shot controlado o tarea visible en Tasks.
+
+### 11.3 Protocolo `arpia-agent` v1
+
+Framing estilo LSP: `Content-Length: <N>\r\n\r\n<JSON de N bytes>`.
+
+- Client → Guest: `hello {protocol_version, client, compatibility_key}`,
+  `ping {ts}`, `proc/watch {interval_ms, include_cpu, include_mem}`,
+  `apt/subscribe_progress {}`, `lsp/start|msg|stop`,
+  `fs/mutate {op, path, args}`, `exec/one_shot {cmd, args, cwd, env, timeout_ms}`,
+  `session/list {}`, `session/kill {pid}`, `shutdown {}`.
+- Guest → Client: `hello_ack {agent_version, pid, rootfs_id, compatibility_key,
+  capabilities}`, `pong {ts}`, `proc/snapshot {ts, processes[]}`,
+  `proc/delta {ts, upserts[], removals[]}`, `apt/progress {phase, package,
+  percent?, raw?}`, `lsp/msg {session_id, payload}`, `fs/mutate_ack`,
+  `exec/result {code, stdout, stderr, duration_ms}`, `session/event`,
+  `error {code, message}`.
+
+Rendimiento/backpressure: deltas de CPU/RAM cada 300–500 ms **máximo** y solo
+con la vista Tasks/Procesos visible; transiciones de estado (nace/muere)
+inmediatas; nunca snapshot completo de `/proc` a 60 Hz; coalescing en el motor
+antes de la UI (el bridge ya coalescea a 150 ms).
+
+### 11.4 Arpia Store y variables globales
+
+`store/manifest.json`: `{schema: 1, compatibility_key, toolchains{rust{channel,
+path}}, paths{cargo_home, rustup_home, bin}}` bajo `/opt/arpia`. Subdirectorios:
+`cargo/` (CARGO_HOME), `rustup/` (RUSTUP_HOME), `apt/` (caché .deb + lists),
+`npm/`, `pip/`, `bin/` (shims), `cache/`. Perfil del guest
+`/etc/profile.d/arpia.sh`: `CARGO_HOME`, `RUSTUP_HOME`, `PATH` con
+`/opt/arpia/bin:/opt/arpia/cargo/bin`, `NPM_CONFIG_CACHE`, `PIP_CACHE_DIR`.
+APT: solo caché compartida (`Dir::Cache::archives /opt/arpia/apt/archives`,
+pkgcache/srcpkgcache vacíos); el estado dpkg permanece en rootfs. Concurrencia:
+apt serializado con lock/cola en el daemon; cargo ya lockea CARGO_HOME; evitar
+escrituras simultáneas conflictivas sobre `store/`.
+
+### 11.5 Explorador estilo Files (P1.3b)
+
+Barra lateral: Ubuntu Root (`/`), Workspace (`/workspace`), Arpia Store
+(`/opt/arpia`), Home del guest, Papelera/Temporales, (opcional) almacenamiento
+compartido solo import/export. Mínimo: breadcrumbs con copiar ruta lógica/física;
+listado perezoso (tamaños `du` bajo demanda); búsqueda por scope; lista/cuadrícula;
+selección múltiple; copiar/mover/renombrar/papelera/comprimir/permisos (vía
+daemon); preview nativo (texto, Markdown, JSON, Cargo.toml, imágenes); espacio
+libre/total + tamaños de projects/store/rootfs; estado git por proyecto (gix);
+"Abrir terminal aquí", "Compilar/Probar", "Abrir en editor". Seguridad:
+ocultar/delegar `/proc /sys /dev /run`; sin borrado recursivo sobre rootfs/ sin
+confirmación y vía daemon; aviso si `store/` cambia de compatibility_key.
+
+### 11.6 Recursos y rendimiento
+
+Limpieza por categorías desde UI (cargo cache, apt archives, npm/pip cache;
+nunca toolchains en uso). Tabla de procesos: PID, nombre, CPU %, memoria
+PSS/RSS, estado, kill. Sesión PTY asociada a su árbol `libuproot.so → shell →
+tarea`. Perfil release: `lto`, `codegen-units = 1` (evaluar mimalloc/jemalloc —
+verificar compatibilidad Android antes de adoptar). **Matiz real-vs-fake:** con
+`--fake-ram/--fake-cpus` el guest * cree* que tiene otros recursos; la RAM/CPU
+**real** del dispositivo se lee nativo desde `/proc` de Android — la vista
+Recursos muestra ambas y lo etiqueta.
+
+### 11.7 Fases (corrección de alcance: el plan original era monolítico)
+
+- **P1.3a Cimientos:** verificaciones §11.8 + `PipePort`/`agent.rs` (cliente
+  del protocolo: framing, hello/ping, reconexión/respawn) + crate `arpia-agent`
+  (esqueleto: /proc snapshot, ping) + `core/src/path_resolver.rs` +
+  `core/src/store.rs` + layout store + enlaces Prepare + toolchain rustup/cargo
+  en store.
+- **P1.3b Superficies:** Explorador (FS nativo + notify + gix) + vista
+  Tasks/Procesos (`proc/watch` reemplaza el poll de 3 s; RAM libre/total real;
+  kill de sesión con árbol).
+- **P1.3c Avanzado:** LSP (rust-analyzer) + progreso apt en UI + limpieza de
+  cachés + perfiles de recursos uProot + DiffView/Issues.
+
+### 11.8 Verificaciones previas (obligatorias antes de codificar UI/protocolo)
+
+1. **Stdio persistente sin PTY — RESUELTO 2026-12-21 (GO, evidencia de fuente):**
+   uProot 0.3.4 **no toca el stdio del guest** (los fds 0/1/2 se heredan tal
+   cual; el código TTY-específico en `main.c:4069-4080` es aditivo — solo si el
+   fd 0 ya es un TTY). El modelo de procesos es supervisor persistente
+   (`run_subreaper_supervisor`, `main.c:233-405`): el árbol `app → supervisor →
+   guest` vive mientras viva el comando del guest, y el supervisor **reenvía
+   señales** (SIGHUP/INT/QUIT/USR1/USR2/TERM/WINCH) al guest. Consecuencias:
+   - `PipePort` = misma `argv()` del exec one-shot + `Stdio::piped()` + `Child`
+     retenido + hilo lector. **No** hay flag de sesión: un comando largo es la
+     sesión.
+   - **Matar = SIGTERM al supervisor** (nunca SIGKILL primero: el supervisor
+     moriría sin reenviar y el guest quedaría huérfano vivo) → el agente sale →
+     `--kill-on-exit` barre el árbol.
+   - **No hay `PR_SET_PDEATHSIG`**: si la app muere, el árbol queda huérfano con
+     los pipes muertos (EOF/EPIPE) — el agente debe auto-terminarse en
+     EOF/EPIPE y el motor respawnear.
+   - `--anti-lmkd` **sacrifica al guest** (oom_score_adj +500 del guest para
+     proteger al host; `main.c:2079-2095`) — posponer hasta medir; `--bg`
+     añade latencia (SCHED_BATCH + nice 10) — no para un daemon RPC.
+   - qrush-ide no tiene patrón de agente (solo one-shot + PTY): Arpía es la
+     primera; el repo fuente quedó en `/tmp/uproot-src` (sesión 2026-12-21).
+   - Fallback PTY raw: **descartado** salvo que falle la verificación de tablet.
+2. **Supervivencia en background (tablet):** daemon sobrevive detach + pantalla
+   apagada; LMK de Android y el *freezer* de apps cached (Android 12+) no los
+   cubre uProot — medir oom_score_adj heredado y posible foreground service.
+3. **Latencia real (tablet):** FS nativo (listado/lectura projects/store), RPC
+   ping/pong sostenido N minutos al daemon, one-shot (`cargo --version`,
+   `rustc --version`). Con pipes, stdout del guest es de buffer completo — el
+   agente debe flush por mensaje (`setvbuf`/flush explícito).
+4. **Mapeo de rutas:** `/workspace ↔ projects`, `/opt/arpia ↔ store`; symlinks y
+   permisos POSIX.
+5. **Progreso APT:** ¿daemon lanza apt por PTY interno (parsear Get:/Unpacking/
+   Setting up) o complemento con `dpkg.log`?
+6. **Escalera de kill (tablet):** SIGTERM al supervisor termina el árbol
+   completo y `--kill-on-exit` barre nietos (apt/cargo del daemon); medir qué
+   queda si se SIGKILL-ea el supervisor.
+7. **Hijos del daemon (tablet):** exec de procesos guest desde el daemon
+   long-lived (superficie nueva frente al one-shot).
+8. **App muerta (tablet):** confirmar que supervisor+guest quedan huérfanos
+   vivos y el agente sale en EOF/EPIPE; decidir recolección al respawn.
+
+### 11.9 Entregables
+
+- `engine/src/infra/uproot.rs`: sesión persistente (pipe o PTY raw) + flags
+  de recursos. `engine/src/infra/agent.rs`: cliente del protocolo (framing,
+  reconexión, respawn).
+- **`arpia-agent`**: nuevo binario Rust estático para el guest — /proc, apt
+  progress, LSP, fs/mutate, exec/one_shot.
+- `core/src/path_resolver.rs` (lógico ↔ físico), `core/src/store.rs`
+  (manifest, limpieza, compatibility_key) — puros, sin IO ni NSH.
+- Vistas Tasks/Procesos y Explorador; Flujo Preparar (enlaces + perfil +
+  toolchain); Flujo Probar (cargo build/test → Output/Issues/Tasks).
+
+### 11.10 Criterios de aceptación
+
+- Explorador en `/workspace` y `/opt/arpia` fluido (sub-ms listados nativos).
+- Tasks/Procesos con datos reales del guest ≤ 500 ms, deltas, sin polling agresivo.
+- `cargo --version`, `rustc --version` y `apt update` usando `/opt/arpia` como
+  store global.
+- Proyecto en `/workspace/demoapp` compila dentro de uProot y su salida se
+  refleja en la UI.
+- Matar una sesión desde la UI termina su árbol y no deja `libuproot.so`
+  huérfanos (`--kill-on-exit` + supervisor).
+- Reemplazar `rootfs/` no borra `projects/` ni `store/`.
+
+### 11.11 Decisiones tomadas (2026-12-21)
+
+- **D1 Distribución del agente:** cross-compile musl aarch64 en CI y embeber
+  como asset del engine (mismo patrón que `uproot-aarch64`), versionado con la
+  app; alternativa descartada: descarga en Prepare (red en el arranque).
+- **D2 Migración:** no romper lo probado — `nsh/` se queda donde está; `store/`
+  se agrega en paralelo (migración suave en Prepare, no reubicar el toolchain).
+- **D3 Recursos:** la vista Recursos mezcla real (Android `/proc`) vs visible-en-
+  guest (`--fake-*`) y lo etiqueta.
+- **D4 Transporte del agente — RESUELTO 2026-12-21 con evidencia (§11.8.1):**
+  pipes persistentes **GO** (uProot no toca el stdio del guest; supervisor
+  reenvía señales). Kill = SIGTERM al supervisor; `--kill-on-exit` siempre;
+  `--anti-lmkd`/`--bg` pospuestos hasta medición en tablet; agente se
+  auto-termina en EOF/EPIPE (no hay PDEATHSIG). Fallback PTY raw descartado.
