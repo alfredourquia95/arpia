@@ -5,7 +5,7 @@
 //! navigation between them is the [`Screen`] signal inside one window
 //! (user decision 2026-12-20; a `NavStack` with system back stays as an
 //! evolution). The panel holds the rail (Terminal — the P1-T component
-//! unchanged — and Processes) and the environment strip. App state is
+//! unchanged —, Processes and Diagnostics) and the environment strip. App state is
 //! the [`store::AppStore`] (PLAN.md P1.1.1): background threads publish
 //! [`bridge::BridgeEvent`]s on a bounded channel ([`bridge`], P1.1.2) and
 //! an engine-thread drainer coalesces them into the store's signals. The
@@ -18,6 +18,7 @@ use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
+mod diagnostics;
 mod panel;
 mod processes;
 mod spike;
@@ -39,7 +40,7 @@ pub mod store;
 pub enum Screen {
     /// La landing: identidad + estado del entorno + Iniciar.
     Welcome,
-    /// El panel: rail (Terminal, Procesos) + tira de estado.
+    /// El panel: rail (Terminal, Procesos, Diagnóstico) + tira de estado.
     Panel,
 }
 

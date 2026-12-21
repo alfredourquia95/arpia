@@ -1,9 +1,9 @@
-//! MainPanel (PLAN.md P1.2.2): el rail izquierdo (Terminal, Procesos) +
-//! el área de trabajo `flex-1`; la tira de estado/acciones del entorno
-//! vive arriba (delgada), conservando lo probado en P1-T (Preparar /
-//! Probar + la última línea de status).
+//! MainPanel (PLAN.md P1.2.2): el rail izquierdo (Terminal, Procesos,
+//! Diagnóstico) + el área de trabajo `flex-1`; la tira de estado/acciones
+//! del entorno vive arriba (delgada), conservando lo probado en P1-T
+//! (Preparar / Probar + la última línea de status).
 //!
-//! Las dos secciones quedan montadas y la inactiva se oculta con
+//! Las secciones quedan montadas y la inactiva se oculta con
 //! `hidden()` (`display:none` — el patrón de tabs de las guías): las
 //! sesiones del terminal sobreviven el cambio de sección, porque
 //! `terminal_panel` spawnea su primera sesión al montar y remontarla en
@@ -13,14 +13,16 @@ use arpia_engine::services::env::EnvState;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+use crate::diagnostics;
 use crate::processes;
 use crate::spike;
 use crate::store::{AppStore, env_tone};
 use crate::terminal;
 use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
 
-/// Las secciones del rail (v1: solo las dos reales — PLAN.md P1.2; los
-/// agregados llegan cuando exista algo real que agregar).
+/// Las secciones del rail (v1: Terminal, Procesos y Diagnóstico —
+/// PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo real
+/// que agregar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     /// La terminal multisesión (P1-T): el componente existente, sin
@@ -28,6 +30,9 @@ pub enum Section {
     Terminal,
     /// Los procesos del guest (P1.2.4).
     Processes,
+    /// Los cinco chequeos del plano 1:1 — store + daemon arpia-agent
+    /// (P1.3a): la prueba en la app del cableado del agente.
+    Diagnostics,
 }
 
 /// El panel: tira de estado arriba, rail + área de trabajo abajo.
@@ -49,6 +54,15 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
                     .flex_1()
                     .style_when(move || section.get() != Section::Processes, |s| s.hidden())
                     .child(processes::processes_panel()),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .style_when(
+                        move || section.get() != Section::Diagnostics,
+                        |s| s.hidden(),
+                    )
+                    .child(diagnostics::diagnostics_panel()),
             ),
     )
 }
@@ -131,6 +145,12 @@ fn rail(section: Signal<Section>) -> impl IntoElement {
             Section::Processes,
             "Procesos",
             IconName::Cpu,
+        ))
+        .child(rail_item(
+            section,
+            Section::Diagnostics,
+            "Diagnóstico",
+            IconName::TriangleAlert,
         ))
 }
 
