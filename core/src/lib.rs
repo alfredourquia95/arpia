@@ -9,4 +9,6 @@
 pub mod error;
 pub mod events;
 pub mod model;
+pub mod path_resolver;
 pub mod ports;
+pub mod store;
