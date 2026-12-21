@@ -6,6 +6,7 @@
 //! projections of the events via its bridge and never touches the engine
 //! directly (PLAN.md §2).
 
+pub mod agent;
 pub mod error;
 pub mod events;
 pub mod model;

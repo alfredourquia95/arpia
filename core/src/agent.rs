@@ -1,0 +1,504 @@
+//! Protocolo `arpia-agent` v1 (PLAN.md §11.3): tipos de mensaje y framing
+//! estilo LSP, compartidos por el cliente del motor (`arpia-engine`, rol
+//! client) y el daemon dentro del guest (crate `arpia-agent`, rol guest).
+//!
+//! Codec puro sobre los traits [`std::io::Read`] / [`std::io::Write`]: aquí
+//! no viven sockets, pipes ni IO concreta (core sigue sin IO); el motor
+//! suministra el transporte y el daemon lo consume.
+//!
+//! Formato de cable: `Content-Length: <N>\r\n\r\n<JSON UTF-8 de N bytes>`,
+//! un mensaje por frame. Las peticiones que esperan respuesta correlacionada
+//! llevan un `id` numérico opcional; la respuesta lo devuelve tal cual
+//! (`None` cuando quien llama no fijó id). El protocolo es tolerante a
+//! adelante: campos desconocidos se ignoran al recibir (la versión se
+//! negocia en `hello`, no con `deny_unknown_fields`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Versión de protocolo que hablan ambas partes en `hello` / `hello_ack`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Tope duro del payload de un frame (8 MiB): un stream corrupto u hostil
+/// no debe hacer al lector asignar memoria sin límite.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Códigos de [`ServerMessage::Error`].
+pub mod error_codes {
+    /// La petición es válida pero esta build todavía no la implementa.
+    pub const NOT_IMPLEMENTED: &str = "not_implemented";
+    /// La petición es malformada o no está permitida en el estado actual.
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    /// Una operación de filesystem o de procesos falló.
+    pub const IO: &str = "io";
+    /// Fallo interno inesperado del agente.
+    pub const INTERNAL: &str = "internal";
+    /// Desacuerdo de versión de protocolo en el `hello`.
+    pub const VERSION_MISMATCH: &str = "version_mismatch";
+}
+
+/// Un proceso del guest tal como se observa desde `/proc` (PLAN.md §11.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// Identificador del proceso.
+    pub pid: i32,
+    /// Nombre del ejecutable entre paréntesis de `/proc/<pid>/stat`.
+    pub name: String,
+    /// Estado del kernel: `R`, `S`, `D`, `Z`, `T`…
+    pub state: char,
+    /// Porcentaje de CPU desde la muestra anterior; `None` en el primer
+    /// snapshot o cuando la suscripción pidió `include_cpu: false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<f64>,
+    /// Resident set size en KiB (`VmRSS` de `/proc/<pid>/status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_rss_kb: Option<u64>,
+    /// Proportional set size en KiB (`VmPSS` de smaps_rollup, kernel 4.14+);
+    /// `None` cuando el kernel o el permisos no lo permiten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_pss_kb: Option<u64>,
+}
+
+/// Mutaciones de filesystem que el daemon puede hacer en nombre de la UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsOp {
+    /// `chmod`: cambia modos POSIX.
+    Chmod,
+    /// `chown`: cambia dueño y grupo.
+    Chown,
+    /// `rename`: mueve o renombra una entrada.
+    Rename,
+    /// `delete`: borra un archivo o directorio (el daemon decide la política
+    /// de seguridad, p. ej. sin borrado recursivo sobre el rootfs).
+    Delete,
+    /// `mkdir`: crea un directorio (con padres según `args`).
+    Mkdir,
+}
+
+/// Estado semántico de una sesión PTY (vista Tasks/Procesos, PLAN.md §11.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// La sesión existe y no hay comando activo.
+    Idle,
+    /// Hay un comando activo en la sesión.
+    Running,
+    /// El comando terminó (el `pid_tree` ya no vive).
+    Exited,
+    /// El comando falló o la sesión murió inesperadamente.
+    Failed,
+}
+
+/// Client → guest (PLAN.md §11.3). Discriminador en el campo `type`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClientMessage {
+    /// Handshake de conexión/sesión: identifica al cliente y la distro.
+    #[serde(rename = "hello")]
+    Hello {
+        /// Versión de protocolo del cliente; el daemon la compara con
+        /// [`PROTOCOL_VERSION`] y responde `error` si no coincide.
+        protocol_version: u32,
+        /// Quién habla: `arpia-engine`, `arpia-cli`…
+        client: String,
+        /// [`CompatibilityKey`](arpia_core::store::CompatibilityKey) del
+        /// rootfs (ej. `ubuntu-noble-arm64`).
+        compatibility_key: String,
+    },
+    /// Latencia/latido: el daemon responde [`ServerMessage::Pong`] con el
+    /// mismo `ts`.
+    #[serde(rename = "ping")]
+    Ping {
+        /// Id opcional para correlacionar la respuesta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Marca de tiempo del emisor en milisegundos epoch.
+        ts: u64,
+    },
+    /// Suscripción a la tabla de procesos: el daemon emite
+    /// [`ServerMessage::ProcSnapshot`] y luego [`ServerMessage::ProcDelta`]
+    /// cada `interval_ms` (el daemon lo acota a un mínimo de 300 ms, regla
+    /// de backpressure de PLAN.md §11.3).
+    #[serde(rename = "proc/watch")]
+    ProcWatch {
+        /// Id opcional; snapshot y deltas lo devuelven para correlación.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Intervalo pedido entre deltas, en milisegundos.
+        interval_ms: u64,
+        /// Incluir `cpu_pct` por proceso (costoso: exige dos muestras).
+        #[serde(default)]
+        include_cpu: bool,
+        /// Incluir `mem_rss_kb`/`mem_pss_kb` por proceso.
+        #[serde(default)]
+        include_mem: bool,
+    },
+    /// Suscripción al progreso normalizado de apt/dpkg (P1.3c).
+    #[serde(rename = "apt/subscribe_progress")]
+    AptSubscribeProgress,
+    /// Arranque de un servidor LSP dentro del guest (P1.3c).
+    #[serde(rename = "lsp/start")]
+    LspStart {
+        /// Binario del servidor dentro del guest (ej. `rust-analyzer`).
+        server: String,
+        /// Raíz del proyecto LSP (ruta lógica o del guest).
+        root: String,
+        /// Args extra del servidor.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Mensaje LSP hacia una sesión activa (payload JSON ya formado).
+    #[serde(rename = "lsp/msg")]
+    LspMsg {
+        /// Sesión devuelta por `lsp/start`.
+        session_id: u64,
+        /// Payload LSP crudo (el framing se hace fuera del payload).
+        payload: Value,
+    },
+    /// Parada de una sesión LSP (P1.3c).
+    #[serde(rename = "lsp/stop")]
+    LspStop {
+        /// Sesión a terminar.
+        session_id: u64,
+    },
+    /// Mutación sensible de filesystem ejecutada con semántica Linux real
+    /// del guest (regla dura de PLAN.md §11.2).
+    #[serde(rename = "fs/mutate")]
+    FsMutate {
+        /// Id opcional para correlacionar el ack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Operación a realizar.
+        op: FsOp,
+        /// Ruta del guest (lógica o absoluta dentro del rootfs).
+        path: String,
+        /// Argumentos de la operación (ej. modo para `chmod`, uid/gid para
+        /// `chown`, destino para `rename`); [`Value::Null`] si no aplica.
+        #[serde(default)]
+        args: Value,
+    },
+    /// Comando one-shot con semántica Linux real y timeout opcional.
+    #[serde(rename = "exec/one_shot")]
+    ExecOneShot {
+        /// Id opcional para correlacionar el resultado.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Programa dentro del guest (ej. `cargo`).
+        cmd: String,
+        /// Args del programa.
+        #[serde(default)]
+        args: Vec<String>,
+        /// cwd del guest; `None` deja el cwd del propio daemon.
+        #[serde(default)]
+        cwd: Option<String>,
+        /// Variables extra de entorno (se suman al entorno del daemon).
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        /// Timeout en ms; al vencer se mata al proceso y `code` refleja la
+        /// señal. `None` = sin timeout.
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// Lista de sesiones PTY vivas del guest.
+    #[serde(rename = "session/list")]
+    SessionList,
+    /// Mata una sesión PTY del guest por pid.
+    #[serde(rename = "session/kill")]
+    SessionKill {
+        /// Pid de la sesión a terminar.
+        pid: i32,
+    },
+    /// Apagado ordenado: el daemon termina y el pipe da EOF.
+    #[serde(rename = "shutdown")]
+    Shutdown,
+}
+
+/// Guest → client (PLAN.md §11.3). Discriminador en el campo `type`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ServerMessage {
+    /// Respuesta al `hello`: identidad y capacidades del daemon.
+    #[serde(rename = "hello_ack")]
+    HelloAck {
+        /// Versión del binario arpia-agent.
+        agent_version: String,
+        /// Pid del daemon dentro del guest.
+        pid: u32,
+        /// Identidad del rootfs (ej. `ubuntu-noble-arm64`); el motor lo
+        /// compara con su propia expectativa al reconectar.
+        rootfs_id: String,
+        /// [`CompatibilityKey`](arpia_core::store::CompatibilityKey) que el
+        /// daemon cree que sirve este rootfs.
+        compatibility_key: String,
+        /// Capacidades declaradas (ej. `proc`, `exec`, `fs-mutate`); las que
+        /// el daemon aún no implementa se anuncian como `not_implemented` en
+        /// su lugar, no se omiten en silencio.
+        capabilities: Vec<String>,
+    },
+    /// Respuesta al `ping`: eco del `ts` (y del `id` si venía).
+    #[serde(rename = "pong")]
+    Pong {
+        /// Id ecoado de la petición.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Marca de tiempo ecoada de la petición.
+        ts: u64,
+    },
+    /// Tabla completa de procesos (primera emisión de un `proc/watch`).
+    #[serde(rename = "proc/snapshot")]
+    ProcSnapshot {
+        /// Id ecoado del `proc/watch`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Momento de la muestra, ms epoch.
+        ts: u64,
+        /// Proceses vivos en la muestra.
+        processes: Vec<ProcessInfo>,
+    },
+    /// Cambio de la tabla desde el último frame (nace/muere/cambia).
+    #[serde(rename = "proc/delta")]
+    ProcDelta {
+        /// Id ecoado del `proc/watch`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Momento del delta, ms epoch.
+        ts: u64,
+        /// Procesos nuevos o cambiados.
+        upserts: Vec<ProcessInfo>,
+        /// Pids que ya no viven.
+        removals: Vec<i32>,
+    },
+    /// Progreso normalizado de apt/dpkg (P1.3c).
+    #[serde(rename = "apt/progress")]
+    AptProgress {
+        /// Fase del progreso (ej. `updating`, `unpacking`, `configuring`).
+        phase: String,
+        /// Paquete al que pertenece el evento.
+        package: String,
+        /// Porcentaje 0–100 cuando la fase lo permite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<f64>,
+        /// Línea cruda de apt/dpkg para diagnóstico.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<String>,
+    },
+    /// Mensaje LSP saliente de una sesión (P1.3c).
+    #[serde(rename = "lsp/msg")]
+    LspMsg {
+        /// Sesión a la que pertenece.
+        session_id: u64,
+        /// Payload LSP crudo.
+        payload: Value,
+    },
+    /// Ack de un `fs/mutate`.
+    #[serde(rename = "fs/mutate_ack")]
+    FsMutateAck {
+        /// Id ecoado de la petición.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Operación que se ackeas.
+        op: FsOp,
+        /// Ruta de la petición.
+        path: String,
+        /// `true` cuando la mutación tuvo éxito.
+        ok: bool,
+        /// Descripción del fallo cuando `ok` es `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Resultado de un `exec/one_shot`.
+    #[serde(rename = "exec/result")]
+    ExecResult {
+        /// Id ecoado de la petición.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Exit code; `None` cuando el proceso murió por señal o timeout.
+        code: Option<i32>,
+        /// stdout capturado completo.
+        stdout: String,
+        /// stderr capturado completo.
+        stderr: String,
+        /// Duración medida en el guest, en ms.
+        duration_ms: u64,
+    },
+    /// Cambio semántico del estado de una sesión PTY (push, sin id).
+    #[serde(rename = "session/event")]
+    SessionEvent {
+        /// Sesión afectada.
+        session_id: u64,
+        /// Estado nuevo.
+        state: SessionState,
+        /// Comando activo cuando el estado es [`SessionState::Running`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_cmd: Option<String>,
+        /// Árbol de pids de la sesión (shell + hijos).
+        pid_tree: Vec<i32>,
+    },
+    /// Error genérico: código de [`error_codes`] + mensaje legible.
+    #[serde(rename = "error")]
+    Error {
+        /// Código_machine entre los de [`error_codes`].
+        code: String,
+        /// Mensaje legible para el registro y la UI.
+        message: String,
+    },
+}
+
+/// Por qué un frame no se pudo leer o escribir.
+#[derive(Debug)]
+pub enum FrameError {
+    /// El bloque de headers no se pudo interpretar (falta
+    /// `Content-Length`, valor malformado, separador ausente).
+    Header(String),
+    /// El `Content-Length` announced excede [`MAX_FRAME_BYTES`].
+    TooLarge(usize),
+    /// El stream terminó a mitad de un frame (el daemon murió o el pipe se
+    /// cerró: para el cliente es la señal de respawn).
+    UnexpectedEof,
+    /// Serialización/deserialización JSON falló.
+    Json(serde_json::Error),
+    /// La IO subyacente falló.
+    Io(io::Error),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Header(detail) => write!(f, "malformed frame header: {detail}"),
+            Self::TooLarge(n) => write!(
+                f,
+                "frame payload of {n} bytes exceeds the {MAX_FRAME_BYTES} byte cap"
+            ),
+            Self::UnexpectedEof => write!(f, "stream ended mid-frame"),
+            Self::Json(e) => write!(f, "frame payload is not valid protocol json: {e}"),
+            Self::Io(e) => write!(f, "frame io failure: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Json(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Header(_) | Self::TooLarge(_) | Self::UnexpectedEof => None,
+        }
+    }
+}
+
+impl From<io::Error> for FrameError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for FrameError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
+    }
+}
+
+/// Escribe un mensaje como frame `Content-Length`framed.
+///
+/// Serializa primero y escribe al writer completo: un writer a medio
+/// escribir no produce frames parciales visibles para el lector.
+///
+/// # Errors
+/// Devuelve [`FrameError::Json`] si el mensaje no serializa y
+/// [`FrameError::Io`] si el writer falla.
+pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<(), FrameError> {
+    write!(w, "Content-Length: {}\r\n\r\n", payload.len())?;
+    w.write_all(payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Lee un frame completo y devuelve su payload JSON.
+///
+/// Consume líneas de header hasta el separador en blanco (`\r\n`), exige
+/// `Content-Length` y lee exactamente N bytes. Otros headers
+/// (p. ej. `Content-Type`) se ignoran.
+///
+/// # Errors
+/// [`FrameError::Header`] si falta o es malformado el length,
+/// [`FrameError::TooLarge`] si excede [`MAX_FRAME_BYTES`],
+/// [`FrameError::UnexpectedEof`] si el stream termina antes del frame
+/// completo, [`FrameError::Json`] si el payload no es JSON válido y
+/// [`FrameError::Io`] si la lectura falla.
+pub fn read_frame<R: Read + std::io::BufRead>(r: &mut R) -> Result<Value, FrameError> {
+    let mut length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let read = r.read_line(&mut line)?;
+        if read == 0 {
+            return Err(FrameError::UnexpectedEof);
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| FrameError::Header(format!("no colon in header line {line:?}")))?;
+        if name.eq_ignore_ascii_case("content-length") {
+            let n: usize = value
+                .trim()
+                .parse()
+                .map_err(|_| FrameError::Header(format!("bad Content-Length {value:?}")))?;
+            if n > MAX_FRAME_BYTES {
+                return Err(FrameError::TooLarge(n));
+            }
+            length = Some(n);
+        }
+    }
+    let length =
+        length.ok_or_else(|| FrameError::Header("missing Content-Length header".to_owned()))?;
+    let mut buf = vec![0u8; length];
+    r.read_exact(&mut buf).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => FrameError::UnexpectedEof,
+        _ => FrameError::Io(e),
+    })?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Escribe un [`ClientMessage`] frameado. Ver [`write_frame`].
+///
+/// # Errors
+/// Igual que [`write_frame`].
+pub fn write_client_message<W: Write>(w: &mut W, msg: &ClientMessage) -> Result<(), FrameError> {
+    write_frame(w, &serde_json::to_vec(msg)?)
+}
+
+/// Lee un [`ClientMessage`] de un frame. Ver [`read_frame`].
+///
+/// # Errors
+/// Igual que [`read_frame`], más [`FrameError::Json`] si el payload no
+/// encaja en [`ClientMessage`].
+pub fn read_client_message<R: Read + std::io::BufRead>(
+    r: &mut R,
+) -> Result<ClientMessage, FrameError> {
+    Ok(serde_json::from_value(read_frame(r)?)?)
+}
+
+/// Escribe un [`ServerMessage`] frameado. Ver [`write_frame`].
+///
+/// # Errors
+/// Igual que [`write_frame`].
+pub fn write_server_message<W: Write>(w: &mut W, msg: &ServerMessage) -> Result<(), FrameError> {
+    write_frame(w, &serde_json::to_vec(msg)?)
+}
+
+/// Lee un [`ServerMessage`] de un frame. Ver [`read_frame`].
+///
+/// # Errors
+/// Igual que [`read_frame`], más [`FrameError::Json`] si el payload no
+/// encaja en [`ServerMessage`].
+pub fn read_server_message<R: Read + std::io::BufRead>(
+    r: &mut R,
+) -> Result<ServerMessage, FrameError> {
+    Ok(serde_json::from_value(read_frame(r)?)?)
+}
