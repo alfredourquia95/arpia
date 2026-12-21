@@ -4,6 +4,7 @@
 //! embedded-binary pattern follows qrush-ide `qrush-infra-container`).
 
 pub mod agent;
+pub mod agent_asset;
 pub mod container;
 pub mod distro;
 pub mod fake;
@@ -12,5 +13,6 @@ pub mod layout;
 pub mod pipe;
 pub mod process;
 pub mod pty;
+pub mod store_layout;
 pub mod toolchain;
 pub mod uproot;

@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use tokio::process::Command;
 
 use arpia_core::error::{CoreError, CoreResult};
+use arpia_core::path_resolver::{LOGICAL_STORE, LOGICAL_WORKSPACE, WorkDirs};
 use arpia_core::ports::{ExecOutput, ExecPort};
 
 #[cfg(target_arch = "aarch64")]
@@ -37,6 +38,28 @@ pub struct BindMount {
     pub host: PathBuf,
     /// Path the guest should see it at. `None` reuses `host`.
     pub guest: Option<PathBuf>,
+}
+
+/// The logical binds every guest session gets (PLAN.md §11.1/§11.4): the
+/// workspace at `/workspace` and the store at `/opt/arpia`, in addition
+/// to the 1:1 binds. Purely additive — these guest paths did not exist
+/// before, so sessions that resolve through the 1:1 binds keep working
+/// exactly as they did.
+///
+/// uProot binds existing host paths, so both directories must exist
+/// before spawning: prepare creates `store/`, and the PTY adapter (and
+/// the diagnostics service) create each one on demand.
+pub fn logical_binds(dirs: &WorkDirs) -> Vec<BindMount> {
+    vec![
+        BindMount {
+            host: dirs.projects(),
+            guest: Some(PathBuf::from(LOGICAL_WORKSPACE)),
+        },
+        BindMount {
+            host: dirs.store(),
+            guest: Some(PathBuf::from(LOGICAL_STORE)),
+        },
+    ]
 }
 
 /// Executes programs through uProot against a prepared rootfs.
@@ -61,6 +84,13 @@ impl UprootExecPort {
     /// Adds a bind mount; builder-style so call sites read top-down.
     pub fn with_bind(mut self, bind: BindMount) -> Self {
         self.binds.push(bind);
+        self
+    }
+
+    /// Adds several bind mounts at once (builder-style), e.g.
+    /// [`logical_binds`].
+    pub fn with_binds(mut self, binds: impl IntoIterator<Item = BindMount>) -> Self {
+        self.binds.extend(binds);
         self
     }
 

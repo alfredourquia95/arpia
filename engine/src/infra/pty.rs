@@ -59,9 +59,10 @@ mod uproot {
     use std::sync::{Arc, Mutex};
 
     use arpia_core::error::{CoreError, CoreResult};
+    use arpia_core::path_resolver::WorkDirs;
     use arpia_core::ports::{PtyPort, PtyRequest, PtySession};
 
-    use crate::infra::container::{BindMount, UprootExecPort};
+    use crate::infra::container::{BindMount, UprootExecPort, logical_binds};
     use crate::services::env::work_dir;
 
     /// PTY adapter over uProot, wired to the app's work dir: same rootfs,
@@ -74,28 +75,38 @@ mod uproot {
         projects: PathBuf,
         /// The rootfs, for the guest-DNS guarantee at spawn time (P1-T.7).
         rootfs: PathBuf,
+        /// Physical store dir — bind source of the `/opt/arpia` logical
+        /// bind (P1.3a); created on demand at spawn, like `projects`.
+        store: PathBuf,
     }
 
     impl Default for UprootPtyPort {
         fn default() -> Self {
             let dir = work_dir();
-            let projects = dir.join("projects");
-            let rootfs = dir.join("ubuntu");
-            let exec = UprootExecPort::new(dir.clone(), rootfs.clone())
+            let dirs = WorkDirs::new(dir.clone());
+            let projects = dirs.projects();
+            let store = dirs.store();
+            let rootfs = dirs.rootfs();
+            let exec = UprootExecPort::new(dir, rootfs.clone())
                 // Host and guest paths stay identical (the probe's rule), so
                 // `--workdir` and binds mean the same thing on both sides.
                 .with_bind(BindMount {
-                    host: dir.clone(),
+                    host: dirs.work_dir.clone(),
                     guest: None,
                 })
                 .with_bind(BindMount {
                     host: projects.clone(),
                     guest: None,
-                });
+                })
+                // Logical binds (P1.3a): `/workspace` and `/opt/arpia` on
+                // top of the 1:1 ones — additive, existing sessions keep
+                // resolving as before.
+                .with_binds(logical_binds(&dirs));
             Self {
                 exec,
                 projects,
                 rootfs,
+                store,
             }
         }
     }
@@ -126,6 +137,13 @@ mod uproot {
             // projects/ has its binds active; one that lands on `/` does not.
             if !self.projects.is_dir() {
                 let _ = std::fs::create_dir_all(&self.projects);
+            }
+            // The store bind (P1.3a): uProot binds existing host paths, so
+            // the bind source is guaranteed here too — an install predating
+            // the store (or a failed store step in prepare) must not break
+            // session spawning.
+            if !self.store.is_dir() {
+                let _ = std::fs::create_dir_all(&self.store);
             }
             let cwd = request.cwd.clone().unwrap_or_else(|| self.projects.clone());
             let argv = self

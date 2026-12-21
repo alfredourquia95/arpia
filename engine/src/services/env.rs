@@ -8,9 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arpia_core::error::{CoreError, CoreResult};
+use arpia_core::path_resolver::WorkDirs;
+use arpia_core::store::{
+    CompatibilityKey, MANIFEST_SCHEMA, RustToolchain, STORE_MOUNT, StoreManifest, StorePaths,
+    Toolchains,
+};
 
+use crate::infra::agent_asset;
 use crate::infra::container::{BindMount, UprootExecPort};
 use crate::infra::distro::{UbuntuArch, ensure_ubuntu_rootfs};
+use crate::infra::store_layout;
 use crate::infra::toolchain::{NshCliArch, ensure_nsh_toolchain, nsh_bin};
 
 /// The app's private work dir. On Android this must be internal storage
@@ -110,9 +117,11 @@ impl EnvService {
         Self { dir: dir.into() }
     }
 
-    /// Step 1 — on-demand Ubuntu Base + NSH CLI under the work dir.
-    /// Idempotent: a prepared environment returns through the fast paths
-    /// without network.
+    /// Step 1 — on-demand Ubuntu Base + NSH CLI + Arpía store under the
+    /// work dir. Idempotent: a prepared environment returns through the
+    /// fast paths without network. The store wiring (PLAN.md §11.4,
+    /// P1.3a) is additive: its failures report a line and never fail the
+    /// environment — query [`Self::store_status`] for its real state.
     pub fn prepare(&self, report: &impl Fn(String)) {
         self.prepare_structured(report, &|_| {});
     }
@@ -151,6 +160,16 @@ impl EnvService {
                 percent: 100,
             });
             ensure_guest_nsh_link(&rootfs, &nsh_bin(&toolchain))?;
+            // Store wiring (P1.3a, PLAN.md §11.4): additive to the proven
+            // rootfs + toolchain flow. A store failure is reported as a
+            // line and never fails the environment — the rootfs and the
+            // nsh toolchain stay `Ready`, and the store's real state is
+            // queryable through [`EnvService::store_status`] and the
+            // diagnostics service. Runs inside the `Verify` phase: the
+            // `PreparePhase` variants are matched exhaustively by the UI.
+            if let Err(error) = ensure_store(dir, report) {
+                report(format!("✗ store: {error}"));
+            }
             Ok(())
         })();
         match result {
@@ -307,6 +326,107 @@ impl EnvService {
             Err(error) => report(format!("✗ nsh init: {error}")),
         }
     }
+
+    /// The store's state right now (PLAN.md §11.4): pure filesystem reads
+    /// (a few stats and one small file), never fails — a missing piece
+    /// reports `false`. The UI polls this (or runs the diagnostics
+    /// service) to answer "is the store prepared?" without driving a
+    /// prepare.
+    pub fn store_status(&self) -> StoreStatus {
+        let dirs = WorkDirs::new(self.dir.clone());
+        StoreStatus {
+            prepared: store_layout::layout_present(&dirs),
+            manifest_ok: store_layout::read_manifest(&dirs).is_ok(),
+            agent_installed: agent_asset::agent_binary_installed(&dirs.store()),
+        }
+    }
+}
+
+/// The queryable state of the Arpía store (PLAN.md §11.4, P1.3a): what
+/// the UI asks about the `store/` layout without running a prepare.
+/// [`EnvService::prepare`] converges an environment to all-`true` when
+/// every write succeeds; each flag degrades to `false` on its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreStatus {
+    /// `<store>/` and every store subdirectory exist.
+    pub prepared: bool,
+    /// `<store>/manifest.json` exists, parses and validates.
+    pub manifest_ok: bool,
+    /// `<store>/bin/arpia-agent` exists and is executable.
+    pub agent_installed: bool,
+}
+
+/// Wires the Arpía store under the work dir (PLAN.md §11.4, P1.3a):
+/// subdirectories, `manifest.json`, the guest profile
+/// (`/etc/profile.d/arpia.sh`) and the `arpia-agent` binary.
+///
+/// Idempotent — every prepare run converges to the same state: the
+/// directories are `create_dir_all` (never swept), the manifest and the
+/// profile are regenerated (derived data; see
+/// [`store_layout::write_guest_profile`] for the overwrite contract),
+/// and the agent binary is rewritten only when it differs from the
+/// embedded asset.
+///
+/// # Errors
+/// [`CoreError`] when the layout, the manifest or the profile cannot be
+/// written. The agent-binary install does NOT fail the store: its error
+/// is reported as a line (the diagnostics service tells the truth about
+/// it), because the store stays usable without the daemon.
+fn ensure_store(dir: &Path, report: &impl Fn(String)) -> CoreResult<()> {
+    let dirs = WorkDirs::new(dir.to_path_buf());
+    store_layout::create_layout(&dirs)?;
+    let manifest = guest_manifest()?;
+    store_layout::write_manifest(&dirs, &manifest)?;
+    store_layout::write_guest_profile(&dirs.rootfs(), &manifest)?;
+    report(format!(
+        "store listo: {} — manifest {}, perfil /etc/profile.d/arpia.sh",
+        dirs.store().display(),
+        manifest.compatibility_key
+    ));
+    match agent_asset::ensure_agent_binary(&dirs.store()) {
+        Ok(path) => report(format!("agente listo: {}", path.display())),
+        Err(error) => report(format!("✗ agente del guest no instalado: {error}")),
+    }
+    Ok(())
+}
+
+/// Builds the store manifest of the guest this engine bootstraps
+/// (PLAN.md §11.4).
+///
+/// - `compatibility_key`: `ubuntu-noble-<arch>` — Ubuntu Base 24.04
+///   ("noble", pinned by [`UbuntuArch`] via
+///   [`ensure_ubuntu_rootfs`](crate::infra::distro::ensure_ubuntu_rootfs)
+///   and `UBUNTU_BASE_VERSION`) with the architecture in the
+///   `std::env::consts::ARCH` vocabulary (`aarch64`/`x86_64`): the same
+///   one the guest daemon derives in `hello_ack` from `/etc/os-release`
+///   (see `agent/src/identity.rs`), so the handshake's compatibility
+///   check matches. Bump the codename together with the distro pin.
+/// - `toolchains.rust`: the rustup channel the guest installs into the
+///   shared store; the sysroot path is the logical `/opt/arpia/rustup` —
+///   the manifest is consumed inside the guest through the `/opt/arpia`
+///   bind, so every path here is guest-absolute, never physical.
+///
+/// # Errors
+/// [`CoreError::InvalidRequest`] when the derived compatibility key is
+/// malformed (it is not for the pinned distro on a supported arch).
+fn guest_manifest() -> CoreResult<StoreManifest> {
+    let compatibility_key =
+        CompatibilityKey::parse(&format!("ubuntu-noble-{}", std::env::consts::ARCH))?;
+    Ok(StoreManifest {
+        schema: MANIFEST_SCHEMA,
+        compatibility_key,
+        toolchains: Toolchains {
+            rust: RustToolchain {
+                channel: "stable".to_owned(),
+                path: format!("{STORE_MOUNT}/rustup"),
+            },
+        },
+        paths: StorePaths {
+            cargo_home: format!("{STORE_MOUNT}/cargo"),
+            rustup_home: format!("{STORE_MOUNT}/rustup"),
+            bin: format!("{STORE_MOUNT}/bin"),
+        },
+    })
 }
 
 /// The last `max` characters of `text` — enough of a guest report to be
