@@ -32,13 +32,13 @@
 //! manifest, the three agent checks fail with a clear message and
 //! nothing is spawned.
 //!
-//! # UI usage (next task)
+//! # UI usage
 //!
-//! Same shape as the processes panel
-//! ([`ProcessService`](crate::services::process::ProcessService)): build
-//! the service from the app's work dir and run the checks on a
-//! background thread — they block on protocol timeouts (handshake 10 s,
-//! responses 30 s, `AgentConfig` defaults):
+//! Same producer/drainer shape as the processes feed
+//! ([`ProcFeed`](crate::services::proc_feed::ProcFeed)): build the
+//! service from the app's work dir and run the checks on a background
+//! thread — they block on protocol timeouts (handshake 10 s, responses
+//! 30 s, `AgentConfig` defaults):
 //!
 //! ```text
 //! use arpia_engine::services::diagnostics::Diagnostics;

@@ -1,86 +1,40 @@
-//! The processes section (PLAN.md P1.2.4): the guest's process list,
-//! read from `/proc` over exec (Ubuntu Base ships no procps; v1 installs
-//! nothing), refreshed periodically, read-only v1 (killing processes
-//! comes later).
+//! The processes section (PLAN.md P1.2.4, data source upgraded in
+//! P1.3b): the guest's process table fed by the engine's persistent
+//! `proc/watch` subscription ([`ProcFeed`]) — real deltas from the guest
+//! daemon instead of a 3 s `sed` scrape — refreshed by an engine-thread
+//! drainer that projects each new version into the panel's signals.
+//! Read-only v1 (killing processes comes later).
 //!
-//! Same producer/drainer shape as [`crate::terminal`]: one background
-//! thread lists every 3 s (a blocking exec never runs on the engine
-//! thread) and an engine-thread drainer projects each new version into
-//! the panel's signals. The thread starts once per process — the panel
-//! stays mounted (hidden) across section switches, and the feed outlives
-//! it either way.
+//! The feed starts once per process (the panel stays mounted (hidden)
+//! across section switches) and repairs its connection forever; while it
+//! reconnects, the last known rows stay visible under the error line.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arpia_engine::services::env::work_dir;
-use arpia_engine::services::process::{ProcessRow, ProcessService};
+use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow};
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-/// The shared feed: one listing at a time, every 3 s.
-struct Feed {
-    /// The latest listing (versioned so the drainer can skip no-ops).
-    state: Mutex<FeedState>,
-    /// A slow guest skips a tick instead of piling threads up.
-    running: AtomicBool,
+/// The shared feed: one persistent connection, deltas at 500 ms,
+/// respawn with backoff inside the engine.
+static FEED: OnceLock<Arc<ProcFeed>> = OnceLock::new();
+
+/// The feed, started on first call: the engine thread owns the daemon
+/// connection until the app exits. Before the environment is ready the
+/// feed reports the missing prerequisite (the boot-run prepare fixes it)
+/// and the panel shows the message.
+fn feed() -> Arc<ProcFeed> {
+    FEED.get_or_init(|| ProcFeed::start(&work_dir())).clone()
 }
 
-#[derive(Default)]
-struct FeedState {
-    /// Bumped on every successful listing; the drainer compares.
-    version: u64,
-    rows: Vec<ProcessRow>,
-    /// The last failure's message (empty when the listing works).
-    error: String,
-    /// True once the first listing succeeded — ends the loading state.
-    loaded: bool,
-}
-
-static FEED: OnceLock<Arc<Feed>> = OnceLock::new();
-
-/// The feed, started on first call: a background thread polls the guest
-/// until the app exits. Before the environment is ready the listing
-/// fails (the guest isn't there yet) and the panel shows the message —
-/// the next tick retries on its own.
-fn feed() -> Arc<Feed> {
-    FEED.get_or_init(|| {
-        let feed = Arc::new(Feed {
-            state: Mutex::new(FeedState::default()),
-            running: AtomicBool::new(false),
-        });
-        let bg = Arc::clone(&feed);
-        std::thread::spawn(move || {
-            loop {
-                if !bg.running.swap(true, Ordering::SeqCst) {
-                    let result = ProcessService::new(&work_dir()).list();
-                    let mut state = bg.state.lock().expect("feed state");
-                    match result {
-                        Ok(rows) => {
-                            state.rows = rows;
-                            state.error = String::new();
-                            state.loaded = true;
-                            state.version += 1;
-                        }
-                        Err(error) => state.error = error.to_string(),
-                    }
-                    bg.running.store(false, Ordering::SeqCst);
-                }
-                std::thread::sleep(Duration::from_secs(3));
-            }
-        });
-        feed
-    })
-    .clone()
-}
-
-/// The processes screen: a header with the lanes (PID | name | state),
-/// the error line when the guest isn't ready, and the virtualized list.
-/// The feed refreshes itself every 3 s — v1 has no manual refresh (a
-/// button that only repeats what the timer already does would be a
-/// handler that does nothing, DESIGN.md §2). Fixed lanes keep the
-/// numbers aligned (DESIGN.md §5 "Spacing"); the PID column is
+/// The processes screen: a header with the lanes (PID | name | CPU% |
+/// state), the error line when the feed isn't healthy, and the
+/// virtualized list. The feed pushes deltas itself — v1 has no manual
+/// refresh (a button that only repeats what the subscription already
+/// does would be a handler that does nothing, DESIGN.md §2). Fixed lanes
+/// keep the numbers aligned (DESIGN.md §5 "Spacing"); the PID column is
 /// monospace (tabular numbers).
 pub fn processes_panel() -> impl IntoElement {
     let feed = feed();
@@ -91,14 +45,14 @@ pub fn processes_panel() -> impl IntoElement {
 
     // Engine-thread drainer: 500 ms, one signal write per feed version.
     set_interval(Duration::from_millis(500), move || {
-        let state = feed.state.lock().expect("feed state");
-        if state.version == version.get_untracked() && state.error == error.get_untracked() {
+        if feed.version() == version.get_untracked() {
             return;
         }
-        rows.set(state.rows.clone());
-        error.set(state.error.clone());
-        loaded.set(state.loaded);
-        version.set(state.version);
+        let table = feed.table();
+        rows.set(table.rows);
+        error.set(table.error);
+        loaded.set(table.loaded);
+        version.set(table.version);
     });
 
     view()
@@ -124,6 +78,13 @@ pub fn processes_panel() -> impl IntoElement {
                     text("Nombre")
                         .flex_1()
                         .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text("CPU")
+                        .w(px(56.0))
+                        .text_size(px(12.0))
+                        .font_family("monospace")
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
@@ -184,6 +145,23 @@ pub fn processes_panel() -> impl IntoElement {
                             .flex_1()
                             .text_size(px(13.0))
                             .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(move || {
+                                row.with(|r| {
+                                    r.as_ref().and_then(|r| r.cpu_pct).map(|cpu| {
+                                        // One decimal, capped display: 100.0
+                                        // is one core (the daemon measures
+                                        // relative to one core).
+                                        format!("{:>4.1}%", cpu.min(999.9))
+                                    })
+                                })
+                                .unwrap_or_else(|| "   –".to_owned())
+                            })
+                            .w(px(56.0))
+                            .text_size(px(13.0))
+                            .font_family("monospace")
+                            .text_color(move || theme().muted_foreground),
                         )
                         .child(
                             text(move || {

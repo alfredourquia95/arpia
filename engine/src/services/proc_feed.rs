@@ -1,0 +1,349 @@
+//! Persistent guest process table over `proc/watch` (PLAN.md P1.3b):
+//! replaces the old `sed`-scraping exec poll with a real subscription
+//! to the guest daemon.
+//!
+//! One background thread owns a persistent [`AgentClient`]:
+//!
+//! 1. Builds the connection config from the store manifest (same
+//!    prerequisites as [`Diagnostics`](super::diagnostics)): embedded
+//!    asset, prepared rootfs, installed binary, readable manifest.
+//! 2. Connects, subscribes (`proc/watch`, 500 ms, cpu + mem) and drains
+//!    the event channel: `proc/snapshot` replaces the table,
+//!    `proc/delta` applies upserts/removals in place.
+//! 3. On [`AgentEvent::Died`] (or any connection failure) it reconnects
+//!    with exponential backoff (1 s doubling to a 30 s cap, reset after
+//!    a successful handshake). A missing rootfs/manifest/binary is not
+//!    an error storm: it retries on a slow 5 s cadence because the
+//!    boot-run prepare fixes it on its own.
+//!
+//! The table lives behind a [`Mutex`] with a monotonic `version`; the UI
+//! drainer (500 ms, engine thread) compares versions and only clones on
+//! change — the same producer/drainer shape the panel already uses.
+//! Nothing here blocks the engine thread: `start` spawns the thread and
+//! returns immediately.
+//!
+//! Degradation: connection problems surface as `error` on the table (the
+//! last known rows stay visible) so the panel keeps showing data while
+//! the feed repairs itself.
+
+use std::path::Path;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arpia_core::path_resolver::WorkDirs;
+
+use crate::infra::agent::{AgentClient, AgentConfig, AgentEvent};
+use crate::infra::agent_asset::{self, AGENT_GUEST_PATH};
+use crate::infra::container::UprootExecPort;
+use crate::infra::store_layout;
+
+/// Delta cadence asked of the daemon (it clamps to its 300 ms floor).
+/// The UI drainer polls at 500 ms, so this keeps the table fresh without
+/// overrunning the drainer.
+const WATCH_INTERVAL_MS: u64 = 500;
+
+/// How long the drain loop blocks on the event channel before checking
+/// the connection state again.
+const DRAIN_POLL: Duration = Duration::from_millis(250);
+
+/// Backoff schedule for reconnect attempts after a death or a failed
+/// handshake: 1 s doubling to a 30 s cap; a successful handshake resets
+/// it to the start.
+const BACKOFF_START: Duration = Duration::from_secs(1);
+const BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// Cadence for "environment not ready yet" retries (missing rootfs,
+/// manifest or binary): the boot-run prepare fixes those on its own, so
+/// a slow retry is enough — no error storm at startup.
+const PREREQ_RETRY: Duration = Duration::from_secs(5);
+
+/// One guest process row as the panel shows it (PLAN.md §11.6: PID,
+/// name, CPU %, memory, state — kill comes later).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessRow {
+    /// The `/proc` directory number.
+    pub pid: u32,
+    /// Program name (`comm`, 15-char kernel limit).
+    pub name: String,
+    /// Kernel state letter (`R`, `S`, `D`, `Z`, `T`, …).
+    pub state: String,
+    /// CPU percent relative to one core since the previous sample;
+    /// `None` until the second delta arrives or the daemon omits it.
+    pub cpu_pct: Option<f64>,
+    /// Resident set size in KiB (`VmRSS`); `None` when unavailable.
+    pub mem_rss_kb: Option<u64>,
+}
+
+impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
+    fn from(info: arpia_core::agent::ProcessInfo) -> Self {
+        Self {
+            pid: u32::try_from(info.pid).unwrap_or(u32::MAX),
+            name: info.name,
+            state: info.state.to_string(),
+            cpu_pct: info.cpu_pct,
+            mem_rss_kb: info.mem_rss_kb,
+        }
+    }
+}
+
+/// The shared process table. `version` is bumped on every change so the
+/// UI drainer can skip no-op ticks.
+#[derive(Debug, Default)]
+pub struct ProcessTable {
+    /// Bumped on every applied snapshot/delta or error change.
+    pub version: u64,
+    /// Rows sorted by pid ascending.
+    pub rows: Vec<ProcessRow>,
+    /// Last connection/subscription failure (empty when healthy). The
+    /// last known rows stay visible while this is set.
+    pub error: String,
+    /// True once the first snapshot landed — ends the loading state.
+    pub loaded: bool,
+}
+
+/// A running persistent feed. Clone the [`Arc`] returned by
+/// [`ProcFeed::start`]; the thread outlives it and the app process (the
+/// uProot `--kill-on-exit` sweeps the guest tree on exit, §11.8.1).
+pub struct ProcFeed {
+    table: Arc<Mutex<ProcessTable>>,
+}
+
+impl ProcFeed {
+    /// Starts the background feed thread over a work dir (the app's is
+    /// [`work_dir`](crate::services::env::work_dir)) and returns the
+    /// handle to read the table. Non-blocking.
+    #[must_use]
+    pub fn start(work_dir: &Path) -> Arc<Self> {
+        let feed = Arc::new(Self {
+            table: Arc::new(Mutex::new(ProcessTable::default())),
+        });
+        let table = Arc::clone(&feed.table);
+        let work_dir = work_dir.to_path_buf();
+        let table_for_thread = Arc::clone(&table);
+        // El hilo no es crítico: sin él el panel se queda en "Cargando…"
+        // con el error vacío; degradar sin tumbar la app.
+        if std::thread::Builder::new()
+            .name("arpia-proc-feed".into())
+            .spawn(move || run(work_dir, table_for_thread))
+            .is_err()
+        {
+            set_error(&table, "no se pudo iniciar el hilo del feed de procesos");
+        }
+        feed
+    }
+
+    /// Current table version (the drainer compares before cloning).
+    pub fn version(&self) -> u64 {
+        self.table.lock().map(|t| t.version).unwrap_or(0)
+    }
+
+    /// A clone of the whole table. Called only when [`version`](Self::version)
+    /// changed since the last read.
+    #[must_use]
+    pub fn table(&self) -> ProcessTable {
+        self.table
+            .lock()
+            .map(|t| ProcessTable {
+                version: t.version,
+                rows: t.rows.clone(),
+                error: t.error.clone(),
+                loaded: t.loaded,
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Feed loop: keep the subscription alive forever, repairing on death.
+fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>) {
+    let dirs = WorkDirs::new(work_dir);
+    let exec = UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs())
+        .with_binds(crate::infra::container::logical_binds(&dirs));
+    let mut backoff = BACKOFF_START;
+
+    loop {
+        // Prerequisites: slow retry cadence, plain message (the prepare
+        // boot-run fixes them without user action).
+        let Some(config) = prereq_config(&dirs) else {
+            set_error(&table, &prereq_error(&dirs));
+            std::thread::sleep(PREREQ_RETRY);
+            continue;
+        };
+        // uProot binds existing host paths; best-effort like Diagnostics.
+        for dir in [dirs.projects(), dirs.store()] {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+
+        let client = match AgentClient::connect(&exec, &config) {
+            Ok(client) => client,
+            Err(error) => {
+                set_error(&table, &format!("agente: {error} — reintentando…"));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+                continue;
+            }
+        };
+        // Handshake survived: the backoff resets.
+        backoff = BACKOFF_START;
+        clear_error(&table);
+
+        if let Err(error) = client.proc_watch(WATCH_INTERVAL_MS, true, true) {
+            set_error(&table, &format!("proc/watch: {error} — reintentando…"));
+            client.shutdown();
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
+        }
+        let Some(events) = client.events() else {
+            set_error(&table, "canal de eventos del agente indisponible");
+            client.shutdown();
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(BACKOFF_CAP);
+            continue;
+        };
+
+        drain(&client, events, &table);
+        // Stream died (or the channel disconnected): the rows stay
+        // visible, the error says we are reconnecting. Backoff applies
+        // on the next connect.
+        set_error(&table, "agente caído — reconectando…");
+    }
+}
+
+/// Applies snapshots and deltas until the stream dies.
+fn drain(client: &AgentClient, events: Receiver<AgentEvent>, table: &Arc<Mutex<ProcessTable>>) {
+    loop {
+        match events.recv_timeout(DRAIN_POLL) {
+            Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcSnapshot {
+                processes,
+                ..
+            })) => {
+                let rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
+                apply(table, |t| {
+                    t.rows = sort_by_pid(rows);
+                    t.loaded = true;
+                    t.error = String::new();
+                    t.version += 1;
+                });
+            }
+            Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcDelta {
+                upserts,
+                removals,
+                ..
+            })) => {
+                let upserts: Vec<ProcessRow> = upserts.into_iter().map(Into::into).collect();
+                apply(table, |t| {
+                    apply_delta(t, upserts, &removals);
+                    t.loaded = true;
+                    t.version += 1;
+                });
+            }
+            // Other pushes (session/event, apt/progress…): P1.3b has no
+            // consumer for them yet; the bounded channel drops when full.
+            Ok(AgentEvent::Push(_)) => {}
+            Ok(AgentEvent::Died(_)) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                // The client died outside the channel (should not happen:
+                // the dispatcher always emits Died); cheap safety net.
+                if !client.is_alive() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Builds the connection config when every prerequisite is met; `None`
+/// otherwise (the caller shows [`prereq_error`]).
+fn prereq_config(dirs: &WorkDirs) -> Option<AgentConfig> {
+    if !agent_asset::is_available() {
+        return None;
+    }
+    if !UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs()).is_ready() {
+        return None;
+    }
+    let manifest = store_layout::read_manifest(dirs).ok()?;
+    if !agent_asset::agent_binary_installed(&dirs.store()) {
+        return None;
+    }
+    Some(AgentConfig {
+        daemon_program: AGENT_GUEST_PATH.to_owned(),
+        compatibility_key: manifest.compatibility_key.as_str().to_owned(),
+        ..Default::default()
+    })
+}
+
+/// The concrete missing prerequisite, for the panel's error line.
+/// Mirrors the gates of [`prereq_config`] in the same order.
+fn prereq_error(dirs: &WorkDirs) -> String {
+    if !agent_asset::is_available() {
+        return "el binario del agente no está disponible en este target".to_owned();
+    }
+    if !UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs()).is_ready() {
+        return "el entorno no está preparado todavía…".to_owned();
+    }
+    if store_layout::read_manifest(dirs).is_err() {
+        return "manifest del store no legible".to_owned();
+    }
+    if !agent_asset::agent_binary_installed(&dirs.store()) {
+        return "agente no instalado en el store".to_owned();
+    }
+    "feed del agente no disponible".to_owned()
+}
+
+/// Applies a `proc/delta` to the table: upserts replace by pid (new pids
+/// append), removals drop, then the table re-sorts.
+fn apply_delta(table: &mut ProcessTable, upserts: Vec<ProcessRow>, removals: &[i32]) {
+    for row in upserts {
+        match table
+            .rows
+            .iter_mut()
+            .position(|existing| existing.pid == row.pid)
+        {
+            Some(at) => table.rows[at] = row,
+            None => table.rows.push(row),
+        }
+    }
+    if !removals.is_empty() {
+        table
+            .rows
+            .retain(|row| !removals.contains(&i32::try_from(row.pid).unwrap_or(i32::MAX)));
+    }
+    sort_by_pid_in_place(&mut table.rows);
+}
+
+/// Stable pid ordering (the daemon emits in `/proc` glob order).
+fn sort_by_pid(mut rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
+    sort_by_pid_in_place(&mut rows);
+    rows
+}
+
+fn sort_by_pid_in_place(rows: &mut [ProcessRow]) {
+    rows.sort_by_key(|row| row.pid);
+}
+
+/// Locks the table, applies `change` and never panics on poisoning
+/// (a broken table degrades the panel, it does not take the app down).
+fn apply(table: &Arc<Mutex<ProcessTable>>, change: impl FnOnce(&mut ProcessTable)) {
+    if let Ok(mut table) = table.lock() {
+        change(&mut table);
+    }
+}
+
+fn set_error(table: &Arc<Mutex<ProcessTable>>, message: &str) {
+    apply(table, |t| {
+        if t.error != message {
+            t.error = message.to_owned();
+            t.version += 1;
+        }
+    });
+}
+
+fn clear_error(table: &Arc<Mutex<ProcessTable>>) {
+    apply(table, |t| {
+        if !t.error.is_empty() {
+            t.error = String::new();
+            t.version += 1;
+        }
+    });
+}

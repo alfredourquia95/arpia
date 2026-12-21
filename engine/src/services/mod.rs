@@ -2,6 +2,6 @@
 
 pub mod diagnostics;
 pub mod env;
-pub mod process;
+pub mod proc_feed;
 pub mod project;
 pub mod terminal;
