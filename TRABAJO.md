@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.3 — Conexión 1:1 ARRANCADA
+## Estado actual (2026-12-21): P1.3a CERRADA — agente vivo en tablet, sigue P1.3b
 
 Plan aprobado por el usuario (agente + fast-path FS + workspace/store) e
 integrado en **PLAN.md §11** con correcciones verificadas contra el código:
@@ -103,7 +103,13 @@ renumberado (diferido a Fase 2 "Proyectos").
   sin tests nuevos; smoke desktop imposible (sin DISPLAY) — el smoke real es
   la tablet.
 
-### Guion de smoke en tablet (cuando baje el APK de CI)
+### Smoke en tablet — ✅ VERIFICADO (2026-12-21, APK del run 50718880089)
+
+El usuario confirma que el APK es **funcional** en tablet: prepare con el
+wiring del store y la vista Diagnóstico operan. Queda cerrado el gate
+`agent-ping` (static-pie bajo uProot + handshake hello/hello_ack).
+
+Guion que se corrió:
 
 1. Instalar el APK nuevo, abrir Arpía y **Preparar** (el wiring del store
    corre dentro de Verify; si algo falla se ve una línea `✗ store: …` y el
@@ -119,13 +125,12 @@ renumberado (diferido a Fase 2 "Proyectos").
 5. **Regresión**: Terminal y Procesos deben seguir funcionando (los binds
    lógicos son aditivos pero cambian el set de mounts de las sesiones).
 
-### Siguiente (P1.3a restante / P1.3b)
+### Siguiente (P1.3b)
 
-1. push de esta tanda → CI → APK de tablet (guion de arriba).
-2. P1.3b: respawn con backoff, client persistente, vista Tasks/Procesos con
+1. Respawn con backoff, client persistente, vista Tasks/Procesos con
    `proc/watch` real (reemplaza el scrape sed de ProcessService), huecos de
-   contrato (TRABAJO.md, sección "Huecos").
-3. Toolchain rustup/cargo en el store (manifest ya lo declara; la instalación
+   contrato (sección "Huecos" arriba).
+2. Toolchain rustup/cargo en el store (manifest ya lo declara; la instalación
    real vía rustup dentro del guest falta).
 
 **Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
