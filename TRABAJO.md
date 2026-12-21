@@ -73,15 +73,60 @@ renumberado (diferido a Fase 2 "Proyectos").
 6. El daemon anuncia su propio `compatibility_key`, no ecoa el del client:
    decidir dónde valida el motor.
 
-### Siguiente (P1.3a restante)
+### Hecho (tanda 3+4: el agente se usa de verdad en la app)
 
-1. Integración Prepare: layout `store/` + manifest inicial + perfil
-   `/etc/profile.d/arpia.sh` (vía `StoreManifest::profile_script`) +
-   instalación del binario `arpia-agent` en el store.
-2. CI: cross-compile musl aarch64 del `arpia-agent` y embeberlo como asset
-   del motor (D1) — toca CI, requiere confirmación de push del usuario.
-3. Verificaciones de tablet (§11.8.2-8): guion práctico cuando el agente
-   sea instalable en el dispositivo.
+- **Asset del daemon:** `engine/assets/arpia-agent-aarch64` — cross-build
+  `aarch64-unknown-linux-gnu` **static-pie** (`+crt-static`, NEEDED=0,
+  stripped, 1.5 MB). Motivo gnu-no-musl: sin linker musl en la VM; host y
+  guest comparten noble/glibc 2.39 y estático elimina hasta esa dependencia.
+  Embebido con `include_bytes!` (patrón UPROOT_BIN) en
+  `engine/src/infra/agent_asset.rs`.
+- **E (engine):** `infra/store_layout.rs` (mecánica FS del store), Prepare
+  extendido **de forma aditiva dentro de Verify**: layout `store/` + 7
+  subdirs, `manifest.json` (compatibility_key `ubuntu-noble-aarch64` —
+  vocabulario `std::env::consts::ARCH` porque el daemon anuncia eso y el
+  handshake lo compara), `<rootfs>/etc/profile.d/arpia.sh` desde
+  `profile_script()`, instalación atómica del agente en `<store>/bin/`
+  (falla → línea `✗` y prepare termina igual en Ready), binds lógicos
+  `<work>/projects:/workspace` + `<work>/store:/opt/arpia` en PTY y
+  diagnósticos. `EnvService::store_status()` (FS puro). Servicio
+  `services/diagnostics.rs`: `Diagnostics::run_checks() -> Vec<CheckResult>`
+  (5 chequeos: store, agent-binary, agent-ping con latencia, proc-snapshot,
+  exec-uname; client efímero connect→shutdown; nunca panics).
+- **F (UI):** `src/diagnostics.rs` (280 líneas) + rail "Diagnóstico" en
+  `panel.rs`: botón "Ejecutar chequeos" (compuerta AntiBool estilo
+  PREPARE_IN_FLIGHT), hilo std + drainer 250 ms (puente propio, bridge
+  intacto), estado `DiagRun { Idle, Running, Done }`, badges
+  Ok/Warn/Fail con componentes de `src/ui/`, línea de contexto StoreStatus,
+  resultados en scroll. Terminal y Procesos sin cambios.
+- Gates del orquestador en cada tanda: validate-fast + check Android verdes;
+  sin tests nuevos; smoke desktop imposible (sin DISPLAY) — el smoke real es
+  la tablet.
+
+### Guion de smoke en tablet (cuando baje el APK de CI)
+
+1. Instalar el APK nuevo, abrir Arpía y **Preparar** (el wiring del store
+   corre dentro de Verify; si algo falla se ve una línea `✗ store: …` y el
+   prepare termina igual en Ready).
+2. Rail → **Diagnóstico**: las 3 badges de contexto (store/manifest/agente)
+   deberían estar en verde tras el prepare.
+3. **"Ejecutar chequeos"** — esperado todo OK: `store` (manifest + subdirs),
+   `agent-binary` (755), `agent-ping` (latencia ms — **el gate real**:
+   static-pie bajo uProot + handshake hello/hello_ack son surface nueva),
+   `proc-snapshot` (N procesos), `exec-uname` (Linux … aarch64).
+4. Si `agent-ping` falla: el `detail` trae el mensaje (version_mismatch,
+   spawn, EOF…). Primer candidato: exec de static-pie bajo uProot.
+5. **Regresión**: Terminal y Procesos deben seguir funcionando (los binds
+   lógicos son aditivos pero cambian el set de mounts de las sesiones).
+
+### Siguiente (P1.3a restante / P1.3b)
+
+1. push de esta tanda → CI → APK de tablet (guion de arriba).
+2. P1.3b: respawn con backoff, client persistente, vista Tasks/Procesos con
+   `proc/watch` real (reemplaza el scrape sed de ProcessService), huecos de
+   contrato (TRABAJO.md, sección "Huecos").
+3. Toolchain rustup/cargo en el store (manifest ya lo declara; la instalación
+   real vía rustup dentro del guest falta).
 
 **Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
 clippy `-D warnings` + check host + check Android de libs + gate
