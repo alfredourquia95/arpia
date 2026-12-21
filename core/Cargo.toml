@@ -6,9 +6,14 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-# The single deviation from "zero deps": async-trait keeps the ports
-# object-safe (Arc<dyn Port>) without nightly. No runtime, no IO here.
+# Deviations from "zero deps", both IO- and runtime-free:
+# - async-trait keeps the ports object-safe (Arc<dyn Port>) without nightly.
+# - serde/serde_json carry the store manifest (PLAN.md §11.4) and the
+#   arpia-agent protocol shapes: parsing/wire formats are domain data, still
+#   no runtime, no IO here.
 async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 insta = "1"
