@@ -38,15 +38,50 @@ renumberado (diferido a Fase 2 "Proyectos").
   generado del manifest). Deps nuevas en core: serde + serde_json (documentado).
   Gate `validate-fast.sh` verde; 5 tests existentes pasan; sin tests nuevos.
 
-### Siguiente (tras A y B)
+### Hecho (tanda 2, subagentes C y D + contrato propio)
 
-1. `engine/src/infra/agent.rs` (cliente del protocolo: framing LSP,
-   hello/ping, respawn) + crate `arpia-agent` esqueleto (/proc snapshot).
-2. Transporte del agente según evidencia de A (PipePort o PTY raw).
-3. Layout `store/` + enlaces Prepare (`/workspace`, `/opt/arpia`,
-   `/etc/profile.d/arpia.sh`) + toolchain rustup/cargo en store.
-4. Verificaciones de tablet (§11.8.2-5: supervivencia LMK, latencias, mapeo,
-   progreso apt) — requieren dispositivo del usuario.
+- **Contrato `core/src/agent.rs`** (fuente única, escrito por el orquestador):
+  tipos v1 del protocolo (§11.3) + framing LSP (Content-Length, cap 8 MiB,
+  tolerante a campos desconocidos, `id` opcional para correlación).
+- **C (engine):** `infra/pipe.rs` — `PipeSession`: pipes persistentes sin
+  PTY, `--kill-on-exit` siempre en el argv, kill ladder SIGTERM→SIGKILL con
+  la evidencia de §11.8.1, reader thread + backpressure (canal 256), stderr
+  drenado en hilo propio. `infra/agent.rs` — `AgentClient`: handshake
+  hello/hello_ack con timeout (10 s), correlación por id (despachador con
+  mapa de pendientes), pushes al canal de eventos, muerte expuesta como
+  `AgentEvent::Died` (respawn = seam P1.3b). `argv_with_extra()` nuevo en
+  `container.rs`; `libc` pasa a `cfg(unix)` en engine.
+- **D (guest):** crate `arpia-agent` funcional: `lib::run<R,W>` genérico
+  sobre IO, hilo escritor único (evita deadlock watch↔loop), `proc/watch`
+  con snapshot+deltas (acotado ≥300 ms; `cpu_pct` relative-a-un-core,
+  USER_HZ=100 documentado), `exec/one_shot` con timeout+kill, identidad
+  desde `/etc/os-release`, EOF→exit limpio (§11.8.1). Smoke manual en /tmp
+  con round-trip real: hello_ack, ping, exec, timeout, frame corrupto,
+  shutdown, EOF, deltas ≥321 ms.
+- Gates del orquestador: `validate-fast.sh` verde, check Android
+  engine+app verde (solo el warning preexistente `UPROOT_BIN`).
+
+### Huecos de contrato reportados por C y D (resolver en P1.3b)
+
+1. `ServerMessage::Error` sin `id`: los errores no se correlacionan con su
+   petición (caen al canal de eventos; el waiter falla por timeout).
+2. `hello`/`hello_ack` sin `id`: el handshake vive fuera de la ruta de
+   correlación genérica.
+3. `ProcDelta` ecoa el `id` del watch: ambiguo snapshot-vs-deltas.
+4. `ExecResult.code: None` no distingue señal de timeout (sugerido `killed`).
+5. Reconexión idempotente (§11.2: hello con sesión reutilizable) pendiente.
+6. El daemon anuncia su propio `compatibility_key`, no ecoa el del client:
+   decidir dónde valida el motor.
+
+### Siguiente (P1.3a restante)
+
+1. Integración Prepare: layout `store/` + manifest inicial + perfil
+   `/etc/profile.d/arpia.sh` (vía `StoreManifest::profile_script`) +
+   instalación del binario `arpia-agent` en el store.
+2. CI: cross-compile musl aarch64 del `arpia-agent` y embeberlo como asset
+   del motor (D1) — toca CI, requiere confirmación de push del usuario.
+3. Verificaciones de tablet (§11.8.2-8): guion práctico cuando el agente
+   sea instalable en el dispositivo.
 
 **Reglas de trabajo (absolutas):** sin tests nuevos, solo checks (fmt +
 clippy `-D warnings` + check host + check Android de libs + gate
