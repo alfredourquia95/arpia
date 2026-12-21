@@ -119,6 +119,7 @@ name = "arpia-agent"
 version = "0.1.0"
 dependencies = [
  "arpia-core",
+ "libc",
 ]
 
 [[package]]

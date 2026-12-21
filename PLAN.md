@@ -692,7 +692,7 @@ Recursos muestra ambas y lo etiqueta.
   crate `arpia-agent` (/proc snapshot+deltas, ping, exec one-shot) +
   `core/src/path_resolver.rs` + `core/src/store.rs` + layout store + enlaces
   Prepare + vista Diagnóstico (5 chequeos en la app).
-- **P1.3b Superficies — EN CURSO 2026-12-21:** tanda 1 hecha: huecos de
+- **P1.3b Superficies — EN CURSO 2026-12-21:** tanda 1: huecos de
   contrato resueltos (`hello`/`hello_ack`/`error` con `id` de correlación,
   `exec/result.killed` distingue timeout de señal, `proc/delta` sale de la
   ruta de correlación, validación de compatibility_key decidida en el
@@ -700,8 +700,11 @@ Recursos muestra ambas y lo etiqueta.
   respawn y backoff (1 s →×2 → tope 30 s; prerequisitos faltantes reintentan
   cada 5 s) y tabla de procesos por `proc/watch` real (500 ms, cpu+mem) que
   reemplaza el scrape sed (`services/process.rs` eliminado); vista Procesos
-  con columna CPU%. Falta: Explorador (FS nativo + notify + gix), kill de
-  sesión con árbol, RAM libre/total real.
+  con columna CPU%. Tanda 2: columna **RAM** (RSS real del daemon) y cierre
+  de procesos — `proc/kill` nuevo en el contrato (kill(2) con validación de
+  init/propio/señal), botón ✕ por fila con confirmación de dos toques.
+  Falta: Explorador (FS nativo + notify + gix), kill de sesión con árbol,
+  RAM libre/total real.
 - **P1.3c Avanzado:** LSP (rust-analyzer) + progreso apt en UI + limpieza de
   cachés + perfiles de recursos uProot + DiffView/Issues.
 

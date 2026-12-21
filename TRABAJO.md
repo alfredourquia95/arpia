@@ -8,9 +8,59 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 1 (contrato + feed persistente)
+## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 2 (RAM + kill) verificada en tablet
 
-### Tanda 1 de P1.3b (2026-12-21): huecos de contrato + `proc_feed` persistente
+### Tanda 2 de P1.3b (2026-12-21): columna RAM + cerrar proceso
+
+Pedido del usuario tras instalar el APK de la tanda 1 ("funciona lo que
+dijiste, sale el % de cpu, pero falta el de ram y la posibilidad de
+cerrar"):
+
+- **Contrato:** `proc/kill` nuevo (`ClientMessage::ProcKill { id, pid,
+  sig }` + `ServerMessage::ProcKillAck { id, pid, ok, error }`). El
+  fallo de kill NO es `error` de protocolo: es `ok: false` con detalle
+  (ESRCH es una carrera común, no rotura del canal). Validaciones del
+  daemon: `pid > 0`, pid ≠ 1 (init del guest), pid ≠ propio, señal
+  1..=64 — esas sí son `error { invalid_request }`.
+- **Daemon:** `agent/src/kill.rs` (kill(2) vía libc — única dep nueva,
+  syscall puro de Linux; la regla "sin deps de plataforma" sigue viva).
+  Síncrono en el loop principal (el syscall no bloquea).
+- **Motor:** `AgentClient::proc_kill()` + `KillOutcome`; `ProcKillAck`
+  entra en `response_id`. `ProcFeed::kill(pid)` mete el pedido por un
+  canal mpsc que el hilo del feed atiende en su drain (nunca bloquea la
+  UI); un kill rechazado aparece en la línea de error de la tabla.
+- **UI (`src/processes.rs`):** columna **RAM** (RSS en MB, "–" sin
+  dato) y botón ✕ por fila con **confirmación de dos toques** (primer
+  toque arma la fila con "?"; segundo envía SIGTERM por el feed; armar
+  otra fila desarma la anterior). Colores siguiendo `ui/button.rs`
+  (destructive sobre background).
+- **Smoke de kill en el host** (python, frames reales): kill válido →
+  ack ok y la víctima muere con SIGTERM; kill sobre pid muerto →
+  `ok: false "el proceso ya no existe"`; pid 1, pid 0 y señal 99 →
+  `invalid_request` con su mensaje. Asset aarch64 regenerado (trae
+  `proc/kill_ack`).
+- **Limitación de exec confirmada con Timing:** un one-shot que deja un
+  nieto con el pipe de stdout abierto retrasa el `exec/result` hasta que
+  el nieto muere (medido: `duration_ms` 30 s con timeout de 3 s) — es
+  la limitación ya anotada en la tanda 1; el arreglo (matar el grupo de
+  procesos o no esperar EOF tras kill) sigue pendiente.
+- Gates: `validate-fast.sh` verde, check Android de libs verde, asset
+  regenerado.
+
+### Falta de P1.3b (después de la tanda 2)
+
+1. Explorador estilo Files (§11.5): FS nativo + notify + gix.
+2. Kill de sesión **con árbol** (supervisor de sesiones + `session/kill`;
+   el kill por proceso suelto ya existe desde la tanda 2).
+3. RAM libre/total real en la vista (mezcla real-vs-fake, D3).
+4. (de P1.3a) Toolchain rustup/cargo en el store: el manifest lo declara;
+   la instalación real vía rustup dentro del guest falta.
+5. (técnico) exec: no esperar EOF de pipes tras matar por timeout /
+   matar el grupo de procesos del hijo.
+
+---
+
+## Tanda 1 de P1.3b (2026-12-21): huecos de contrato + `proc_feed` persistente
 
 - **Contrato (huecos 1–4 y 6 resueltos, `core/src/agent.rs`):**
   - `hello` y `hello_ack` llevan `id: Option<u64>` (hueco 2): el cliente
@@ -60,14 +110,6 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   warning preexistente `UPROOT_BIN`), sin tests nuevos. Wrapper nuevo del
   check Android: `/tmp/ndk-ar.sh` (llvm-ar) — `CC_aarch64_linux_android` +
   `AR_aarch64_linux_android` son las vars que usa cc-rs.
-
-### Falta de P1.3b (después de la tanda 1)
-
-1. Explorador estilo Files (§11.5): FS nativo + notify + gix.
-2. Kill de sesión con árbol (supervisor de sesiones + `session/kill`).
-3. RAM libre/total real en la vista (mezcla real-vs-fake, D3).
-4. (de P1.3a) Toolchain rustup/cargo en el store: el manifest lo declara;
-   la instalación real vía rustup dentro del guest falta.
 
 ---
 
