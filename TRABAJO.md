@@ -8,7 +8,154 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.3b EN CURSO — tanda 3 (bug del cierre + contadores), commit `3036090` SIN pushear
+## Estado actual (2026-12-21): P1.4.0 HECHO — `arpia-inspect` (herramienta de medición), commits locales pendientes de push
+
+### P1.4.0 (2026-12-21): herramienta de medición `arpia-inspect` — MÉTRICAS REALES
+
+Pedido del usuario tras probar la APK de la tanda 3: el conteo y la RAM
+funcionan, pero (a) matar un `bash` de 4 MB no hace nada, (b) aparecen
+tres `libuproot.so` que no cierran, (c) no se ve el consumo propio de
+Arpía. Decisión: atacar toda debilidad documentándola, con métricas reales
+guardadas e iteración desde shell → nace **P1.4 "Núcleo medible"**
+(PLAN.md §12): cada resultado medible suma 1 a la serie (P1.4.0, P1.4.1…).
+
+**Construido:** `engine/src/bin/arpia-inspect.rs` (nuevo bin del engine).
+CLI headless que reutiliza el stack exacto de la app
+(`UprootExecPort` + `PipeSession` + contrato del protocolo):
+
+- `procs` — tabla del host: pid, ppid, name, state, RSS, CPU% (doble
+  muestra), `start_time` (anti-TOCTOU futuro), clasificación y cmd.
+- `mem` — meminfo + RSS agregado por clase (atribución: uproot/daemon/app/tool/other).
+- `tree` — cadenas ppid de los procesos no-`other`.
+- `kill <pid> [--sig N] [--wait-ms N]` — señal tipada + verificación de
+  muerte sondeando `/proc/<pid>` (detecta zombie: estado `Z`).
+- `guest [--work DIR] [--kill PID]` — daemon real bajo uProot: hello_ack,
+  snapshot con RSS/CPU, meminfo del guest vía `exec/one_shot`, diff de pids
+  host↔guest (¿namespace compartido?) y kill observado por deltas.
+- `--json` y `--save ARCHIVO` (ledger JSONL `{ts_ms, cmd, payload}`).
+
+Clasificación heurística (comm/cmdline): `tool` (el propio bin), `daemon`
+(arpia-agent), `uproot` (libuproot.so **y libproot.so**), `app`
+(com.alfredourq*), `other`.
+
+**Métricas guardadas** (`metrics/`, JSONL):
+
+- `P1.4.0-host-mem-20261221.jsonl`: MemTotal 7 965 884 kB, MemAvailable
+  3 582 832 kB; 16 procesos, RSS total 1 073 884 kB (other 1 065 712,
+  tool 8 172).
+- `P1.4.0-host-procs-20261221.jsonl`: tabla completa con CPU%.
+- `P1.4.0-host-tree-20261221.jsonl`: cadenas ppid.
+- `P1.4.0-host-kill-20261221.jsonl`: `kill` sobre un `sleep 300` real →
+  `delivered=true, gone=true, elapsed_ms=0`; el proceso salió con 143
+  (128+SIGTERM). Camino de kill verificado en host.
+
+**Hallazgo clave (misma huella que la tablet):** esta VM ya corre dentro
+del proot de jcode y muestra **tres `libproot.so`** (pids 31416, 16870,
+29035, todos con ppid 28953 = la app jcode). Es el patrón exacto de los
+tres `libuproot.so` de la tablet: cada app lanza ~3 supervisores uProot
+(conexión del feed, sesión de terminal PTY y uno más). Salen en la tabla
+del guest porque **el guest comparte el namespace de pids del host**
+(proot no aísla pids): el daemon ve procesos del lado Android. Matarlos
+desde la UI significa matar los propios servicios de la app (feed/
+terminal) — por eso "no pasa nada" o se relanzan. Hipótesis para P1.4.1:
+el `bash` de 4 MB que no muere es zombie (lo reapienta el supervisor
+uProot) o la señal no se entrega a través de la traza de ptrace.
+
+**Intento de guest en esta VM — BLOQUEADO por entorno (documentado):**
+el daemon aborta bajo uProot con
+`fatal runtime error: assertion failed: signal(libc::SIGPIPE, handler) != libc::SIG_ERR`
+(std de Rust al inicializar; el SIGPIPE falla porque esta VM ya está
+dentro de un proot → proot anidado). El agente sí corre en el host
+(ELF static-pie aarch64, exit 0). La tablet sigue siendo la referencia
+para el modo guest; en ella el modo `guest` de la herramienta se podrá
+ejercitar cuando el engine sea ejecutable allí (P1.4.6) o vía la propia
+UI. Aparte: el drain de stderr de `PipeSession` descarta la stderr del
+guest en silencio — P1.4.1 debería exponerla (env var o flag) para
+diagnosticar abortos sin reproducir a mano.
+
+**Gates:** `cargo check` ✓, `clippy` 0 warnings ✓, `validate-fast.sh` ✓
+("OK: gate rápido superado"). Asset del agente sin cambios (no se tocó
+`agent/`), así que no hace falta APK para este incremento.
+
+**Siguiente:** P1.4.1 — diagnóstico de kill con datos (reproducir el caso
+bash/zombie y los supervisores; decidir fix: `start_time` en el contrato,
+feedback por fila, escalada SIGKILL, limpieza de `confirm`).
+
+### Plan de pulido del núcleo (propuesta 2026-12-21 → formalizada como P1.4 en PLAN.md §12)
+
+Contexto: el usuario quiere pulir el núcleo antes del explorador Files
+("files tipo android"), separar la app y hacer toda la lógica predecible
+con resultados medibles y chekeables — el experimento que será el futuro
+IDE. Análisis feito con skills (adversarial-reviewer + senior-architect
++ barrido manual). Hallazgos y fases:
+
+**Debilidades encontradas (medidas, no impressions):**
+
+1. *Descontrol de memoria — lado guest (el riesgo real):* nada limita a
+   los procesos del guest (sin cgroup, sin ulimit/RLIMIT en exec ni PTY).
+   Un proceso desbocado se come la RAM de la tablet. El daemon solo
+   observa: ni siquiera muestrea `MemAvailable` (proc/watch es solo
+   RSS por proceso). `--anti-lmkd` de uProot sacrifica el guest (pospuesto).
+2. *Lado app — acotado pero con huecos:* OutputBuffer del terminal
+   256 KiB/sesión con gap detection (bien) pero el número de sesiones no
+   tiene tope; ProcessTable acotada por pids del guest; canales
+   acotados 256 que dropean en silencio (agent events, pipe, bridge);
+   FeedCmd unbounded (solo kills, menor); 64 `unwrap/expect` en código de
+   producción del engine — un panic en hilo mata el panel en silencio
+   (feed muerto = "Cargando…" eterno sin error).
+3. *Predictibilidad:* dos vocabularios de evento paralelos — el
+   `DomainEvent` de core (casi muerto: solo project.rs + arpia-dev) y el
+   flujo real (protocolo agent + BridgeEvent + FeedCmd); P1.3 esquivó el
+   diseño de §2 (ports→DomainEvents). Fire-and-forget generalizado
+   (kill devuelve (), errores son `String` en una línea compartida,
+   last-writer-wins, sin expiración ni códigos). Sin fake del seam del
+   agent (existen FakeScaffold/FakePty) — el subsistema más nuevo y
+   complejo no tiene seam determinista; verificación = tablet.
+   Constantes de timing dispersas (500/250/300 ms, backoff 1→30 s,
+   5 s prereq, 256 KiB, canales 256) sin presupuestos declarados.
+4. *Medibilidad:* no hay logs estructurados, contadores ni ring buffer
+   de eventos; Diagnostics es manual y efímero; los smokes python del
+   agente viven en /tmp (no versionados, no comparables entre commits).
+5. *Separación:* la orquestación vive en el crate de la app (spike.rs,
+   drainers, set_interval) — el engine no es 100 % headless-ejecutable;
+   UI y lógica entrelazadas. Tamaños: core 1493, engine 5306, agent
+   1059, app 2199 líneas.
+
+**Fases propuestas (cada una verificable):**
+
+- **H0 Observabilidad** (barata, primero): smokes del protocolo del
+  agente versionados en `scripts/smoke/` con salidas esperadas (checks,
+  no tests — respeta la regla); el daemon muestrea `MemAvailable/
+  MemTotal` → indicador de presión de RAM en la UI; ring buffer de
+  eventos + contadores en el engine (deltas, kills, reconexiones,
+  drops). Empieza a "medir" ya.
+- **H1 Núcleo tipado:** vocabulario de evento único (revivir
+  DomainEvent v2 o reemplazarlo; jubilar el string-matching de
+  BridgeEvent::Line), resultados tipados con código + correlación para
+  toda acción, expiración de errores, contención de panics en hilos
+  (panic → Died → reconexión, nunca congelación silenciosa).
+- **H2 Separación app/engine:** fachada `ArpiaCore` en el engine dueña
+  de todo estado e hilos (ProcFeed, TerminalHub, Diagnostics, Prepare,
+  futuro FsService) emitiendo un stream de eventos tipado y versionado;
+  el crate de la app queda como proyección pura (señales ← eventos,
+  cero hilos propios); spike.rs → engine; seam `FakeAgentClient`.
+- **H3 Política de memoria** (la respuesta directa al descontrol):
+  límites al spawn en el guest (RLIMIT_AS/NPROC vía pre-exec del daemon,
+  o cgroup v2 por sesión si uProot lo permite), watermarks de
+  MemAvailable → aviso en UI → escalada (matar/colar, con aprobación del
+  usuario), tope de sesiones de terminal.
+- **H4 Explorador Files** sobre el núcleo endurecido (la meta real):
+  servicio fs en engine (notify + gix) con eventos del vocabulario
+  único; UI = proyección.
+
+**Decisiones pendientes del usuario:**
+1. La regla "sin tests" vs "medible y chekeable": los smokes
+   versionados + harness headless la respetan (son checks), pero a
+   escala de núcleo quizá valga la pena reconsiderar tests unitarios
+   contra fakes — decisión suya.
+2. Orden: ¿H0 primero? (además da el indicador de RAM que ya pidió).
+3. Dónde vive el plan: TRABAJO.md (propuesta, ahora) → PLAN.md como
+   fase nueva (p. ej. P1.4 "Núcleo medible") con aprobación suya.
 
 ### Tanda 3 de P1.3b (2026-12-21): fix del segundo toque + contador de procesos
 

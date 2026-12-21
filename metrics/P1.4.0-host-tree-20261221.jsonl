@@ -1,0 +1,1 @@
+{"cmd":"tree","payload":{"chains":[{"chain":[{"class":"tool","name":"arpia-inspect","pid":23627},{"class":"unknown","name":"?","pid":1}],"leaf":{"class":"tool","name":"arpia-inspect","pid":23627}}],"ts_ms":1797896962692},"ts_ms":1797896962693}

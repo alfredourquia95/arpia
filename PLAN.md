@@ -789,3 +789,72 @@ Recursos muestra ambas y lo etiqueta.
   reenvía señales). Kill = SIGTERM al supervisor; `--kill-on-exit` siempre;
   `--anti-lmkd`/`--bg` pospuestos hasta medición en tablet; agente se
   auto-termina en EOF/EPIPE (no hay PDEATHSIG). Fallback PTY raw descartado.
+
+---
+
+## 12. P1.4 — Núcleo medible (2026-12-21)
+
+Contexto: la verificación en tablet (APK tanda 3) muestra que el conteo de
+procesos y la medición de RAM funcionan, pero: (a) matar un `bash` de ~4 MB
+desde la UI no hace nada, (b) aparecen tres `libuproot.so` que no se pueden
+cerrar, (c) el consumo propio de Arpía no se ve separado del resto. Son
+problemas reales de **medición y clasificación** que bloquean el explorador
+Files. Decisión del usuario (2026-12-21): atacar toda debilidad encontrada,
+documentar con métricas reales guardadas, e iterar desde shell.
+
+### Regla de la serie
+
+**Cada resultado medible suma 1** a la serie: P1.4.0, P1.4.1, … Cada
+incremento cierra con:
+
+1. métricas reales guardadas en `metrics/` (JSONL, generadas por
+   `arpia-inspect`),
+2. entrada en TRABAJO.md con los números y la conclusión (nada de impresiones),
+3. gates verdes (`cargo check`, `scripts/validate-fast.sh`).
+
+### Herramienta: `arpia-inspect` (bin del engine, P1.4.0)
+
+CLI headless que captura datos de host y de guest **sin NSH ni tablet**,
+reutilizando el mismo stack que la app (`UprootExecPort` + `PipeSession` +
+contrato del protocolo), así lo que se mide aquí es lo que corre allí:
+
+- `procs` — tabla de procesos del host con RSS, CPU% y clasificación.
+- `mem` — meminfo + RSS agregado por clase (atribución).
+- `tree` — cadenas ppid de procesos uproot/daemon/app/tool.
+- `kill <pid>` — señal tipada con verificación de muerte (sondeo /proc).
+- `guest` — daemon real bajo uProot: hello_ack, snapshot, meminfo del guest,
+  diff de pids host↔guest (¿namespace compartido?) y kill con verificación
+  por deltas (`--kill PID`).
+
+Flags: `--json` (machine-readable) y `--save ARCHIVO` (ledger JSONL de
+métricas en `metrics/`).
+
+### Incrementos
+
+- **P1.4.0 — Herramienta de medición** (`arpia-inspect`): subcomandos
+  anteriores + ledger. Criterio: métricas de host guardadas en `metrics/` y
+  intento de guest real en esta VM (documentar si el daemon aborta bajo
+  uProot en host x86/arm).
+- **P1.4.1 — Diagnóstico de kill**: reproducir en modo `guest` el caso
+  "bash 4 MB no muere" y el de `libuproot.so`; identificar si la señal
+  llega, quién la ignora y si los pids se traducen (namespace) o se
+  comparten. Criterio: causa documentada con métricas.
+- **P1.4.2 — Clasificación y atribución**: etiquetar cada fila de la tabla
+  (proceso guest / uProot / daemon / app misma) con ppid+cmdline; mostrar el
+  consumo propio de Arpía separado. Criterio: fila app visible, cero filas
+  sin clasificar.
+- **P1.4.3 — Telemetría de memoria del guest**: el daemon muestrea
+  `MemAvailable`/`MemTotal` y la UI muestra presión de RAM. Criterio: número
+  visible que coincide con `/proc/meminfo`.
+- **P1.4.4 — Kill endurecido**: `start_time` en `ProcessInfo` (anti-TOCTOU),
+  feedback por fila ("señal enviado", "sigue vivo → SIGKILL"), limpieza de
+  `confirm` rancio.
+- **P1.4.5 — Núcleo tipado**: vocabulario de eventos único, resultados con
+  código+correlación, contención de pánico en hilos (pánico → reconexión,
+  nunca congelación silenciosa).
+- **P1.4.6 — Separación app/engine**: fachada `ArpiaCore` en el engine
+  (todo el estado y los hilos), app = proyección pura; seam `FakeAgentClient`.
+- **P1.4.7 — Política de memoria**: límites de spawn (RLIMIT/cgroup),
+  watermark de `MemAvailable` → aviso → escalada, tope de sesiones de terminal.
+
+El explorador Files solo avanza después de cerrar P1.4.1–P1.4.3 con métricas.
