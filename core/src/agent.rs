@@ -222,6 +222,20 @@ pub enum ClientMessage {
         /// Pid de la sesión a terminar.
         pid: i32,
     },
+    /// Señal a un proceso del guest (P1.3b: cerrar procesos desde la
+    /// vista Procesos). El daemon valida el objetivo (rechaza `pid <= 0`,
+    /// el pid 1 y al propio daemon) y responde [`ServerMessage::ProcKillAck`].
+    #[serde(rename = "proc/kill")]
+    ProcKill {
+        /// Id opcional para correlacionar el ack.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Pid del proceso a señalar.
+        pid: i32,
+        /// Señal Linux a enviar; `None` = SIGTERM (15).
+        #[serde(default)]
+        sig: Option<i32>,
+    },
     /// Apagado ordenado: el daemon termina y el pipe da EOF.
     #[serde(rename = "shutdown")]
     Shutdown,
@@ -237,6 +251,7 @@ impl ClientMessage {
             Self::Hello { id, .. }
             | Self::Ping { id, .. }
             | Self::ProcWatch { id, .. }
+            | Self::ProcKill { id, .. }
             | Self::FsMutate { id, .. }
             | Self::ExecOneShot { id, .. } => *id,
             Self::AptSubscribeProgress
@@ -343,6 +358,21 @@ pub enum ServerMessage {
         /// `true` cuando la mutación tuvo éxito.
         ok: bool,
         /// Descripción del fallo cuando `ok` es `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Ack de un `proc/kill`.
+    #[serde(rename = "proc/kill_ack")]
+    ProcKillAck {
+        /// Id ecoado de la petición.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        /// Pid de la petición.
+        pid: i32,
+        /// `true` cuando la señal se entregó.
+        ok: bool,
+        /// Descripción del fallo cuando `ok` es `false` (ej. el proceso
+        /// ya murió: ESRCH).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

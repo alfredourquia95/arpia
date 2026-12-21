@@ -67,6 +67,7 @@ use arpia_core::agent::{
 
 mod exec;
 mod identity;
+mod kill;
 mod procfs;
 mod watch;
 
@@ -199,6 +200,13 @@ where
                         include_cpu,
                         include_mem,
                     }));
+                }
+                Ok(ClientMessage::ProcKill { id, pid, sig }) => {
+                    // kill(2) con validación de objetivo (init, propio,
+                    // rango de señal); ver `kill`. Síncrono y rápido: el
+                    // syscall no bloquea, así que corre en el loop
+                    // principal sin hilo propio.
+                    send(&msg_tx, kill::handle(id, pid, sig));
                 }
                 Ok(ClientMessage::ExecOneShot {
                     id,

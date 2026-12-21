@@ -27,7 +27,7 @@
 //! the feed repairs itself.
 
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -107,6 +107,14 @@ pub struct ProcessTable {
 /// uProot `--kill-on-exit` sweeps the guest tree on exit, §11.8.1).
 pub struct ProcFeed {
     table: Arc<Mutex<ProcessTable>>,
+    cmd_tx: Sender<FeedCmd>,
+}
+
+/// Commands from the UI thread into the feed loop (the only thread that
+/// owns the daemon connection).
+enum FeedCmd {
+    /// Ask the daemon to signal a guest process (`proc/kill`).
+    Kill { pid: i32 },
 }
 
 impl ProcFeed {
@@ -115,8 +123,10 @@ impl ProcFeed {
     /// handle to read the table. Non-blocking.
     #[must_use]
     pub fn start(work_dir: &Path) -> Arc<Self> {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let feed = Arc::new(Self {
             table: Arc::new(Mutex::new(ProcessTable::default())),
+            cmd_tx,
         });
         let table = Arc::clone(&feed.table);
         let work_dir = work_dir.to_path_buf();
@@ -125,7 +135,7 @@ impl ProcFeed {
         // con el error vacío; degradar sin tumbar la app.
         if std::thread::Builder::new()
             .name("arpia-proc-feed".into())
-            .spawn(move || run(work_dir, table_for_thread))
+            .spawn(move || run(work_dir, table_for_thread, cmd_rx))
             .is_err()
         {
             set_error(&table, "no se pudo iniciar el hilo del feed de procesos");
@@ -152,10 +162,20 @@ impl ProcFeed {
             })
             .unwrap_or_default()
     }
+
+    /// Asks the daemon to signal a guest process (SIGTERM by default;
+    /// `proc/kill`, P1.3b). Never blocks the caller: the feed thread
+    /// performs the RPC while draining the watch; a refused kill shows
+    /// up on the table's error line (e.g. the process died just before).
+    pub fn kill(&self, pid: i32) {
+        // Canal unbounded: `send` nunca bloquea; solo falla si el hilo
+        // del feed murió (la app se está yendo — irrelevante).
+        let _ = self.cmd_tx.send(FeedCmd::Kill { pid });
+    }
 }
 
 /// Feed loop: keep the subscription alive forever, repairing on death.
-fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>) {
+fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>, cmd_rx: Receiver<FeedCmd>) {
     let dirs = WorkDirs::new(work_dir);
     let exec = UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs())
         .with_binds(crate::infra::container::logical_binds(&dirs));
@@ -202,7 +222,7 @@ fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>) {
             continue;
         };
 
-        drain(&client, events, &table);
+        drain(&client, events, &cmd_rx, &table);
         // Stream died (or the channel disconnected): the rows stay
         // visible, the error says we are reconnecting. Backoff applies
         // on the next connect.
@@ -210,9 +230,31 @@ fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>) {
     }
 }
 
-/// Applies snapshots and deltas until the stream dies.
-fn drain(client: &AgentClient, events: Receiver<AgentEvent>, table: &Arc<Mutex<ProcessTable>>) {
+/// Applies snapshots and deltas until the stream dies, servicing pending
+/// [`FeedCmd::Kill`] requests between polls. The kill RPC blocks on its
+/// ack (resolved by the client's dispatcher, not by this drain), so the
+/// watch frames simply queue on the bounded event channel meanwhile —
+/// they are coalescing pushes, dropping stale ones is fine.
+fn drain(
+    client: &AgentClient,
+    events: Receiver<AgentEvent>,
+    cmd_rx: &Receiver<FeedCmd>,
+    table: &Arc<Mutex<ProcessTable>>,
+) {
     loop {
+        while let Ok(FeedCmd::Kill { pid }) = cmd_rx.try_recv() {
+            match client.proc_kill(pid, None) {
+                Ok(outcome) if outcome.ok => {}
+                Ok(outcome) => set_error(
+                    table,
+                    &format!(
+                        "matar {pid}: {}",
+                        outcome.error.as_deref().unwrap_or("sin detalle")
+                    ),
+                ),
+                Err(error) => set_error(table, &format!("matar {pid}: {error}")),
+            }
+        }
         match events.recv_timeout(DRAIN_POLL) {
             Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcSnapshot {
                 processes,

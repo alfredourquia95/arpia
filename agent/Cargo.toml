@@ -6,8 +6,10 @@ edition.workspace = true
 publish = false
 
 # Dependency rule: el daemon del guest vive fuera de la cadena app -> engine
-# -> core; solo depende de arpia-core (protocolo `agent` y dominio, puros).
+# -> core; solo depende de arpia-core (protocolo `agent` y dominio, puros)
+# y `libc` (syscalls puros de Linux: kill(2) para `proc/kill`, P1.3b).
 # No NSH, no Android, no dependencias de plataforma: debe compilar estático
-# para aarch64-unknown-linux-musl sin libc dinámica.
+# para aarch64 sin libc dinámica.
 [dependencies]
 arpia-core = { path = "../core" }
+libc = "0.2"

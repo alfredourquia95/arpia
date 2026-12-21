@@ -171,6 +171,16 @@ pub struct FsOutcome {
     pub error: Option<String>,
 }
 
+/// Outcome of a `proc/kill` (the `proc/kill_ack` frame, unpacked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillOutcome {
+    /// `true` when the signal was delivered.
+    pub ok: bool,
+    /// Failure description when `ok` is `false` (e.g. the process died
+    /// just before: ESRCH).
+    pub error: Option<String>,
+}
+
 /// A connected `arpia-agent`: owns the [`PipeSession`], the request
 /// correlation map and the dispatcher thread. Every method is callable
 /// from any thread (`&self`); the event channel has a single consumer
@@ -491,6 +501,30 @@ impl AgentClient {
         }
     }
 
+    /// Sends a signal to a guest process (`proc/kill`, P1.3b: the
+    /// Processes view's close button) and waits for its ack.
+    ///
+    /// # Errors
+    /// [`AgentError`] as in [`AgentClient::request`]. A refused kill
+    /// (ESRCH, EPERM, protected target) is **not** an error here: it
+    /// arrives as `Ok(KillOutcome { ok: false, .. })`.
+    pub fn proc_kill(&self, pid: i32, sig: Option<i32>) -> Result<KillOutcome, AgentError> {
+        let id = self.alloc_id();
+        match self.request(
+            ClientMessage::ProcKill {
+                id: Some(id),
+                pid,
+                sig,
+            },
+            id,
+        )? {
+            ServerMessage::ProcKillAck { ok, error, .. } => Ok(KillOutcome { ok, error }),
+            other => Err(AgentError::Transport(format!(
+                "unexpected response to proc/kill: {other:?}"
+            ))),
+        }
+    }
+
     /// Takes the event channel (single consumer). `None` if already taken.
     /// Items: [`AgentEvent::Push`] for uncorrelated server frames and one
     /// terminal [`AgentEvent::Died`]. A full channel drops pushes (bridge
@@ -565,6 +599,7 @@ fn response_id(msg: &ServerMessage) -> Option<u64> {
         | ServerMessage::ProcSnapshot { id, .. }
         | ServerMessage::Error { id, .. }
         | ServerMessage::FsMutateAck { id, .. }
+        | ServerMessage::ProcKillAck { id, .. }
         | ServerMessage::ExecResult { id, .. } => *id,
         _ => None,
     }
