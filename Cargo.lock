@@ -115,6 +115,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "arpia-agent"
+version = "0.1.0"
+dependencies = [
+ "arpia-core",
+]
+
+[[package]]
 name = "arpia-core"
 version = "0.1.0"
 dependencies = [
@@ -133,6 +140,7 @@ dependencies = [
  "flate2",
  "libc",
  "portable-pty",
+ "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",

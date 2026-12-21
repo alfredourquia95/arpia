@@ -1,0 +1,13 @@
+[package]
+name = "arpia-agent"
+description = "Arpía guest daemon: /proc estructurado, exec one-shot y fs/mutate dentro de uProot (PLAN.md §11.3). Se distribuye como binario estático musl aarch64 embebido como asset del motor (decisión D1)."
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# Dependency rule: el daemon del guest vive fuera de la cadena app -> engine
+# -> core; solo depende de arpia-core (protocolo `agent` y dominio, puros).
+# No NSH, no Android, no dependencias de plataforma: debe compilar estático
+# para aarch64-unknown-linux-musl sin libc dinámica.
+[dependencies]
+arpia-core = { path = "../core" }

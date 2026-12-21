@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [workspace]
-members = ["core", "engine"]
+members = ["core", "engine", "agent"]
 
 [workspace.package]
 version = "0.1.0"

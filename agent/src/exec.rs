@@ -1,0 +1,181 @@
+//! `exec/one_shot`: comandos del guest con semántica Linux real, captura de
+//! stdout/stderr y timeout opcional (PLAN.md §11.2, plano de control).
+//!
+//! # Concurrencia
+//!
+//! Cada petición corre en un hilo **detached**: el loop principal debe
+//! seguir respondiendo `ping` y `proc/watch` mientras un `cargo build` de
+//! cinco minutos termina. El hilo publica el [`ServerMessage::ExecResult`]
+//! por el canal del writer único ([`crate::WriterCmd`]); si el daemon ya se
+//! fue, el `send` falla y el hilo termina sin pánico.
+//!
+//! stdout/stderr se drenan en dos hilos hijos para que un pipe lleno nunca
+//! deadlockee al proceso hijo (clásico de `wait` con pipes grandes).
+//!
+//! # Timeout
+//!
+//! Con `timeout_ms` el worker sondea `try_wait` cada 20 ms; al vencer hace
+//! `kill()` + `wait()` (rejoen explícito: nunca quedan hijos zombis ni
+//! colgando del timeout) y reporta `code: None` —la convención del protocolo
+//! es que `None` significa "murió por señal o timeout". Se elige sondeo en
+//! vez de `recv_timeout` de un hilo waiter porque el waiter quedaría **dueño
+//! del `Child`** y este hilo no podría matarlo (no hay API std para matar por
+//! pid sin `libc`).
+//!
+//! # Limitación conocida del esqueleto (milestone posterior)
+//!
+//! El shutdown graceful que **mata a los hijos vivos de exec** (y el handler
+//! de SIGTERM) no está implementado: al terminar el daemon con un one-shot
+//! vivo, el hijo puede quedar huérfano en el guest. En la práctica el árbol
+//! `uProot --kill-on-exit` lo barre cuando el supervisor muere (§11.8.1), pero
+//! el daemon solo no lo garantiza todavía.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use arpia_core::agent::{ServerMessage, error_codes};
+
+use crate::WriterCmd;
+
+/// Parámetros de un `exec/one_shot` ya desacoplados del mensaje.
+pub(crate) struct Request {
+    /// Id ecoado en el resultado.
+    pub id: Option<u64>,
+    /// Programa dentro del guest (ej. `cargo`).
+    pub cmd: String,
+    /// Args del programa.
+    pub args: Vec<String>,
+    /// cwd del guest; `None` deja el cwd del propio daemon.
+    pub cwd: Option<String>,
+    /// Variables extra de entorno (se suman al entorno del daemon).
+    pub env: BTreeMap<String, String>,
+    /// Timeout en ms; al vencer se mata al proceso y `code` refleja la
+    /// señal/timeout (`None`).
+    pub timeout_ms: Option<u64>,
+}
+
+/// Lanza el worker detached de un `exec/one_shot`. Nunca falla visiblemente:
+/// un spawn imposible se reporta como [`ServerMessage::Error`] de IO.
+pub(crate) fn spawn(out: &Sender<WriterCmd>, req: Request) {
+    let out_for_closure = out.clone();
+    let handle = std::thread::Builder::new()
+        .name("exec".to_owned())
+        .spawn(move || run(&out_for_closure, req));
+    if handle.is_err() {
+        // El hilo no pudo crearse (agotamiento de recursos del guest):
+        // reportar como error de IO en vez de dejar un resultado silencioso.
+        let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+            code: error_codes::IO.to_owned(),
+            message: "no se pudo crear el hilo de exec".to_owned(),
+        }));
+    }
+}
+
+/// Worker de un one-shot: corre el comando, drena pipes, aplica timeout y
+/// publica el [`ServerMessage::ExecResult`] (o un error de spawn).
+fn run(out: &Sender<WriterCmd>, req: Request) {
+    let started = Instant::now();
+    let mut command = Command::new(&req.cmd);
+    command.args(&req.args);
+    if let Some(cwd) = &req.cwd {
+        command.current_dir(cwd);
+    }
+    for (key, value) in &req.env {
+        command.env(key, value);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            // Spawn imposible (binario inexistente, permisos…): el contrato
+            // pide `ExecResult`, pero sin child no hay stdout/code que
+            // reportar; `Error { io }` es la señal honesta para la UI.
+            let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+                code: error_codes::IO.to_owned(),
+                message: format!("no se pudo spawn {:?}: {err}", req.cmd),
+            }));
+            return;
+        }
+    };
+
+    // Drenar pipes en hilos hijos: un pipe de 64 KiB lleno con el child
+    // esperando escribir deadlockearía un `wait` secuencial.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_rx = drain(stdout_pipe);
+    let stderr_rx = drain(stderr_pipe);
+
+    // Espera con o sin timeout. Con timeout se sondea `try_wait` en vez de
+    // bloquear en `wait` de un hilo waiter: el waiter quedaría dueño del
+    // `Child` y este hilo no podría hacer `kill()` al vencer (no hay API std
+    // para matar por pid sin `libc`). El sondeo de 20 ms da la misma
+    // garantía: al vencer, `kill()` + `wait()` explícitos (rejoen: nunca
+    // quedan zombis ni hijos colgando del timeout) y `code: None`.
+    let status = match req.timeout_ms {
+        None => child.wait().ok(),
+        Some(timeout_ms) => wait_with_timeout(&mut child, timeout_ms),
+    };
+
+    let stdout = join_reader(stdout_rx);
+    let stderr = join_reader(stderr_rx);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let code = status.and_then(|status| status.code());
+
+    let _ = out.send(WriterCmd::Msg(ServerMessage::ExecResult {
+        id: req.id,
+        code,
+        stdout,
+        stderr,
+        duration_ms,
+    }));
+}
+
+/// Sondeo `try_wait` con suelo de timeout: al vencer, `kill()` + `wait()`
+/// explícitos (mata y rejoen: nunca zombis ni hijos colgando del timeout).
+/// Devuelve `None` en timeout (la convención del protocolo es `code: None`
+/// para señal/timeout).
+fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> Option<ExitStatus> {
+    const POLL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait(); // rejoen explícito
+                    return None;
+                }
+                std::thread::sleep(POLL);
+            }
+            // Error de wait (impráctico en Linux): tratar como término.
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Hilo que drena un pipe a un canal de un solo uso; el handle joined al
+/// final para no perder la salida cuando el child murió normalmente.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            // Un error de lectura a mitad de drenaje entrega lo ya capturado.
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// Join del drainer tolerante a pánico: salida vacía es mejor que tumbar el
+/// worker de exec.
+fn join_reader(handle: std::thread::JoinHandle<Vec<u8>>) -> String {
+    handle
+        .join()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
