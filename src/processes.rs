@@ -4,7 +4,9 @@
 //! daemon instead of a 3 s `sed` scrape — refreshed by an engine-thread
 //! drainer that projects each new version into the panel's signals.
 //! v1.1 adds the RAM column and per-row close (two-tap confirm, SIGTERM
-//! via `proc/kill`).
+//! via `proc/kill`); v1.2 adds the status line (active count + total
+//! RAM) and rewrites the close button as ONE stable button — the
+//! two-branch `when/otherwise` rebuild dropped the second tap.
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -111,6 +113,30 @@ pub fn processes_panel() -> impl IntoElement {
                         .w(px(36.0))
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .py_1()
+                .bg(move || theme().card)
+                .child(
+                    // Contador vivo (pedido del usuario): cuántos procesos
+                    // hay activos y la RAM total que consumen — al matar un
+                    // proceso la fila desaparece Y este total baja, la forma
+                    // de verificar que el kill quedó aplicado.
+                    text(move || {
+                        let (count, ram_mb) = rows.with(|r| {
+                            let kb: u64 = r.iter().filter_map(|p| p.mem_rss_kb).sum();
+                            (r.len(), kb / 1024)
+                        });
+                        format!("{count} procesos · {ram_mb} MB en RAM")
+                    })
+                    .text_size(px(12.0))
+                    .font_family("monospace")
+                    .text_color(move || theme().muted_foreground),
                 ),
         )
         .child(when(
@@ -226,55 +252,55 @@ pub fn processes_panel() -> impl IntoElement {
 /// through the feed; arming another row disarms this one. The daemon
 /// refuses init and itself, and lost races (the process died first)
 /// surface on the feed's error line.
+///
+/// ONE stable button, never a `when/otherwise` pair: the two-branch
+/// version rebuilt the element on every arm and the second tap did not
+/// reach its handler (tablet evidence: the row stayed armed and alive).
+/// Here the element is built once per row; only its look (color, glyph)
+/// and the handler's behavior read `confirm` — the handler decides at
+/// press time whether this tap arms or kills, so no rebuild can eat it.
 fn close_button(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
-    when(
-        move || pid_of().is_some_and(|pid| confirm.get() == Some(pid)),
-        move || {
-            let pid = pid_of().unwrap_or(0);
-            button()
-                .accessibility_label(format!("Cerrar proceso {pid} (confirmar)"))
-                .h(px(28.0))
-                .w(px(32.0))
-                .rounded_md()
-                .bg(move || theme().destructive)
-                .on_press({
-                    // Clone por press: la rama es Fn (se rehace en cada
-                    // render), el Arc se clona dentro, no se mueve.
-                    let feed = Arc::clone(&feed);
-                    move || {
-                        feed.kill(i32::try_from(pid).unwrap_or(i32::MAX));
-                        confirm.set(None);
+    let armed = move || pid_of().is_some_and(|pid| confirm.get() == Some(pid));
+    button()
+        .h(px(28.0))
+        .w(px(32.0))
+        .rounded_md()
+        .bg(move || {
+            if armed() {
+                theme().destructive
+            } else {
+                theme().muted
+            }
+        })
+        .on_press({
+            // Clone por press: el handler es Fn, el Arc se clona dentro.
+            let feed = Arc::clone(&feed);
+            move || {
+                let Some(pid) = pid_of() else { return };
+                if confirm.get() == Some(pid) {
+                    feed.kill(i32::try_from(pid).unwrap_or(i32::MAX));
+                    confirm.set(None);
+                } else {
+                    confirm.set(Some(pid));
+                }
+            }
+        })
+        .child(
+            text(move || if armed() { "?" } else { "✕" })
+                .text_size(px(13.0))
+                .text_color(move || {
+                    if armed() {
+                        theme().background
+                    } else {
+                        theme().muted_foreground
                     }
                 })
-                .child(
-                    text("?")
-                        .text_size(px(13.0))
-                        .text_color(move || theme().background)
-                        .into_element(),
-                )
-                .into_element()
-        },
-    )
-    .otherwise(move || {
-        let pid = pid_of().unwrap_or(0);
-        button()
-            .accessibility_label(format!("Cerrar proceso {pid}"))
-            .h(px(28.0))
-            .w(px(32.0))
-            .rounded_md()
-            .bg(move || theme().muted)
-            .on_press(move || confirm.set(pid_of()))
-            .child(
-                text("✕")
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element(),
-            )
-            .into_element()
-    })
+                .into_element(),
+        )
+        .into_element()
 }
