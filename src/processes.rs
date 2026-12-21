@@ -3,7 +3,8 @@
 //! `proc/watch` subscription ([`ProcFeed`]) — real deltas from the guest
 //! daemon instead of a 3 s `sed` scrape — refreshed by an engine-thread
 //! drainer that projects each new version into the panel's signals.
-//! Read-only v1 (killing processes comes later).
+//! v1.1 adds the RAM column and per-row close (two-tap confirm, SIGTERM
+//! via `proc/kill`).
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use arpia_engine::services::env::work_dir;
 use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow};
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 /// The shared feed: one persistent connection, deltas at 500 ms,
@@ -38,17 +39,21 @@ fn feed() -> Arc<ProcFeed> {
 /// monospace (tabular numbers).
 pub fn processes_panel() -> impl IntoElement {
     let feed = feed();
+    let feed_drainer = Arc::clone(&feed);
     let rows = signal(Vec::<ProcessRow>::new());
     let error = signal(String::new());
     let loaded = signal(false);
     let version = signal(0_u64);
+    // The pid whose close button is armed for a second tap (two-tap
+    // confirm: a dense list makes one-tap kills too easy to fire).
+    let confirm = signal(None::<u32>);
 
     // Engine-thread drainer: 500 ms, one signal write per feed version.
     set_interval(Duration::from_millis(500), move || {
-        if feed.version() == version.get_untracked() {
+        if feed_drainer.version() == version.get_untracked() {
             return;
         }
-        let table = feed.table();
+        let table = feed_drainer.table();
         rows.set(table.rows);
         error.set(table.error);
         loaded.set(table.loaded);
@@ -88,10 +93,23 @@ pub fn processes_panel() -> impl IntoElement {
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
+                    text("RAM")
+                        .w(px(64.0))
+                        .text_size(px(12.0))
+                        .font_family("monospace")
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
                     text("Estado")
                         .w(px(48.0))
                         .text_size(px(12.0))
                         .font_family("monospace")
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text("")
+                        .w(px(36.0))
+                        .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 ),
         )
@@ -165,6 +183,20 @@ pub fn processes_panel() -> impl IntoElement {
                         )
                         .child(
                             text(move || {
+                                row.with(|r| {
+                                    r.as_ref()
+                                        .and_then(|r| r.mem_rss_kb)
+                                        .map(|kb| format!("{:>5.0}M", (kb / 1024).min(999_999)))
+                                })
+                                .unwrap_or_else(|| "    –".to_owned())
+                            })
+                            .w(px(64.0))
+                            .text_size(px(13.0))
+                            .font_family("monospace")
+                            .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(move || {
                                 row.with(|r| r.as_ref().map(|r| r.state.clone()))
                                     .unwrap_or_default()
                             })
@@ -173,6 +205,7 @@ pub fn processes_panel() -> impl IntoElement {
                             .font_family("monospace")
                             .text_color(move || theme().muted_foreground),
                         )
+                        .child(close_button(Arc::clone(&feed), confirm, row))
                 },
             )
             .keys(move || rows.with(|r| r.iter().map(|row| row.pid).collect::<Vec<_>>()))
@@ -186,4 +219,62 @@ pub fn processes_panel() -> impl IntoElement {
             )
             .flex_1(),
         )
+}
+
+/// The row's close button (`proc/kill`, P1.3b). Two taps to confirm:
+/// the first arms the row (destructive "?"), the second sends SIGTERM
+/// through the feed; arming another row disarms this one. The daemon
+/// refuses init and itself, and lost races (the process died first)
+/// surface on the feed's error line.
+fn close_button(
+    feed: Arc<ProcFeed>,
+    confirm: Signal<Option<u32>>,
+    row: Memo<Option<ProcessRow>>,
+) -> impl IntoElement {
+    let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
+    when(
+        move || pid_of().is_some_and(|pid| confirm.get() == Some(pid)),
+        move || {
+            let pid = pid_of().unwrap_or(0);
+            button()
+                .accessibility_label(format!("Cerrar proceso {pid} (confirmar)"))
+                .h(px(28.0))
+                .w(px(32.0))
+                .rounded_md()
+                .bg(move || theme().destructive)
+                .on_press({
+                    // Clone por press: la rama es Fn (se rehace en cada
+                    // render), el Arc se clona dentro, no se mueve.
+                    let feed = Arc::clone(&feed);
+                    move || {
+                        feed.kill(i32::try_from(pid).unwrap_or(i32::MAX));
+                        confirm.set(None);
+                    }
+                })
+                .child(
+                    text("?")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().background)
+                        .into_element(),
+                )
+                .into_element()
+        },
+    )
+    .otherwise(move || {
+        let pid = pid_of().unwrap_or(0);
+        button()
+            .accessibility_label(format!("Cerrar proceso {pid}"))
+            .h(px(28.0))
+            .w(px(32.0))
+            .rounded_md()
+            .bg(move || theme().muted)
+            .on_press(move || confirm.set(pid_of()))
+            .child(
+                text("✕")
+                    .text_size(px(13.0))
+                    .text_color(move || theme().muted_foreground)
+                    .into_element(),
+            )
+            .into_element()
+    })
 }
