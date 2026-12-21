@@ -115,16 +115,33 @@ impl UprootExecPort {
         }
     }
 
+    /// The full uProot argv for one execution: same as
+    /// [`argv_with_extra`](Self::argv_with_extra) with no extra flags.
+    pub fn argv(
+        &self,
+        bin: &Path,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Vec<String> {
+        self.argv_with_extra(&[], bin, program, args, cwd)
+    }
+
     /// The full uProot argv for one execution (public for tests and the
     /// PTY adapter): the binary, `-r <rootfs>`, the binds,
     /// `--workdir=<cwd>` when a guest working directory is requested, the
     /// `-0 --` separator and the guest command.
     ///
+    /// `extra_flags` are uProot options (not guest arguments) inserted
+    /// before the `-0 --` separator — e.g. `--kill-on-exit` for the
+    /// persistent daemon pipe ([`crate::infra::pipe`]).
+    ///
     /// uProot does NOT inherit the host cwd into the guest (tablet P1-U.4
     /// evidence: the child starts at `/` regardless of the host process's
     /// cwd), so the guest cwd must be passed explicitly with `--workdir`.
-    pub fn argv(
+    pub fn argv_with_extra(
         &self,
+        extra_flags: &[&str],
         bin: &Path,
         program: &str,
         args: &[String],
@@ -139,6 +156,9 @@ impl UprootExecPort {
             let guest = bind.guest.as_ref().unwrap_or(&bind.host);
             argv.push("-b".to_owned());
             argv.push(format!("{}:{}", bind.host.display(), guest.display()));
+        }
+        for flag in extra_flags {
+            argv.push((*flag).to_owned());
         }
         if let Some(cwd) = cwd {
             argv.push(format!("--workdir={}", cwd.display()));

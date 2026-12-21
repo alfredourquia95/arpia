@@ -13,6 +13,10 @@ path = "src/bin/arpia-dev.rs"
 arpia-core = { path = "../core" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["process", "rt-multi-thread", "macros"] }
+# Protocol payloads (infra::agent, PLAN.md §11.3): `fs/mutate` args and
+# `lsp/msg` payloads travel as raw JSON `Value`s; core's `agent` module
+# already speaks serde_json, the client just needs the type in scope.
+serde_json = "1"
 # On-demand Ubuntu Base bootstrap (infra::distro, PLAN.md §10 P1-U.1):
 # pure-Rust download (rustls, no OpenSSL), hashing and tar extraction.
 flate2 = "1"
@@ -27,7 +31,11 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.9"
 
-[target.'cfg(target_os = "android")'.dependencies]
+# Raw libc calls: the Android PTY adapter (infra::pty, P1-T.5 — bionic has
+# no openpty) and the persistent-pipe kill ladder (infra::pipe, P1.3a —
+# `libc::kill(pid, SIGTERM)` to the uProot supervisor; std only offers
+# SIGKILL via `Child::kill`, which §11.8.1 forbids as first resort).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

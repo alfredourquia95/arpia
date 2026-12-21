@@ -3,11 +3,13 @@
 //! the uProot scaffold (the real uProot exec lands in P1-U.2; the
 //! embedded-binary pattern follows qrush-ide `qrush-infra-container`).
 
+pub mod agent;
 pub mod container;
 pub mod distro;
 pub mod fake;
 pub mod fetch;
 pub mod layout;
+pub mod pipe;
 pub mod process;
 pub mod pty;
 pub mod toolchain;
