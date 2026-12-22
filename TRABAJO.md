@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): ✕ CERRADO en tablet — `killed` + la fila desaparece (rama 1 del árbol de P1.4.5; kill host-side descartado). P1.4.6 (CPU% real + timeout de grupo) local, pendiente de push → APK
+## Estado actual (2026-12-22): ✕ CERRADO en tablet + APK de P1.4.6 ACEPTADO ("funciona el apk", run 51007056034). Falta confirmar el CPU% con quemador (~100 %). Siguiente frente: P1.5.x (secundarios Qwen) o P1.4.3 (telemetría de memoria del guest)
 
 ### P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one + timeout que no mataba el grupo (+1)
 
