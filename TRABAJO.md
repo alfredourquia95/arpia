@@ -8,7 +8,37 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): FASE 3 HECHA (`diff` de ledger + smoke versionado 8/8) — commit local pendiente de push; P1.4.1 sigue abierto hasta la confirmación en tablet
+## Estado actual (2026-12-22): ESPEJO TABLET REFUTADO (Android aísla /proc por uid) — P1.4.1 pivota a diagnóstico en la app; las 3 fases de tooling están hechas y pusheadas
+
+### Experimento espejo (2026-12-22): REFUTADO — el /proc de jcode no ve la app
+
+La premisa aprobada ("la tablet es el mismo dispositivo → el /proc del
+host espeja 1:1 los procesos de la app") es **falsa a nivel de aislamiento**.
+Evidencia medida con `arpia-inspect` (app abierta en la tablet):
+
+- `sim` contra el baseline previo (`diff` de fase 3): **cero filas nuevas**
+  — la app no es visible desde aquí. Ledger: `metrics/P1.4.1-espejo-20261222.jsonl`.
+- El shell de jcode enumera **14 pids**; **`/proc/1` no existe**; el padre
+  visible (28953) tampoco.
+- `id` dice `root` pero `/proc/self/status` dice **`Uid: 10229` real** (uid
+  Android de jcode; el root es fachada de proot). Sin `NSpid` ni `uid_map`
+  → no hay pid/user namespace: es la **restricción de Android al /proc para
+  no-root** (solo se enumeran procesos del mismo uid).
+- Los `libproot.so` 1831/1885 y `ante` visibles son la pila de jcode (la
+  cadena que corre esta sesión), no la de Arpía.
+
+**Consecuencia:** `sim`/`watch` aquí espejan el host de jcode, no la app.
+El experimento espejo no puede darse. P1.4.1 pivota a dos vías:
+
+1. **Sin APK (hoy):** terminal DENTRO de la app (el guest sí ve los
+   procesos de la app): identificar el bash de 4 MB con `ps`, matarlo con
+   `kill -TERM <pid>`, y leer su estado con `ps -p <pid> -o stat` →
+   `Z` = zombie confirmado (supervisor no reapienta); `S` = señal
+   tragada/ignorada; vacío = murió (el bug estaría en la tabla/UI).
+2. **Con 1 APK:** P1.4.4 kill endurecido con feedback por fila
+   ("señal enviada" → "sigue vivo" → "SIGKILL") + el error del agente
+   visible tras la marca roja. Validación headless previa con `kill-lab`
+   (escenario zombie = regresión) y smoke 8/8 antes de compilar.
 
 ### Fase 3 (2026-12-22): `diff` entre corridas del ledger + `scripts/smoke/` versionado
 
