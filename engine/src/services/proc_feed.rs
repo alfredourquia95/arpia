@@ -37,7 +37,7 @@
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arpia_core::path_resolver::WorkDirs;
 
@@ -189,6 +189,12 @@ pub struct ProcessTable {
     /// Last connection/subscription failure (empty when healthy). The
     /// last known rows stay visible while this is set.
     pub error: String,
+    /// Resultado del último kill (P1.4.4e): `"kill {pid}: {state|error}
+    /// en {ms} ms"`, siempre visible bajo el contador. Instrumentación
+    /// para distinguir de un vistazo señal entregada (`gone`/`killed`),
+    /// señal que no llegó (`alive`), rechazo (error) o ack que miente
+    /// sobre el `/proc` virtualizado. Persiste hasta el próximo kill.
+    pub last_kill: String,
     /// True once the first snapshot landed — ends the loading state.
     pub loaded: bool,
 }
@@ -268,6 +274,7 @@ impl ProcFeed {
                 version: t.version,
                 rows: t.rows.clone(),
                 error: t.error.clone(),
+                last_kill: t.last_kill.clone(),
                 loaded: t.loaded,
             })
             .unwrap_or_default()
@@ -359,22 +366,39 @@ fn drain(
 ) {
     loop {
         while let Ok(FeedCmd::Kill { pid }) = cmd_rx.try_recv() {
+            // P1.4.4e: todo resultado queda en `last_kill` (línea
+            // visible de la UI) — instrumentación para distinguir
+            // entrega de señal (gone/killed), señal que no llegó
+            // (alive), rechazo (error) o un /proc virtualizado que
+            // miente, sin logs ni tablet intermedia.
+            let started = Instant::now();
             match client.proc_kill(pid, None) {
-                Ok(outcome) if outcome.ok => match outcome.state.as_deref() {
-                    Some("gone") | Some("killed") => remove_row(table, pid),
-                    Some("zombie") => mark_row_dead(table, pid),
-                    // `None` (unverified) or `alive`: the next delta
-                    // tells the truth; nothing to resolve here.
-                    _ => {}
-                },
-                Ok(outcome) => set_error(
-                    table,
-                    &format!(
-                        "matar {pid}: {}",
-                        outcome.error.as_deref().unwrap_or("sin detalle")
-                    ),
-                ),
-                Err(error) => set_error(table, &format!("matar {pid}: {error}")),
+                Ok(outcome) if outcome.ok => {
+                    set_last_kill(
+                        table,
+                        &format!(
+                            "kill {pid}: {} en {} ms",
+                            outcome.state.as_deref().unwrap_or("sin verificar"),
+                            started.elapsed().as_millis()
+                        ),
+                    );
+                    match outcome.state.as_deref() {
+                        Some("gone") | Some("killed") => remove_row(table, pid),
+                        Some("zombie") => mark_row_dead(table, pid),
+                        // `None` (unverified) or `alive`: the next delta
+                        // tells the truth; nothing to resolve here.
+                        _ => {}
+                    }
+                }
+                Ok(outcome) => {
+                    let detail = outcome.error.as_deref().unwrap_or("sin detalle");
+                    set_last_kill(table, &format!("kill {pid}: {detail}"));
+                    set_error(table, &format!("matar {pid}: {detail}"));
+                }
+                Err(error) => {
+                    set_last_kill(table, &format!("kill {pid}: {error}"));
+                    set_error(table, &format!("matar {pid}: {error}"));
+                }
             }
         }
         match events.recv_timeout(DRAIN_POLL) {
@@ -584,6 +608,15 @@ fn clear_error(table: &Arc<Mutex<ProcessTable>>) {
     apply(table, |t| {
         if !t.error.is_empty() {
             t.error = String::new();
+            t.version += 1;
+        }
+    });
+}
+
+fn set_last_kill(table: &Arc<Mutex<ProcessTable>>, message: &str) {
+    apply(table, |t| {
+        if t.last_kill != message {
+            t.last_kill = message.to_owned();
             t.version += 1;
         }
     });

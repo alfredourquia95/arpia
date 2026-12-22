@@ -51,6 +51,7 @@ pub fn processes_panel() -> impl IntoElement {
     let feed_drainer = Arc::clone(&feed);
     let rows = signal(Vec::<ProcessRow>::new());
     let error = signal(String::new());
+    let last_kill = signal(String::new());
     let loaded = signal(false);
     let version = signal(0_u64);
     // The pid whose close button is armed for a second tap (two-tap
@@ -65,6 +66,7 @@ pub fn processes_panel() -> impl IntoElement {
         let table = feed_drainer.table();
         rows.set(table.rows);
         error.set(table.error);
+        last_kill.set(table.last_kill);
         loaded.set(table.loaded);
         version.set(table.version);
     });
@@ -149,6 +151,20 @@ pub fn processes_panel() -> impl IntoElement {
                     .text_color(move || theme().muted_foreground),
                 ),
         )
+        .child(when(
+            move || !last_kill.get().is_empty(),
+            move || {
+                // P1.4.4e: resultado del último kill siempre visible —
+                // instrumentación para diagnosticar sin logs: estado
+                // del ack (gone/killed/zombie/alive), error o latencia.
+                text(move || last_kill.get())
+                    .text_size(px(12.0))
+                    .font_family("monospace")
+                    .px_3()
+                    .py_1()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
         .child(when(
             move || !error.get().is_empty(),
             move || {
