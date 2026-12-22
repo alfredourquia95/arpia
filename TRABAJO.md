@@ -8,9 +8,60 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): ESPEJO TABLET REFUTADO (Android aísla /proc por uid) — P1.4.1 pivota a diagnóstico en la app; las 3 fases de tooling están hechas y pusheadas
+## Estado actual (2026-12-22): P1.4.4a VERIFICADO headless (kill verificado en el agente) — smoke 9/9; siguen 4b/4c y después 1 APK
 
-### Experimento espejo (2026-12-22): REFUTADO — el /proc de jcode no ve la app
+### P1.4.4a — kill verificado en el agente + puerta de regresión (+1)
+
+Diagnóstico de código de los tres síntomas en tablet (misma causa raíz + dos
+decisiones de diseño):
+
+- `agent/src/kill.rs` era un `libc::kill` crudo: el ack `ok=true` solo
+  significaba "señal entregada". Un zombie absorbe SIGTERM (kill(2) devuelve
+  0) → éxito falso, y la fila persistía porque `procfs.rs` solo remueve pids
+  que desaparecen de `/proc` (el zombie espera al padre — el supervisor
+  uProot — que no reapienta).
+- Los supervisores uProot (`libproot.so`) no son matables por diseño (pid 1
+  protegido; matar el tracer tumba la sesión y el feed la reespaune) pero la
+  UI los ofrecía como matables.
+- Arpía misma está en la tabla pero sin etiqueta (nombre genérico del
+  proceso): el usuario no puede encontrar su RAM.
+
+Fix 4a (este incremento):
+
+- **Protocolo:** `proc/kill_ack` gana `state` opcional
+  (`gone`|`killed`|`zombie`|`alive`) con `serde(default)` — compatible
+  hacia atrás en las dos direcciones (clientes viejos ignoran el campo).
+- **`agent/src/kill.rs`:** lee el estado ANTES de señalar (distingue "ya era
+  zombie" de "estaba vivo y murió con la señal"); tras SIGTERM observa
+  `/proc` hasta 300 ms (muestreo 25 ms); si sigue vivo escala a SIGKILL y
+  observa otros 300 ms. El zombie nunca escala (ignora todo): se declara
+  `state=zombie` — el dato que la UI necesita para tratar la fila como
+  muerta aunque persista en `/proc`. Riesgo residual documentado en el
+  módulo: pid reutilizado dentro de la ventana (acotada a 300 ms).
+- **`scripts/build-agent-asset.sh` (nuevo):** receta reproducible del asset
+  static-pie (`+crt-static`, NEEDED=0, stripped, 1.6 MB). Hallazgo del
+  propio ejercicio: **sin regenerar el asset, los cambios de `agent/` no
+  llegan ni al tool ni a la tablet** (kill-lab corría el agente embebido
+  viejo). Además `daemon_kill` del lab reconstruía el ack JSON a mano y
+  tiraba `state` (bug del tool, corregido: el agente sí lo enviaba).
+- **Smoke:** `kill-lab-plain` ahora exige `state=gone` y se agrega
+  **`kill-lab-zombie`** como puerta de regresión (`state=zombie` +
+  `gone=false`): la suite pasa a **9 escenarios, 9/9** (~12 s), ledger
+  `metrics/P1.4.4-20261222.jsonl`.
+
+Mediciones headless (kill-lab, agente real aarch64 host-direct):
+
+- plain: `ack_ok=true state=gone`, muerte a **52 ms**.
+- zombie: `ack_ok=true state=zombie`, `gone=false` a **3032 ms**,
+  `reaped_after_parent_death=true` → REPLICA+ACK: la mecánica detrás del
+  "bash que no muere" ahora la DECLARA el agente y es medible.
+- Puertas: build workspace ✓, fmt ✓, validate-fast ✓, smoke 9/9 ✓.
+
+Sigue: **4b** (feed/UI: `Z` cuenta como muerto, fila marcada/removida con el
+ack, ✕ deshabilitado en supervisores) y **4c** (etiqueta "arpia (app)" + su
+RSS real en el pid propio). Después, UN APK de aceptación.
+
+### Espejo tablet REFUTADO — Android aísla /proc por uid (2026-12-22)
 
 La premisa aprobada ("la tablet es el mismo dispositivo → el /proc del
 host espeja 1:1 los procesos de la app") es **falsa a nivel de aislamiento**.
@@ -27,18 +78,12 @@ Evidencia medida con `arpia-inspect` (app abierta en la tablet):
 - Los `libproot.so` 1831/1885 y `ante` visibles son la pila de jcode (la
   cadena que corre esta sesión), no la de Arpía.
 
-**Consecuencia:** `sim`/`watch` aquí espejan el host de jcode, no la app.
-El experimento espejo no puede darse. P1.4.1 pivota a dos vías:
-
-1. **Sin APK (hoy):** terminal DENTRO de la app (el guest sí ve los
-   procesos de la app): identificar el bash de 4 MB con `ps`, matarlo con
-   `kill -TERM <pid>`, y leer su estado con `ps -p <pid> -o stat` →
-   `Z` = zombie confirmado (supervisor no reapienta); `S` = señal
-   tragada/ignorada; vacío = murió (el bug estaría en la tabla/UI).
-2. **Con 1 APK:** P1.4.4 kill endurecido con feedback por fila
-   ("señal enviada" → "sigue vivo" → "SIGKILL") + el error del agente
-   visible tras la marca roja. Validación headless previa con `kill-lab`
-   (escenario zombie = regresión) y smoke 8/8 antes de compilar.
+**Consecuencia:** `sim`/`watch` aquí espejan el host de jcode, no la app. El
+experimento espejo no puede darse. P1.4.1 pivota al bucle real del proyecto
+(decisión del usuario, 2026-12-22): **diagnóstico y fix headless con
+`cargo run`/kill-lab/diff; la tablet solo para la aceptación final del
+APK**. El diagnóstico de código del mismo día cerró la causa raíz: ver
+P1.4.4a arriba.
 
 ### Fase 3 (2026-12-22): `diff` entre corridas del ledger + `scripts/smoke/` versionado
 
