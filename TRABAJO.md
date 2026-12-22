@@ -8,7 +8,62 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a–e + P1.4.5 — el fix de escalada a SIGKILL listo (guardia invertida refutada en tablet con `last_kill`), smoke 11/11; pendiente push + APK para re-aceptar el ✕ del bash
+## Estado actual (2026-12-22): P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one corregido + timeout de exec mata el grupo; smoke 13/13; pendiente push + APK para re-aceptar el ✕ del bash
+
+### P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one + timeout que no mataba el grupo (+1)
+
+Fuente: auditoría pegada por socio (Qwen, sobre el repo @ `4136fc1`): 3
+"fallos" + ~10 secundarios. Política: **verificar cada uno contra el
+código y medir antes de arreglar** — no "arreglar" desde la revisión.
+
+Veredictos:
+
+- **Fallo 2 (guardia de escalada `15 < 9`): YA ESTABA FIXEADO** — es
+  P1.4.5 (commit `1200e48`, pusheado). La auditoría es previa al fix; su
+  escenario "stubborn" propuesto converge con `kill-lab stopped`
+  (smoke 11/11 desde P1.4.5). Sin acción.
+- **Fallo 1 (off-by-one en `agent/src/procfs.rs`): CONFIRMADO con
+  medición.** El parser consumía el estado (token 0) y saltaba 11
+  tokens → leía `stime+cutime` como `utime+stime`. Mapeo empírico de
+  `/proc/<pid>/stat` con quemador puro: token11=utime, token12=stime,
+  token13=cutime. El reader propio de `arpia-inspect` (`read_proc_stat`,
+  `rest.get(11/12)`) ya era correcto — el bug era solo del agente.
+  - **Trampa de medición descubierta**: `yes >/dev/null` NO sirve de
+    quemador — quema **system-time** (syscalls de write) y el lector
+    roto aún reportaba ~81 % (enmascaraba el bug; primero me engañó un
+    `&` de bash que medía el subshell wrapper, no al quemador). El
+    perfil correcto es **user-mode puro** (`sh -c 'while :; do :; done'`,
+    como rustc/cargo en tablet): ROJO = **0.0 %** (lector roto),
+    VERDE = **102.6 %** en 9 muestras (lector corregido).
+  - Fix: `for _ in 0..11` → `for _ in 0..10` + rationale en el código.
+- **Fallo 3 (el timeout de `exec` mataba solo al hijo directo):
+  CONFIRMADO con repro.** Escenario nuevo `exec-lab`
+  (`sh -c 'sleep 8 & wait'`, timeout 800 ms): ROJO = el `ExecResult`
+  llegaba a los **8080 ms** (los nietos heredan los pipes y
+  `read_to_end` bloquea hasta EOF); VERDE = **820 ms**, `killed=true`.
+  Fix: `process_group(0)` + `kill(-pgid, SIGKILL)` al vencer.
+  Limitación conocida: un nieto con `setsid` escapa al grupo → join de
+  drains con deadline + salida parcial queda como backlog.
+- **Secundarios → backlog P1.5.x** (no atacados este ciclo, sin
+  aprobación): marker de distro escrito pero nunca leído (rootfs
+  corrupto queda "listo" para siempre); fetch ureq sin timeout de
+  cuerpo; riesgo tar-slip en `extract_tar_gz` (mitigado por SHA-256
+  pineado); canal mpsc ilimitado hacia el writer del agente; headers de
+  `read_frame` sin cap en core; stdout de exec sin cap vs el frame cap
+  de 8 MiB; `current_dir` con rutas guest en `container.rs`; docs "musl"
+  vs asset glibc static-pie; `PREPARE_IN_FLIGHT` sin RAII;
+  `bridge::start` duplicado.
+
+Cambios: `agent/src/procfs.rs` (`0..10`), `agent/src/exec.rs` (grupo +
+rationale), **asset del agente regenerado** (la trampa de 4a),
+`arpia-inspect` + escenarios `cpu-burn` y `exec-lab` (smoke ahora
+**13/13**), ledger `metrics/P1.4.6-20261222.jsonl` (cpu-burn, exec-lab,
+sim). fmt, validate-fast ✓.
+
+El re-test del ✕ en tablet (P1.4.5) sigue abierto: el APK con el fix de
+escalada aún no se acepta. Si la próxima tablet reporta
+`alive en ~620 ms` → el kill desde el host pasa a candidado real
+(**P1.4.7**, renumerado desde el P1.4.6 viejo del árbol de decisión).
 
 ### P1.4.5 — la guardia de escalada estaba invertida: "alive en 313 ms" de tablet queda explicado (+1)
 
@@ -56,7 +111,7 @@ Cambios:
   **cerrado** (uProot inocente; el kill desde el host de DeepSeek no
   hace falta).
 - `alive en ~620 ms` (SIGKILL real ya enviado) → el kill desde el host
-  pasa a candidado real (P1.4.6).
+  pasa a candidado real (P1.4.7).
 - `sin permiso` → EPERM/SELinux → igual host-side.
 
 ### P1.4.4e — instrumentación `last_kill` + evaluación de revisión externa (+1)
