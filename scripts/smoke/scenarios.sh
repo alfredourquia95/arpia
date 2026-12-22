@@ -20,6 +20,9 @@
 #   kill-lab-zombie — regresión P1.4.4: el zombie absorbe SIGTERM, el
 #                     ack declara state=zombie y la fila persiste
 #                     (gone=false) hasta que el padre reapienta (~15 s)
+#   kill-lab-stopped — regresión P1.4.5: objetivo con SIGTERM en SIG_IGN
+#                     (bash trap+exec) → el daemon debe escalar a SIGKILL
+#                     y reportar state=killed (≥500 ms = dos presupuestos)
 #   feed-kill       — P1.4.4b: el ProcFeed real remueve la fila viva
 #                     (gone) y cuenta el zombie como muerto (~20 s)
 #   diff-self       — mismo ledger contra sí mismo => identical=true
@@ -32,6 +35,7 @@ SCENARIOS=(
   "watch|45|target/debug/arpia-inspect watch --wait-ms 2000|WATCH host-direct: [0-9]+ procs"
   "kill-lab-plain|90|target/debug/arpia-inspect kill-lab plain|KILL-LAB host-direct;plain \[OK\];ack_ok=true;gone=true;state=gone"
   "kill-lab-zombie|90|target/debug/arpia-inspect kill-lab zombie|KILL-LAB host-direct;zombie \[OK\];ack_ok=true;state=zombie;gone=false"
+  "kill-lab-stopped|90|target/debug/arpia-inspect kill-lab stopped|KILL-LAB host-direct;stopped \[OK\];ack_ok=true;state=killed;gone=true"
   "feed-kill|90|target/debug/arpia-inspect feed-kill|FEED-KILL;feed-kill \[OK\]"
   "diff-self|20|target/debug/arpia-inspect diff metrics/P1.4.1-daemon-20261222.jsonl metrics/P1.4.1-daemon-20261222.jsonl|identical=true"
 )

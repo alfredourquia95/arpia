@@ -139,14 +139,18 @@ pub(crate) fn handle(id: Option<u64>, pid: i32, sig: Option<i32>) -> ServerMessa
         return ack(id, pid, ST_ZOMBIE, None);
     }
     // P1.4.4: entregado ≠ muerto. Verificar y, si hace falta, escalar.
+    // P1.4.5: la guardia es `sig != SIGKILL`, NO `sig < SIGKILL` —
+    // SIGKILL vale 9 y SIGTERM 15, así que `15 < 9` es falsa y la
+    // escalada nunca disparaba (medido en tablet: "alive en 313 ms" =
+    // un solo presupuesto de 300 ms, el SIGKILL jamás se envió).
     match observe(pid, VERIFY_AFTER_SIG) {
         // Murió con la señal pedida (`Z` aquí = murió y el padre aún no
         // lo reapienta: misma muerte, distinto registro en /proc).
         Observed::Gone | Observed::Zombie => ack(id, pid, ST_GONE, None),
-        Observed::Alive if sig < SIGKILL => {
-            // El objetivo ignoró la señal (ptrace-stop o handler que la
-            // descarta): escalar a SIGKILL, que el kernel no permite
-            // ignorar.
+        Observed::Alive if sig != SIGKILL => {
+            // El objetivo ignoró la señal (ptrace-stop, stopped o un
+            // handler que la descarta): escalar a SIGKILL, que el
+            // kernel no permite ignorar.
             let rc2 = unsafe { libc::kill(pid, SIGKILL) };
             if rc2 != 0 {
                 // Carrera: murió entre media señal y la escalada (o
@@ -164,11 +168,13 @@ pub(crate) fn handle(id: Option<u64>, pid: i32, sig: Option<i32>) -> ServerMessa
                 ),
             }
         }
+        // `sig` ya era SIGKILL y el objetivo sigue vivo: parada de
+        // kernel o ptrace hostil; no hay señal stronger en Linux.
         Observed::Alive => ack(
             id,
             pid,
             ST_ALIVE,
-            Some("sigue vivo tras la senal (escalada no aplica: sig ya es maxima)"),
+            Some("sigue vivo tras SIGKILL (parada de kernel o ptrace; reintentar)"),
         ),
     }
 }

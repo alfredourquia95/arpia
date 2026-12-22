@@ -14,9 +14,9 @@
 //! arpia-inspect daemon [--wait-ms N] [--json] [--save F]               # host-direct daemon: the
 //!         #   protocol over stdio (no uProot) — hello_ack + proc/watch with
 //!         #   snapshot & deltas, the same frames the tablet UI receives
-//! arpia-inspect kill-lab [plain|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
+//! arpia-inspect kill-lab [plain|stopped|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
 //!         #   against the real daemon: signal delivery, death/zombie states,
-//!         #   kill under uProot supervision, all recorded in the ledger
+//!         #   stopped-target SIGKILL escalation, kill under uProot supervision, all recorded in the ledger
 //! ```
 //!
 //! `--save F` appends a JSONL record `{ts_ms, cmd, payload}` to the metrics
@@ -59,9 +59,10 @@ commands:
                    uProot): hello_ack + proc/watch snapshot & deltas — the
                    same frames the tablet UI receives
   kill-lab [name]  scripted kill experiments against the real daemon:
-                   plain | zombie | uproot (static target under uProot
-                   supervision). Records signal delivery, death/zombie
-                   states and cleanup; no name = runs all three
+                   plain | stopped | zombie | uproot (static target under
+                   uProot supervision). Records signal delivery, death/
+                   zombie states, stopped-target escalation and cleanup;
+                   no name = runs all four
   watch            live streaming mirror: daemon deltas applied to a table
                    rendered at ~2 Hz (TTY only) — the same frames the
                    tablet UI consumes; counters + per-class RSS totals
@@ -1585,6 +1586,91 @@ fn scenario_plain(
     }))
 }
 
+/// Escenario ignoring (regresión P1.4.5): un objetivo con SIGTERM en
+/// SIG_IGN (bash `trap '' TERM; exec sleep 300` — la disposición
+/// ignorada sobrevive al `exec`) acepta la señal (kill(2) devuelve 0)
+/// pero no muere. El daemon debe gastar el presupuesto completo de
+/// observación, escalar a SIGKILL y reportar `killed`. Antes de P1.4.5
+/// la guardia `sig < SIGKILL` (`15 < 9` = falsa) se saltaba la
+/// escalada y reportaba `alive` en ~313 ms: el síntoma exacto de
+/// tablet con el bash bajo uProot ("kill 11982: alive en 313 ms").
+/// Nota medida 2026-12-22: un `sleep` SIGSTOPpeado NO sirve de
+/// objetivo — la acción por defecto de SIGTERM lo mata igual
+/// (state=gone en 56 ms); el objetivo real debe IGNORAR la señal.
+fn scenario_stopped(
+    d: &mut RawDaemon,
+    interval_ms: u64,
+    sig: i32,
+    verify_ms: u64,
+) -> Result<Value, String> {
+    let mut target = Command::new("bash")
+        .args(["-c", "trap '' TERM; exec sleep 300"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn objetivo que ignora SIGTERM: {e}"))?;
+    let pid = target.id() as i32;
+    std::thread::sleep(Duration::from_millis(150));
+    let state_before = proc_state(pid).map(|c| c.to_string());
+    let pids = watch_snapshot(d, 10, interval_ms)?;
+    let in_snapshot = pids.contains(&pid);
+    let t0 = Instant::now();
+    let kill = daemon_kill(d, 31, pid, sig).unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+    let kill_ms = t0.elapsed().as_millis() as u64;
+    let death = poll_death(pid, Duration::from_millis(verify_ms), Some(&mut target));
+    let gone = death["gone"].as_bool().unwrap_or(false);
+    if !gone {
+        let _ = target.kill();
+        let _ = target.wait();
+    }
+    let ack_ok = kill["ok"].as_bool().unwrap_or(false);
+    let ack_state = kill["state"].as_str().unwrap_or("");
+    // Con SIGTERM (default) se espera `killed`: la señal fue aceptada
+    // pero ignorada (SIG_IGN) y el daemon debió escalar. Con `--sig 9`
+    // la muerte es inmediata y el estado correcto es `gone`.
+    let expected = if sig == 9 { "gone" } else { "killed" };
+    let state_ok = ack_state == expected;
+    // Sanity de la instrumentación: el primer presupuesto (300 ms, el
+    // objetivo sobrevive SIGTERM) debe gastarse entero; el segundo
+    // termina apenas muere (≈311 ms total medido). <290 ms delataría
+    // una escalada sin observación. Lo que PRUEBA la escalada es el
+    // estado: `killed` solo existe si el daemon mandó SIGKILL.
+    let escalated_ok = sig == 9 || kill_ms >= 290;
+    let ok = in_snapshot && ack_ok && gone && state_ok && escalated_ok;
+    let verdict = if !in_snapshot {
+        "ANOMALIA: el pid spawnneado no estuvo en el snapshot del daemon".to_owned()
+    } else if !ack_ok {
+        "FALLO: el daemon no pudo entregar la senal".to_owned()
+    } else if !state_ok {
+        format!(
+            "FALLO: al objetivo que ignora SIGTERM se le reporto state={ack_state} (esperado {expected}: la escalada a SIGKILL no corrio — guardia P1.4.4 rota)"
+        )
+    } else if !escalated_ok {
+        format!(
+            "FALLO: state={expected} pero volvio en {kill_ms} ms (<290 ms: el presupuesto de observacion de SIGTERM no se gasto entero)"
+        )
+    } else if !gone {
+        "FALLO: el ack dice muerto pero el proceso persiste".to_owned()
+    } else {
+        format!(
+            "OK: el objetivo ignoro SIGTERM, el daemon gasto el presupuesto de observacion y escalo a SIGKILL (state={ack_state}, kill_ms={kill_ms})"
+        )
+    };
+    Ok(json!({
+        "name": "stopped",
+        "ok": ok,
+        "pid": pid,
+        "in_snapshot": in_snapshot,
+        "state_before": state_before,
+        "kill_ack": kill,
+        "kill_ms": kill_ms,
+        "death": death,
+        "sig": sig,
+        "verdict": verdict,
+    }))
+}
+
 /// Escenario zombie: el hijo de python muere y el padre NO lo reapienta →
 /// estado Z persistente. Mide qué hace el daemon al pedille kill (el zombie
 /// absorbe la señal: kill() devuelve 0) y confirma que solo desaparece cuando
@@ -1917,6 +2003,14 @@ fn payload_kill_lab(
             Ok(v) => v,
             Err(e) => json!({ "name": "plain", "error": e }),
         });
+    }
+    if want("stopped") {
+        scenarios.push(
+            match scenario_stopped(&mut d, interval_ms, sig, verify_ms) {
+                Ok(v) => v,
+                Err(e) => json!({ "name": "stopped", "error": e }),
+            },
+        );
     }
     if want("zombie") {
         scenarios.push(match scenario_zombie(&mut d, interval_ms, verify_ms) {
