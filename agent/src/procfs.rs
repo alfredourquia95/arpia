@@ -187,11 +187,14 @@ fn read_stat(proc_dir: &Path, pid: i32) -> Option<(ProcessInfo, u64)> {
     }
     let name = stat[open + 1..close].to_owned();
     // Tras el ')' vienen los campos separados por espacios: field 3 (estado,
-    // base-1) es el token 0; utime (field 14) y stime (field 15) son los
-    // tokens 11 y 12 de esa lista.
+    // base-1) es el token 0. P1.4.6: utime (field 14) y stime (field 15) son
+    // los tokens 11 y 12; tras consumir el estado hay que saltar exactamente
+    // 10 tokens (ppid…cmajflt, fields 4–13). Con `0..11` se comía utime y se
+    // leía stime+cutime: quemadores user-mode reportaban ~0 % (medido con
+    // `kill-lab`/cpu-burn: 0.0 % para un `while :; do :; done` al 94 %).
     let mut fields = stat[close + 1..].split_whitespace();
     let state = fields.next()?.chars().next()?;
-    for _ in 0..11 {
+    for _ in 0..10 {
         fields.next()?;
     }
     let utime: u64 = fields.next()?.parse().ok()?;

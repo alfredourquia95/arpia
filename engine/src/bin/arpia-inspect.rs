@@ -73,6 +73,12 @@ commands:
                    a live process removed after feed.kill (gone →
                    remove_row), a zombie counted dead (Z, is_dead) and
                    out of the active count — engine logic the panel runs
+  cpu-burn         regression P1.4.6: the agent must report real CPU% for
+                   a user-mode burner (`yes`); before the procfs fix it
+                   read stime+cutime and the burner showed ~0 %
+  exec-lab         regression P1.4.6: exec/one_shot timeout must kill the
+                   whole process GROUP — before the fix a background
+                   grandchild held the pipes and ExecResult was late
   diff <a.jsonl> <b.jsonl>
                    compare the last ledger record per cmd between two
                    runs: changed scalars, by_class deltas and row-name
@@ -954,6 +960,34 @@ fn render_human(cmd: &str, payload: &Value) -> String {
             if payload["window_error"].as_str().is_some() {
                 out.push_str(&format!("ERROR: {}\n", payload["window_error"]));
             }
+        }
+        "cpu-burn" => {
+            out.push_str(&format!(
+                "CPU-BURN host-direct: pid={} max_cpu={:.1}% · {} muestras (umbral >50%)\n",
+                payload["pid"],
+                payload["max_cpu_pct"].as_f64().unwrap_or(-1.0),
+                payload["samples"].as_u64().unwrap_or(0),
+            ));
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!("cpu-burn [{tag}] {verdict}\n"));
+        }
+        "exec-lab" => {
+            out.push_str(&format!(
+                "EXEC-LAB host-direct: timeout_ms={} killed={} duration_ms={} code={}\n",
+                payload["timeout_ms"], payload["killed"], payload["duration_ms"], payload["code"],
+            ));
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!("exec [{tag}] {verdict}\n"));
         }
         "sim" => {
             out.push_str(&format!(
@@ -2208,6 +2242,198 @@ fn rows_by_rss_desc(table: &BTreeMap<i32, ProcessInfo>) -> Vec<&ProcessInfo> {
     rows
 }
 
+/// `cpu-burn [--wait-ms N] [--json] [--save F]`: regresión P1.4.6 — el
+/// agente debe reportar el CPU% real de un quemador en **user-mode puro**
+/// (`sh -c 'while :; do :; done'`, el perfil de rustc/cargo en la tablet).
+/// Antes del fix, `procfs.rs` leía `stime+cutime` en vez de `utime+stime`
+/// (off-by-one de tokens tras el estado): un quemador user-mode puro
+/// aparecía en ~0 % y los padres de hijos CPU-bound recibían picos
+/// falsos al reaparlos (`cutime`). Ojo con el quemador: `yes >/dev/null`
+/// NO sirve — quema system-time (syscalls de write) y enmascara el bug
+/// (medido 2026-12-22: el lector roto aún reportaba ~81 %).
+fn payload_cpu_burn(work: &Path, wait_ms: u64) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+    let mut burner = Command::new("sh")
+        .args(["-c", "while :; do :; done"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn quemador: {e}"))?;
+    let pid = burner.id() as i32;
+    d.send(&ClientMessage::ProcWatch {
+        id: Some(3),
+        interval_ms: 300,
+        include_cpu: true,
+        include_mem: false,
+    })?;
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut max_cpu = 0.0f64;
+    let mut samples = 0u32;
+    let mut window_error = Value::Null;
+    while Instant::now() < deadline {
+        match d.recv(Duration::from_millis(60)) {
+            Ok(RawIn::Frame(ServerMessage::ProcDelta { upserts, .. })) => {
+                for p in upserts {
+                    if p.pid == pid
+                        && let Some(c) = p.cpu_pct
+                    {
+                        samples += 1;
+                        if c > max_cpu {
+                            max_cpu = c;
+                        }
+                    }
+                }
+            }
+            Ok(RawIn::Frame(_)) => {}
+            Ok(RawIn::Eof) => {
+                window_error = json!("daemon EOF durante la ventana");
+                break;
+            }
+            Ok(RawIn::Io(e)) => {
+                window_error = json!(e);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                window_error = json!("canal del daemon desconectado");
+                break;
+            }
+        }
+    }
+    let _ = burner.kill();
+    let _ = burner.wait();
+    d.shutdown();
+    let ok = samples > 0 && max_cpu > 50.0;
+    let verdict = if window_error != Value::Null {
+        format!("FALLO: ventana de watch rota: {window_error}")
+    } else if samples == 0 {
+        "FALLO: el quemador no tuvo upserts con cpu_pct en la ventana".to_owned()
+    } else if !ok {
+        format!(
+            "FALLO: max_cpu={max_cpu:.1}% (<=50%): el agente no ve el CPU del quemador — off-by-one de procfs (lee stime+cutime)"
+        )
+    } else {
+        format!(
+            "OK: el quemador user-mode reporta {max_cpu:.1}% (umbral >50%; el agente lee utime+stime de /proc)"
+        )
+    };
+    Ok(json!({
+        "name": "cpu-burn",
+        "ok": ok,
+        "pid": pid,
+        "wait_ms": wait_ms,
+        "samples": samples,
+        "max_cpu_pct": max_cpu,
+        "hello": hello,
+        "window_error": window_error,
+        "verdict": verdict,
+    }))
+}
+
+/// `exec-lab [--json] [--save F]`: regresión P1.4.6 — el timeout de
+/// `exec/one_shot` debe matar el **árbol** de procesos, no solo al hijo
+/// directo. Antes del fix, los nietos heredaban los pipes y `read_to_end`
+/// bloqueaba hasta EOF: `sh -c 'sleep 8 & wait'` con timeout 800 ms solo
+/// devolvía `ExecResult` tras ~8000 ms, y el hilo detached quedaba colgado
+/// mientras viviera cualquier nieto (en `env.rs` eso cuelga la preparación
+/// del entorno entera).
+fn payload_exec_lab(work: &Path) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+    let timeout_ms: u64 = 800;
+    d.send(&ClientMessage::ExecOneShot {
+        id: Some(41),
+        cmd: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "sleep 8 & wait".to_owned()],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: Some(timeout_ms),
+    })?;
+    // Deadline generoso: pre-fix el resultado no llega hasta que muere el
+    // nieto (~8 s); post-fix llega en ~timeout. 20 s dan margen holgado.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut result: Option<Value> = None;
+    let mut window_error = Value::Null;
+    while result.is_none() && Instant::now() < deadline {
+        match d.recv(Duration::from_millis(100)) {
+            Ok(RawIn::Frame(ServerMessage::ExecResult {
+                id,
+                code,
+                killed,
+                duration_ms,
+                ..
+            })) => {
+                if id == Some(41) {
+                    result = Some(json!({
+                        "code": code,
+                        "killed": killed,
+                        "duration_ms": duration_ms,
+                    }));
+                }
+            }
+            Ok(RawIn::Frame(_)) => {}
+            Ok(RawIn::Eof) => {
+                window_error = json!("daemon EOF antes del ExecResult");
+                break;
+            }
+            Ok(RawIn::Io(e)) => {
+                window_error = json!(e);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                window_error = json!("canal del daemon desconectado");
+                break;
+            }
+        }
+    }
+    d.shutdown();
+    let Some(r) = result else {
+        return Ok(json!({
+            "name": "exec-lab",
+            "ok": false,
+            "timeout_ms": timeout_ms,
+            "hello": hello,
+            "window_error": window_error,
+            "verdict": format!("FALLO: no llegó ExecResult en 20 s ({window_error}) — el worker quedó colgado por un nieto"),
+        }));
+    };
+    let killed = r["killed"].as_bool().unwrap_or(false);
+    let duration_ms = r["duration_ms"].as_u64().unwrap_or(u64::MAX);
+    let code = r["code"].clone();
+    let ok = killed && duration_ms < timeout_ms + 2000;
+    let verdict = if !killed {
+        "FALLO: el timeout no marcó killed=true".to_owned()
+    } else if duration_ms >= timeout_ms + 2000 {
+        format!(
+            "FALLO: killed=true pero duration_ms={duration_ms} (timeout={timeout_ms}): el grupo no se mató — un nieto sostuvo los pipes y read_to_end bloqueó hasta EOF"
+        )
+    } else {
+        format!(
+            "OK: el timeout mató el grupo completo en {duration_ms} ms (killed=true, code=None)"
+        )
+    };
+    Ok(json!({
+        "name": "exec-lab",
+        "ok": ok,
+        "timeout_ms": timeout_ms,
+        "killed": killed,
+        "duration_ms": duration_ms,
+        "code": code,
+        "hello": hello,
+        "window_error": window_error,
+        "verdict": verdict,
+    }))
+}
+
 /// `watch [--wait-ms N] [--sample-ms N] [--json] [--save F]`: espejo vivo
 /// a nivel de protocolo — mismo ProcWatch/ProcDelta que consume la UI de
 /// la tablet, aplicado a una tabla local. En TTY renderiza ~2 Hz; fuera de
@@ -2850,6 +3076,8 @@ fn main() {
         "watch" => payload_watch(&work_dir, wait_ms, sample_ms),
         "sim" => payload_sim(&work_dir, wait_ms),
         "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
+        "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
+        "exec-lab" => payload_exec_lab(&work_dir),
         "diff" => match (positional_paths.first(), positional_paths.get(1)) {
             (Some(a), Some(b)) => payload_diff(Path::new(a), Path::new(b)),
             _ => Err("diff requires <old.jsonl> <new.jsonl>".to_string()),

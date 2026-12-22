@@ -23,6 +23,12 @@
 #   kill-lab-stopped — regresión P1.4.5: objetivo con SIGTERM en SIG_IGN
 #                     (bash trap+exec) → el daemon debe escalar a SIGKILL
 #                     y reportar state=killed (≥500 ms = dos presupuestos)
+#   cpu-burn        — regresión P1.4.6: el agente lee utime+stime de
+#                     /proc/pid/stat (off-by-one corregido); quemador
+#                     user-mode puro debe reportar >50 % (pre-fix: 0.0 %)
+#   exec-lab        — regresión P1.4.6: el timeout de exec/one_shot mata
+#                     el grupo (pre-fix: un nieto sostenía los pipes y el
+#                     resultado llegaba a los 8080 ms con timeout 800)
 #   feed-kill       — P1.4.4b: el ProcFeed real remueve la fila viva
 #                     (gone) y cuenta el zombie como muerto (~20 s)
 #   diff-self       — mismo ledger contra sí mismo => identical=true
@@ -36,6 +42,8 @@ SCENARIOS=(
   "kill-lab-plain|90|target/debug/arpia-inspect kill-lab plain|KILL-LAB host-direct;plain \[OK\];ack_ok=true;gone=true;state=gone"
   "kill-lab-zombie|90|target/debug/arpia-inspect kill-lab zombie|KILL-LAB host-direct;zombie \[OK\];ack_ok=true;state=zombie;gone=false"
   "kill-lab-stopped|90|target/debug/arpia-inspect kill-lab stopped|KILL-LAB host-direct;stopped \[OK\];ack_ok=true;state=killed;gone=true"
+  "cpu-burn|60|target/debug/arpia-inspect cpu-burn|CPU-BURN host-direct;cpu-burn \[OK\];max_cpu="
+  "exec-lab|60|target/debug/arpia-inspect exec-lab|EXEC-LAB host-direct;exec \[OK\];killed=true;duration_ms="
   "feed-kill|90|target/debug/arpia-inspect feed-kill|FEED-KILL;feed-kill \[OK\]"
   "diff-self|20|target/debug/arpia-inspect diff metrics/P1.4.1-daemon-20261222.jsonl metrics/P1.4.1-daemon-20261222.jsonl|identical=true"
 )

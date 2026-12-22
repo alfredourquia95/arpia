@@ -14,14 +14,21 @@
 //!
 //! # Timeout
 //!
-//! Con `timeout_ms` el worker sondea `try_wait` cada 20 ms; al vencer hace
-//! `kill()` + `wait()` (rejoen explícito: nunca quedan hijos zombis ni
-//! colgando del timeout) y reporta `code: None` con `killed: true` —la
-//! convención del protocolo es que `None` significa "murió por señal o
-//! timeout" y `killed` distingue el timeout del resto. Se elige sondeo en
-//! vez de `recv_timeout` de un hilo waiter porque el waiter quedaría **dueño
-//! del `Child`** y este hilo no podría matarlo (no hay API std para matar por
-//! pid sin `libc`).
+//! Con `timeout_ms` el worker sondea `try_wait` cada 20 ms; al vencer mata
+//! el **grupo de procesos** (`kill(-pgid, SIGKILL)` — el child se
+//! spawnnea con `process_group(0)`, así que pgid == pid) y rejoen
+//! explícito. P1.4.6: antes solo se mataba al hijo directo y los nietos
+//! heredaban los pipes — `read_to_end` bloqueaba hasta EOF y el
+//! `ExecResult` llegaba tarde (medido: timeout 800 ms → resultado a los
+//! 8080 ms con `sh -c 'sleep 8 & wait'`); en `env.rs` eso cuelga la
+//! preparación del entorno entera. Reporta `code: None` con
+//! `killed: true` —la convención del protocolo es que `None` significa
+//! "murió por señal o timeout" y `killed` lo distingue. Limitación
+//! conocida: un nieto que haga `setsid` escapa al grupo y podría sostener
+//! los pipes; el join de drains con deadline (salida parcial) queda en el
+//! backlog P1.4.9. Se elige sondeo en vez de `recv_timeout` de un hilo
+//! waiter porque el waiter quedaría **dueño del `Child`** y este hilo no
+//! podría matarlo.
 //!
 //! # Limitación conocida del esqueleto (milestone posterior)
 //!
@@ -33,6 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -92,6 +100,11 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
         command.env(key, value);
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // P1.4.6: grupo de procesos propio — al vencer el timeout se mata el
+    // árbol completo (`kill(-pgid)`); los nietos que heredan los pipes ya
+    // no sostienen `read_to_end` para siempre (hang medido: 8080 ms con
+    // timeout de 800 ms). pgid == pid del child.
+    command.process_group(0);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -142,9 +155,13 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
     }));
 }
 
-/// Sondeo `try_wait` con suelo de timeout: al vencer, `kill()` + `wait()`
-/// explícitos (mata y rejoen: nunca zombis ni hijos colgando del timeout).
-/// Devuelve `(None, true)` en timeout; `(Some(status), false)` en términos
+/// Sondeo `try_wait` con suelo de timeout: al vencer, `kill(-pgid,
+/// SIGKILL)` sobre el grupo propio (el child se spawnneó con
+/// `process_group(0)`) + `kill()` + `wait()` explícitos del hijo directo
+/// (reajo: nunca zombis colgando). Matar solo al hijo directo dejaba a
+/// los nietos sosteniendo los pipes — `join_reader` bloqueaba hasta EOF
+/// y el `ExecResult` llegaba tarde o nunca (medido en P1.4.6). Devuelve
+/// `(None, true)` en timeout; `(Some(status), false)` en términos
 /// normales. Un error de wait impráctico se reporta como término sin
 /// exit-code.
 fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> (Option<ExitStatus>, bool) {
@@ -155,6 +172,11 @@ fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> (Option<ExitStatus>,
             Ok(Some(status)) => return (Some(status), false),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    // SAFETY: el child se spawnneó con process_group(0),
+                    // así que pgid == child.id(); kill(-pgid) señala SOLO
+                    // ese grupo (nunca el propio). ESRCH (todo murió ya)
+                    // se ignora; la interfaz es la POSIX documentada.
+                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait(); // rejoen explícito
                     return (None, true);
