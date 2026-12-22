@@ -531,7 +531,11 @@ fn self_row() -> Option<ProcessRow> {
     let name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|n| !n.is_empty())
+        // Android lanza toda app vía `app_process64`: ese exe no
+        // informa nada (captura de tablet 2026-12-22) y el usuario
+        // pidió "un proceso que diga arpía" → fallback "arpia"; la UI
+        // añade el sufijo `· app`.
+        .filter(|n| !n.is_empty() && !n.starts_with("app_process"))
         .unwrap_or_else(|| "arpia".to_owned());
     Some(ProcessRow {
         pid: 0,
