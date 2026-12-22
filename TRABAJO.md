@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one corregido + timeout de exec mata el grupo; smoke 13/13; pendiente push + APK para re-aceptar el ✕ del bash
+## Estado actual (2026-12-22): ✕ CERRADO en tablet — `killed` + la fila desaparece (rama 1 del árbol de P1.4.5; kill host-side descartado). P1.4.6 (CPU% real + timeout de grupo) local, pendiente de push → APK
 
 ### P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one + timeout que no mataba el grupo (+1)
 
@@ -60,10 +60,10 @@ rationale), **asset del agente regenerado** (la trampa de 4a),
 **13/13**), ledger `metrics/P1.4.6-20261222.jsonl` (cpu-burn, exec-lab,
 sim). fmt, validate-fast ✓.
 
-El re-test del ✕ en tablet (P1.4.5) sigue abierto: el APK con el fix de
-escalada aún no se acepta. Si la próxima tablet reporta
-`alive en ~620 ms` → el kill desde el host pasa a candidado real
-(**P1.4.7**, renumerado desde el P1.4.6 viejo del árbol de decisión).
+Re-test del ✕ en tablet: **VERIFICADO (2026-12-22, socio, con el APK del
+run 50981856520)** — la app marca `killed` y el proceso desaparece de la
+lista. Rama 1 del árbol de decisión de P1.4.5: frente de kill
+**CERRADO**; el kill desde el host (P1.4.7) ya no hace falta.
 
 ### P1.4.5 — la guardia de escalada estaba invertida: "alive en 313 ms" de tablet queda explicado (+1)
 
@@ -113,6 +113,10 @@ Cambios:
 - `alive en ~620 ms` (SIGKILL real ya enviado) → el kill desde el host
   pasa a candidado real (P1.4.7).
 - `sin permiso` → EPERM/SELinux → igual host-side.
+
+**Resultado (2026-12-22, socio con el APK del run 50981856520): rama 1 —
+`killed` y la fila desaparece. Frente de kill CERRADO; el kill desde el
+host de DeepSeek no hace falta.**
 
 ### P1.4.4e — instrumentación `last_kill` + evaluación de revisión externa (+1)
 
