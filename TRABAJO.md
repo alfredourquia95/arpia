@@ -8,7 +8,55 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a VERIFICADO headless (kill verificado en el agente) — smoke 9/9; siguen 4b/4c y después 1 APK
+## Estado actual (2026-12-22): P1.4.4a+4b VERIFICADOS headless (kill verificado en agente; feed/UI tratan `Z` como muerto con feedback inmediato) — smoke 10/10; sigue 4c y después 1 APK
+
+### P1.4.4b — feed/UI: zombie = muerto + la fila se resuelve con el ack (+1)
+
+Síntomas de tablet que ataca este incremento:
+
+- "cierro un bash de 4 MB y no pasa nada, solo se pinta de rojo": el rojo
+  era el arm del primer tap; el segundo mandaba SIGTERM, el zombie lo
+  absorbía y el feed viejo no hacía NADA con el `ok=true` (`proc_feed.rs`
+  `ok => {}`). Ahora el ack del agente (4a) resuelve la fila al instante.
+- "necesitamos saber cuánta memoria consumen para ver si resta": el
+  contador dice **"N procesos activos · M MB en RAM"** y los zombies
+  (estado `Z`) ya no cuentan como activos — al matar, el número baja.
+- "cuando toqué la segunda vez no desapareció": mecánica zombie replicada
+  y resuelta (kill-lab zombie + feed-kill).
+
+Cambios:
+
+- **`engine/src/services/proc_feed.rs`:** `ProcessRow::is_dead()` (estado
+  `Z`: el pid existe en `/proc` esperando al padre, no consume y no se
+  puede matar). `drain()` usa `KillOutcome.state`: `gone`/`killed` →
+  `remove_row` (la fila desaparece sin esperar al delta — el ✕ se siente
+  instantáneo); `zombie` → `mark_row_dead` (`Z` inmediato en la mesa; el
+  siguiente delta confirma el mismo estado desde `/proc`). `None`/`alive`
+  → el delta dice la verdad.
+- **`src/processes.rs`:** contador excluye muertos; nombre de fila zombie
+  atenuado; ✕ → `–` en zombies (un control que no puede funcionar no se
+  ofrece — guard doble también en el handler, la fila puede volverse `Z`
+  entre el arm y el segundo tap).
+- **`arpia-inspect feed-kill` (nuevo escenario):** el `ProcFeed` REAL de
+  la app sobre `HostDirectExec`, con un hijo vivo (`sleep 300`) y un
+  zombie real (`sh -c 'exit 0'` sin reapientar). Mide: fila viva removida
+  tras `feed.kill`, zombie en `Z`/`is_dead`/excluido del predicado del
+  contador, mesa sin errores. La herramienta reapienta ambos hijos al
+  final (no deja zombies propios).
+- **Smoke: 10 escenarios 10/10** (se agregó `feed-kill`), ledger
+  `metrics/P1.4.4b-20261222.jsonl`.
+
+Mediciones headless:
+
+- `feed-kill [OK]`: `live_removed_ms=240`, `zombie_state=Z is_dead=true`,
+  mesa sin errores — la lógica EXACTA que corre el panel, medida.
+- Lo único no medible headless aquí es el render NSH (atenuado y `–`):
+  consecuencia determinista de `is_dead()`; la tablet es aceptación final.
+- Puertas: fmt ✓, build workspace ✓, validate-fast ✓, smoke 10/10 ✓.
+
+Sigue: **4c** (clasificación: etiqueta "arpia (app)" + su RSS real en el
+pid propio; supervisores uProot `libproot.so` = infra, ✕ deshabilitado —
+el tool ya trae `classify` para `sim`, reutilizable) → después UN APK.
 
 ### P1.4.4a — kill verificado en el agente + puerta de regresión (+1)
 
@@ -57,9 +105,9 @@ Mediciones headless (kill-lab, agente real aarch64 host-direct):
   "bash que no muere" ahora la DECLARA el agente y es medible.
 - Puertas: build workspace ✓, fmt ✓, validate-fast ✓, smoke 9/9 ✓.
 
-Sigue: **4b** (feed/UI: `Z` cuenta como muerto, fila marcada/removida con el
-ack, ✕ deshabilitado en supervisores) y **4c** (etiqueta "arpia (app)" + su
-RSS real en el pid propio). Después, UN APK de aceptación.
+Siguieron después: **4b** (hecho — ver sección arriba) y **4c** (etiqueta
+"arpia (app)" + su RSS real en el pid propio; supervisores = infra con ✕
+deshabilitado). Después, UN APK de aceptación.
 
 ### Espejo tablet REFUTADO — Android aísla /proc por uid (2026-12-22)
 
