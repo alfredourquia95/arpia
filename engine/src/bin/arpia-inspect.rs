@@ -68,6 +68,10 @@ commands:
   sim              the app's REAL Procesos service (ProcFeed) over the
                    host-direct transport: the exact rows/counters the
                    tablet panel shows, headless and bounded
+  feed-kill        the app's REAL kill path through ProcFeed (P1.4.4b):
+                   a live process removed after feed.kill (gone →
+                   remove_row), a zombie counted dead (Z, is_dead) and
+                   out of the active count — engine logic the panel runs
   diff <a.jsonl> <b.jsonl>
                    compare the last ledger record per cmd between two
                    runs: changed scalars, by_class deltas and row-name
@@ -985,6 +989,30 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                     p["class"].as_str().unwrap_or("?"),
                 ));
             }
+        }
+        "feed-kill" => {
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!(
+                "FEED-KILL ProcFeed+host-direct (P1.4.4b): vivo pid={} zombi pid={}\n",
+                payload["live_pid"], payload["zombie_pid"],
+            ));
+            out.push_str(&format!("- feed-kill [{tag}] {verdict}\n"));
+            out.push_str(&format!(
+                "    saw_live={} saw_zombie={} live_removed_ms={} zombie_state={} is_dead={}\n",
+                payload["saw_live"],
+                payload["saw_zombie"],
+                payload["live_removed_ms"]
+                    .as_u64()
+                    .map(|ms| ms.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                payload["zombie_state"].as_str().unwrap_or("-"),
+                payload["zombie_is_dead"],
+            ));
         }
         "diff" => {
             out.push_str(&format!(
@@ -2239,6 +2267,131 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
+// feed-kill (P1.4.4b): mide headless el camino de kill REAL de la app —
+// no el agente (eso es kill-lab), sino el `ProcFeed` del engine: el ack
+// `gone` debe remover la fila (`remove_row`), el zombie debe quedar
+// contado como muerto (`is_dead`, fuera del contador activo) y ningún
+// kill debe dejar error en la mesa. Dos hijos reales de esta herramienta:
+// uno vivo (`sleep 300`, que el feed mata con SIGTERM) y uno zombie
+// (`sh -c 'exit 0'` sin reapientar hasta la limpieza). Al final la
+// herramienta reapienta ambos: no puede dejar zombies propios.
+// ---------------------------------------------------------------------------
+
+/// `feed-kill [--wait-ms N] [--json] [--save F]`: corre el [`ProcFeed`]
+/// real sobre [`HostDirectExec`] y mide dos kills end to end: el proceso
+/// vivo (fila removida tras `feed.kill`, con ms transcurridos) y el
+/// zombie (fila en `Z`, `is_dead`, excluido del contador activo, sin
+/// error en la mesa).
+fn payload_feed_kill(work: &Path, wait_ms: u64) -> Result<Value, String> {
+    use arpia_engine::infra::pipe::HostDirectExec;
+    use arpia_engine::services::proc_feed::ProcFeed;
+
+    ensure_tool_manifest(work)?;
+    let dirs = WorkDirs::new(work.to_path_buf());
+    arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let exec = HostDirectExec::new(work);
+    let feed = ProcFeed::start_with_spawn(exec, work);
+
+    // Objetivo vivo: el feed lo mata con SIGTERM (gone → remove_row).
+    let mut sleeper = Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .map_err(|e| format!("no se pudo spawnear el sleeper: {e}"))?;
+    // Objetivo zombie: `sh` sale enseguida; como esta herramienta no lo
+    // `wait`ea hasta la limpieza, queda `Z` visible desde el /proc.
+    let mut zombie_child = Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .spawn()
+        .map_err(|e| format!("no se pudo spawnear el zombie: {e}"))?;
+    let live_pid = i32::try_from(sleeper.id()).unwrap_or(i32::MAX);
+    let zom_pid = i32::try_from(zombie_child.id()).unwrap_or(i32::MAX);
+
+    // Fase 1: esperar el snapshot que muestre ambos pids.
+    let deadline = Instant::now() + Duration::from_millis(wait_ms.max(5000));
+    let mut saw_live = false;
+    let mut saw_zombie = false;
+    while Instant::now() < deadline && !(saw_live && saw_zombie) {
+        let table = feed.table();
+        saw_live |= table.rows.iter().any(|r| r.pid as i32 == live_pid);
+        saw_zombie |= table.rows.iter().any(|r| r.pid as i32 == zom_pid);
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    // Fase 2: matar por el feed y medir la respuesta de la mesa.
+    feed.kill(live_pid);
+    feed.kill(zom_pid);
+    let started = Instant::now();
+    let mut live_removed_ms: Option<u64> = None;
+    let mut zombie_state = String::new();
+    let mut zombie_is_dead = false;
+    let mut active_excludes_zombie = false;
+    let mut table_error = String::new();
+    let deadline2 = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline2 {
+        let table = feed.table();
+        table_error = table.error.clone();
+        if live_removed_ms.is_none() && !table.rows.iter().any(|r| r.pid as i32 == live_pid) {
+            live_removed_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        if let Some(row) = table.rows.iter().find(|r| r.pid as i32 == zom_pid) {
+            zombie_state = row.state.clone();
+            zombie_is_dead = row.is_dead();
+            // El predicado exacto del contador activo de la UI.
+            active_excludes_zombie = !table
+                .rows
+                .iter()
+                .filter(|r| !r.is_dead())
+                .any(|r| r.pid as i32 == zom_pid);
+        }
+        if live_removed_ms.is_some() && zombie_is_dead && active_excludes_zombie {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    // Limpieza: SIGTERM + reap de los dos hijos.
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let _ = zombie_child.wait();
+
+    let ok = saw_live
+        && saw_zombie
+        && live_removed_ms.is_some()
+        && zombie_is_dead
+        && active_excludes_zombie
+        && table_error.is_empty();
+    let verdict = if ok {
+        format!(
+            "OK: la fila viva se removió tras feed.kill (gone → remove_row) en {} ms; el zombie cuenta como muerto (Z, is_dead, excluido del contador activo); la mesa quedó sin errores",
+            live_removed_ms.unwrap_or(0)
+        )
+    } else {
+        format!(
+            "FALLO: saw_live={saw_live} saw_zombie={saw_zombie} live_removed_ms={} zombie_state={zombie_state} is_dead={zombie_is_dead} excluido={active_excludes_zombie} error={table_error}",
+            live_removed_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_else(|| "-".into()),
+        )
+    };
+    Ok(json!({
+        "name": "feed-kill",
+        "ok": ok,
+        "verdict": verdict,
+        "live_pid": live_pid,
+        "zombie_pid": zom_pid,
+        "saw_live": saw_live,
+        "saw_zombie": saw_zombie,
+        "live_removed_ms": live_removed_ms,
+        "zombie_state": zombie_state,
+        "zombie_is_dead": zombie_is_dead,
+        "active_excludes_zombie": active_excludes_zombie,
+        "error": table_error,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // diff (fase 3, tooling): compara dos corridas del ledger — el último
 // registro por `cmd` de cada archivo. Para iterar con resultados medibles
 // sin la tablet: correr `sim`/`watch`/`daemon` antes y después de un
@@ -2553,6 +2706,7 @@ fn main() {
         "daemon" => payload_daemon(&work_dir, wait_ms, sample_ms),
         "watch" => payload_watch(&work_dir, wait_ms, sample_ms),
         "sim" => payload_sim(&work_dir, wait_ms),
+        "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
         "diff" => match (positional_paths.first(), positional_paths.get(1)) {
             (Some(a), Some(b)) => payload_diff(Path::new(a), Path::new(b)),
             _ => Err("diff requires <old.jsonl> <new.jsonl>".to_string()),

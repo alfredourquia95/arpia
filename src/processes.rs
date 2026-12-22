@@ -6,7 +6,10 @@
 //! v1.1 adds the RAM column and per-row close (two-tap confirm, SIGTERM
 //! via `proc/kill`); v1.2 adds the status line (active count + total
 //! RAM) and rewrites the close button as ONE stable button — the
-//! two-branch `when/otherwise` rebuild dropped the second tap.
+//! two-branch `when/otherwise` rebuild dropped the second tap. v1.3
+//! (P1.4.4b) treats zombie rows (state `Z`) as dead: out of the active
+//! count, name dimmed, and the ✕ replaced by `–` — a zombie ignores
+//! every signal; only its parent can reap it.
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -126,13 +129,16 @@ pub fn processes_panel() -> impl IntoElement {
                     // Contador vivo (pedido del usuario): cuántos procesos
                     // hay activos y la RAM total que consumen — al matar un
                     // proceso la fila desaparece Y este total baja, la forma
-                    // de verificar que el kill quedó aplicado.
+                    // de verificar que el kill quedó aplicado. Los zombies
+                    // (estado `Z`, P1.4.4b) no cuentan como activos: ya no
+                    // consumen nada, esperan a que su padre los reapiente.
                     text(move || {
                         let (count, ram_mb) = rows.with(|r| {
                             let kb: u64 = r.iter().filter_map(|p| p.mem_rss_kb).sum();
-                            (r.len(), kb / 1024)
+                            let active = r.iter().filter(|p| !p.is_dead()).count();
+                            (active, kb / 1024)
                         });
-                        format!("{count} procesos · {ram_mb} MB en RAM")
+                        format!("{count} procesos activos · {ram_mb} MB en RAM")
                     })
                     .text_size(px(12.0))
                     .font_family("monospace")
@@ -188,7 +194,15 @@ pub fn processes_panel() -> impl IntoElement {
                             })
                             .flex_1()
                             .text_size(px(13.0))
-                            .text_color(move || theme().foreground),
+                            // Zombie = muerto (P1.4.4b): nombre atenuado
+                            // para distinguirlo de los vivos a un vistazo.
+                            .text_color(move || {
+                                if row.with(|r| r.as_ref().is_some_and(ProcessRow::is_dead)) {
+                                    theme().muted_foreground
+                                } else {
+                                    theme().foreground
+                                }
+                            }),
                         )
                         .child(
                             text(move || {
@@ -253,6 +267,11 @@ pub fn processes_panel() -> impl IntoElement {
 /// refuses init and itself, and lost races (the process died first)
 /// surface on the feed's error line.
 ///
+/// Zombie rows (state `Z`, P1.4.4b) show `–` and do nothing: a zombie
+/// ignores every signal — only its parent can reap it, so offering a
+/// ✕ there is a control that cannot work (the old "bash que no muere"
+/// symptom).
+///
 /// ONE stable button, never a `when/otherwise` pair: the two-branch
 /// version rebuilt the element on every arm and the second tap did not
 /// reach its handler (tablet evidence: the row stayed armed and alive).
@@ -264,8 +283,9 @@ fn close_button(
     confirm: Signal<Option<u32>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
+    let dead = move || row.with(|r| r.as_ref().is_some_and(ProcessRow::is_dead));
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
-    let armed = move || pid_of().is_some_and(|pid| confirm.get() == Some(pid));
+    let armed = move || !dead() && pid_of().is_some_and(|pid| confirm.get() == Some(pid));
     button()
         .h(px(28.0))
         .w(px(32.0))
@@ -281,6 +301,12 @@ fn close_button(
             // Clone por press: el handler es Fn, el Arc se clona dentro.
             let feed = Arc::clone(&feed);
             move || {
+                // El botón ya muestra `–` en zombies; el guard es la
+                // verdad double-check (la fila puede volverse `Z` entre
+                // el arm y el segundo tap).
+                if dead() {
+                    return;
+                }
                 let Some(pid) = pid_of() else { return };
                 if confirm.get() == Some(pid) {
                     feed.kill(i32::try_from(pid).unwrap_or(i32::MAX));
@@ -291,16 +317,24 @@ fn close_button(
             }
         })
         .child(
-            text(move || if armed() { "?" } else { "✕" })
-                .text_size(px(13.0))
-                .text_color(move || {
-                    if armed() {
-                        theme().background
-                    } else {
-                        theme().muted_foreground
-                    }
-                })
-                .into_element(),
+            text(move || {
+                if dead() {
+                    "–"
+                } else if armed() {
+                    "?"
+                } else {
+                    "✕"
+                }
+            })
+            .text_size(px(13.0))
+            .text_color(move || {
+                if armed() {
+                    theme().background
+                } else {
+                    theme().muted_foreground
+                }
+            })
+            .into_element(),
         )
         .into_element()
 }

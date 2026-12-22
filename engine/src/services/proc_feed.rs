@@ -88,6 +88,18 @@ impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
     }
 }
 
+impl ProcessRow {
+    /// Whether the row represents a dead process: kernel state `Z`
+    /// (zombie). The pid still exists in `/proc` (waiting for its
+    /// parent to reap it) but consumes no resources and cannot be
+    /// killed — only the parent can reap it. P1.4.4b: the UI excludes
+    /// these from the active count and drops the ✕ for them.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.state == "Z"
+    }
+}
+
 /// The shared process table. `version` is bumped on every change so the
 /// UI drainer can skip no-op ticks.
 #[derive(Debug, Default)]
@@ -257,7 +269,10 @@ fn run<S: DaemonSpawn>(
 /// [`FeedCmd::Kill`] requests between polls. The kill RPC blocks on its
 /// ack (resolved by the client's dispatcher, not by this drain), so the
 /// watch frames simply queue on the bounded event channel meanwhile —
-/// they are coalescing pushes, dropping stale ones is fine.
+/// they are coalescing pushes, dropping stale ones is fine. When the ack
+/// carries the final observed state (P1.4.4), the row resolves
+/// immediately instead of waiting for the next delta: `gone`/`killed`
+/// remove it, `zombie` marks it `Z` (dead but present until reaped).
 fn drain(
     client: &AgentClient,
     events: Receiver<AgentEvent>,
@@ -267,7 +282,13 @@ fn drain(
     loop {
         while let Ok(FeedCmd::Kill { pid }) = cmd_rx.try_recv() {
             match client.proc_kill(pid, None) {
-                Ok(outcome) if outcome.ok => {}
+                Ok(outcome) if outcome.ok => match outcome.state.as_deref() {
+                    Some("gone") | Some("killed") => remove_row(table, pid),
+                    Some("zombie") => mark_row_dead(table, pid),
+                    // `None` (unverified) or `alive`: the next delta
+                    // tells the truth; nothing to resolve here.
+                    _ => {}
+                },
                 Ok(outcome) => set_error(
                     table,
                     &format!(
@@ -354,6 +375,39 @@ fn prereq_error(dirs: &WorkDirs) -> String {
         return "agente no instalado en el store".to_owned();
     }
     "feed del agente no disponible".to_owned()
+}
+
+/// Drops a row right after the agent confirmed the process is gone
+/// (P1.4.4b): no waiting for the delta — the ✕ feels instant, and the
+/// next snapshot/delta will not bring the pid back (it is out of
+/// `/proc`).
+fn remove_row(table: &Arc<Mutex<ProcessTable>>, pid: i32) {
+    apply(table, |t| {
+        let before = t.rows.len();
+        t.rows
+            .retain(|r| i32::try_from(r.pid).unwrap_or(i32::MAX) != pid);
+        if t.rows.len() != before {
+            t.version += 1;
+        }
+    });
+}
+
+/// Marks a row dead (`Z`) after the agent declared the target a zombie
+/// (P1.4.4b): the pid persists in `/proc` until the parent reaps it,
+/// but the UI can already treat it as dead (out of the count, no ✕).
+/// The next delta confirms the same state from `/proc`.
+fn mark_row_dead(table: &Arc<Mutex<ProcessTable>>, pid: i32) {
+    apply(table, |t| {
+        if let Some(row) = t
+            .rows
+            .iter_mut()
+            .find(|r| i32::try_from(r.pid).unwrap_or(i32::MAX) == pid)
+            && row.state != "Z"
+        {
+            row.state = "Z".to_owned();
+            t.version += 1;
+        }
+    });
 }
 
 /// Applies a `proc/delta` to the table: upserts replace by pid (new pids
