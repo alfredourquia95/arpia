@@ -28,7 +28,7 @@
 //! (`arpia-agent`), `uproot` (`libuproot.so` supervisors), `app` (the Android
 //! app), `other`. On the tablet, verify with real data before trusting labels.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -68,6 +68,10 @@ commands:
   sim              the app's REAL Procesos service (ProcFeed) over the
                    host-direct transport: the exact rows/counters the
                    tablet panel shows, headless and bounded
+  diff <a.jsonl> <b.jsonl>
+                   compare the last ledger record per cmd between two
+                   runs: changed scalars, by_class deltas and row-name
+                   adds/removes — measurable iteration without the tablet
 
 flags:
   --json           machine-readable output
@@ -976,6 +980,77 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                         .unwrap_or_else(|| "-".into()),
                     p["class"].as_str().unwrap_or("?"),
                 ));
+            }
+        }
+        "diff" => {
+            out.push_str(&format!(
+                "DIFF old={} new={}: {} cmds · {} changed · identical={}\n",
+                payload["old_file"].as_str().unwrap_or("?"),
+                payload["new_file"].as_str().unwrap_or("?"),
+                payload["compared"].as_u64().unwrap_or(0),
+                payload["changed_cmds"].as_u64().unwrap_or(0),
+                payload["identical"],
+            ));
+            for c in payload["cmds"].as_array().into_iter().flatten() {
+                let name = c["cmd"].as_str().unwrap_or("?");
+                if !c["changed"].as_bool().unwrap_or(false) {
+                    out.push_str(&format!("  {name}: identical\n"));
+                    continue;
+                }
+                out.push_str(&format!("  {name}:\n"));
+                for s in c["scalars"].as_array().into_iter().flatten().take(10) {
+                    let field = s["field"].as_str().unwrap_or("?");
+                    if let Some(d) = s["delta"].as_str() {
+                        out.push_str(&format!("    {field}: {} (Δ {d})\n", s["old"]));
+                    } else {
+                        out.push_str(&format!("    {field}: {} -> {}\n", s["old"], s["new"]));
+                    }
+                }
+                for d in c["class_deltas"].as_array().into_iter().flatten() {
+                    let class = d["class"].as_str().unwrap_or("?");
+                    let old_mib = d["old_kb"].as_i64().unwrap_or(0) as f64 / 1024.0;
+                    let new_mib = d["new_kb"].as_i64().unwrap_or(0) as f64 / 1024.0;
+                    let delta = d["delta_kb"].as_i64().unwrap_or(0) as f64 / 1024.0;
+                    out.push_str(&format!(
+                        "    class {class}: {old_mib:.1} -> {new_mib:.1} MiB (Δ {delta:+.1})\n"
+                    ));
+                }
+                let added: Vec<String> = c["rows_added"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| format!("{} x{}", r["name"].as_str().unwrap_or("?"), r["new"]))
+                    .collect();
+                let removed: Vec<String> = c["rows_removed"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| format!("{} x{}", r["name"].as_str().unwrap_or("?"), r["old"]))
+                    .collect();
+                if !added.is_empty() {
+                    out.push_str(&format!("    rows +{}\n", added.join(" ")));
+                }
+                if !removed.is_empty() {
+                    out.push_str(&format!("    rows -{}\n", removed.join(" ")));
+                }
+            }
+            let only_old: Vec<String> = payload["only_in_old"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let only_new: Vec<String> = payload["only_in_new"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if !only_old.is_empty() {
+                out.push_str(&format!("  only in old: {}\n", only_old.join(" ")));
+            }
+            if !only_new.is_empty() {
+                out.push_str(&format!("  only in new: {}\n", only_new.join(" ")));
             }
         }
         _ => {}
@@ -2134,6 +2209,218 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
     }))
 }
 
+// ---------------------------------------------------------------------------
+// diff (fase 3, tooling): compara dos corridas del ledger — el último
+// registro por `cmd` de cada archivo. Para iterar con resultados medibles
+// sin la tablet: correr `sim`/`watch`/`daemon` antes y después de un
+// cambio, guardar con `--save`, y `diff` dice exactamente qué se movió
+// (escalares, ΣRSS por clase, nombres de filas). Mismo contrato: `--json`.
+// ---------------------------------------------------------------------------
+
+/// Último payload por `cmd` de un ledger JSONL (`{ts_ms, cmd, payload}`).
+fn load_ledger_last(path: &Path) -> Result<BTreeMap<String, Value>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut last: BTreeMap<String, Value> = BTreeMap::new();
+    for (i, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let record: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        let cmd = record
+            .get("cmd")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        last.insert(cmd, record.get("payload").cloned().unwrap_or(Value::Null));
+    }
+    if last.is_empty() {
+        return Err(format!("{}: no records", path.display()));
+    }
+    Ok(last)
+}
+
+/// Comparación numérica con tolerancia relativa — los % de CPU y promedios
+/// son floats; nunca `==` directo entre valores calculados.
+fn numbers_equal(a: f64, b: f64) -> bool {
+    let scale = a.abs().max(b.abs()).max(1.0);
+    (a - b).abs() <= 1e-6 * scale
+}
+
+fn number_of(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_i64() {
+        Some(n as f64)
+    } else {
+        v.as_u64().map(|n| n as f64).or_else(|| v.as_f64())
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn fmt_delta(d: f64) -> String {
+    if d >= 0.0 {
+        format!("+{}", fmt_num(d))
+    } else {
+        fmt_num(d)
+    }
+}
+
+/// Multiset de `rows[].name` de un payload: nombre → conteo.
+fn row_name_counts(payload: &Value) -> BTreeMap<String, u64> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for r in payload["rows"].as_array().into_iter().flatten() {
+        *counts
+            .entry(r["name"].as_str().unwrap_or("?").to_string())
+            .or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Compara dos payloads del mismo `cmd`: escalares de primer nivel que
+/// cambiaron, deltas por clase (`by_class`) y altas/bajas de filas por
+/// nombre (`rows[].name`). Sin diffs de filas sueltas por pid: los pids
+/// cambian entre corridas por diseño; los nombres son la señal estable.
+fn compare_payloads(old: &Value, new: &Value) -> Value {
+    let mut scalars: Vec<Value> = Vec::new();
+    let old_obj = old.as_object();
+    let new_obj = new.as_object();
+    let mut keys: Vec<&String> = Vec::new();
+    for src in [old_obj, new_obj].into_iter().flatten() {
+        for k in src.keys() {
+            if !keys.contains(&k) && k != "by_class" && k != "rows" {
+                keys.push(k);
+            }
+        }
+    }
+    keys.sort();
+    for k in keys {
+        let (ov, nv) = (
+            old_obj.and_then(|o| o.get(k)),
+            new_obj.and_then(|o| o.get(k)),
+        );
+        let (Some(ov), Some(nv)) = (ov, nv) else {
+            continue;
+        };
+        let entry = match (number_of(ov), number_of(nv)) {
+            (Some(a), Some(b)) if !numbers_equal(a, b) => {
+                json!({"field": k, "old": ov, "new": nv, "delta": fmt_delta(b - a)})
+            }
+            (Some(_), Some(_)) => continue,
+            _ if ov.is_boolean() && nv.is_boolean() => {
+                if ov == nv {
+                    continue;
+                }
+                json!({"field": k, "old": ov, "new": nv})
+            }
+            _ if ov.is_string() && nv.is_string() => {
+                if ov == nv {
+                    continue;
+                }
+                json!({"field": k, "old": ov, "new": nv})
+            }
+            _ => continue,
+        };
+        scalars.push(entry);
+    }
+
+    let mut class_deltas: Vec<Value> = Vec::new();
+    let mut classes: BTreeSet<String> = BTreeSet::new();
+    for p in [old, new] {
+        if let Some(obj) = p["by_class"].as_object() {
+            classes.extend(obj.keys().cloned());
+        }
+    }
+    for c in classes {
+        let a = old["by_class"][&c].as_u64().unwrap_or(0) as i64;
+        let b = new["by_class"][&c].as_u64().unwrap_or(0) as i64;
+        if a != b {
+            class_deltas.push(json!({"class": c, "old_kb": a, "new_kb": b, "delta_kb": b - a}));
+        }
+    }
+
+    let old_names = row_name_counts(old);
+    let new_names = row_name_counts(new);
+    let mut rows_removed: Vec<Value> = Vec::new();
+    let mut rows_added: Vec<Value> = Vec::new();
+    for (name, oc) in &old_names {
+        let nc = new_names.get(name).copied().unwrap_or(0);
+        if nc < *oc {
+            rows_removed.push(json!({"name": name, "old": oc, "new": nc}));
+        }
+    }
+    for (name, nc) in &new_names {
+        let oc = old_names.get(name).copied().unwrap_or(0);
+        if *nc > oc {
+            rows_added.push(json!({"name": name, "old": oc, "new": nc}));
+        }
+    }
+
+    let changed = !scalars.is_empty()
+        || !class_deltas.is_empty()
+        || !rows_added.is_empty()
+        || !rows_removed.is_empty();
+    json!({
+        "scalars": scalars,
+        "class_deltas": class_deltas,
+        "rows_added": rows_added,
+        "rows_removed": rows_removed,
+        "changed": changed,
+    })
+}
+
+fn payload_diff(old_path: &Path, new_path: &Path) -> Result<Value, String> {
+    let old = load_ledger_last(old_path)?;
+    let new = load_ledger_last(new_path)?;
+    let mut cmds: Vec<Value> = Vec::new();
+    let mut only_in_old: Vec<String> = Vec::new();
+    let mut only_in_new: Vec<String> = Vec::new();
+    let mut changed_count = 0usize;
+    for (cmd, old_payload) in &old {
+        match new.get(cmd) {
+            Some(new_payload) => {
+                let cmp = compare_payloads(old_payload, new_payload);
+                if cmp["changed"].as_bool().unwrap_or(false) {
+                    changed_count += 1;
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("cmd".to_string(), json!(cmd));
+                if let Value::Object(m) = cmp {
+                    for (k, v) in m {
+                        obj.insert(k, v);
+                    }
+                }
+                cmds.push(Value::Object(obj));
+            }
+            None => only_in_old.push(cmd.clone()),
+        }
+    }
+    for cmd in new.keys() {
+        if !old.contains_key(cmd) {
+            only_in_new.push(cmd.clone());
+        }
+    }
+    let identical = changed_count == 0 && only_in_old.is_empty() && only_in_new.is_empty();
+    Ok(json!({
+        "cmd": "diff",
+        "old_file": old_path.display().to_string(),
+        "new_file": new_path.display().to_string(),
+        "compared": old.len(),
+        "changed_cmds": changed_count,
+        "only_in_old": only_in_old,
+        "only_in_new": only_in_new,
+        "identical": identical,
+        "cmds": cmds,
+    }))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -2150,6 +2437,7 @@ fn main() {
     let mut kill_pid: Option<i32> = None;
     let mut positional_pid: Option<i32> = None;
     let mut scenario: Option<String> = None;
+    let mut positional_paths: Vec<String> = Vec::new();
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -2208,6 +2496,8 @@ fn main() {
                     }
                 } else if cmd == "kill-lab" {
                     scenario = Some(other.to_string());
+                } else if cmd == "diff" {
+                    positional_paths.push(other.to_string());
                 } else {
                     eprintln!("unknown argument {other:?}");
                     std::process::exit(2);
@@ -2234,6 +2524,10 @@ fn main() {
         "daemon" => payload_daemon(&work_dir, wait_ms, sample_ms),
         "watch" => payload_watch(&work_dir, wait_ms, sample_ms),
         "sim" => payload_sim(&work_dir, wait_ms),
+        "diff" => match (positional_paths.first(), positional_paths.get(1)) {
+            (Some(a), Some(b)) => payload_diff(Path::new(a), Path::new(b)),
+            _ => Err("diff requires <old.jsonl> <new.jsonl>".to_string()),
+        },
         "kill-lab" => payload_kill_lab(
             &work_dir,
             scenario.as_deref(),

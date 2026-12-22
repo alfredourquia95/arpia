@@ -8,7 +8,58 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): FASE 2 HECHA (watch + sim + seam `DaemonSpawn`) — 3 commits locales pendientes de push; P1.4.1 sigue abierto hasta la confirmación en tablet
+## Estado actual (2026-12-22): FASE 3 HECHA (`diff` de ledger + smoke versionado 8/8) — commit local pendiente de push; P1.4.1 sigue abierto hasta la confirmación en tablet
+
+### Fase 3 (2026-12-22): `diff` entre corridas del ledger + `scripts/smoke/` versionado
+
+Cierra el trío de tooling aprobado (kill-lab → watch/sim → smoke/diff).
+Objetivo: iterar el núcleo con **resultados medibles y comparables** sin
+la tablet — correr lo mismo antes/después y leer la diferencia.
+
+**`arpia-inspect diff <old.jsonl> <new.jsonl>`** — compara el último
+registro por `cmd` entre dos ledger:
+
+- Escalares de primer nivel que cambiaron (numéricos con tolerancia
+  relativa — los % de CPU son floats; bools y strings exactos).
+- ΣRSS por clase (`by_class`) en MiB con delta.
+- Altas/bajas de filas por **nombre** (multiset): los pids y el cpu%
+  cambian entre corridas por diseño — son ruido excluido; el nombre es
+  la señal estable. (Verificado: dos `sim` seguidos en ventana estable →
+  `identical=true` aunque cambien pids/cpu%.)
+- `only_in_old` / `only_in_new` para cmds que existen en un solo ledger;
+  `identical` global. `--json` para consumo máquina.
+
+**`scripts/smoke/`** — suite versionada (la "salida esperada" queda en
+git, regla no-tests):
+
+- `scenarios.sh`: 8 escenarios con patrones ERE **medidos** de la salida
+  real (procs, mem, tree, daemon, sim, watch, kill-lab-plain, diff-self).
+- `run.sh`: runner acotado (timeout por escenario), `--jsonl ARCHIVO`
+  para ledger de la serie (`{ts_ms, cmd:"smoke", payload:{scenario, pass,
+  duration_s, missing_patterns}}`), guard de escenario desconocido, y
+  `SMOKE_SCENARIOS` para testear el propio runner. No es parte de
+  `validate-fast.sh` (toca al agente real y mata procesos).
+
+**Métricas reales:**
+
+- Suite final: **8/8 pasan en ~10 s** → `metrics/fase3-smoke-20261222.jsonl`
+  (8 registros; daemon 2 s, sim 3 s, watch 2 s, kill-lab-plain <1 s).
+- `diff` probado en tres formas: self-diff → `identical=true`; cruzado
+  (P1.4.1-daemon vs P1.4.2-fase2) → `only in old: daemon / only in new:
+  sim watch`; ledger alterado a propósito → `count Δ +1`,
+  `total_rss_kb Δ +2048`, `class daemon +0.5 MiB`, `rows -ante x2 -bash x5`.
+- Counterexamples del runner (prueba de que detecta regresiones):
+  escenario desconocido → **rc=2** con lista de disponibles; patrón roto →
+  **rc=1** con el patrón faltante. El test del guard destapó un bug real
+  (el guard corría antes del parsing de argumentos — corregido).
+- Gate: `validate-fast` verde; clippy catchó un `needless_borrow` en el
+  dedup de keys del diff (corregido). El bin tiene 0 warnings.
+
+**Sigue abierto (igual que antes):** P1.4.1 — la confirmación en tablet
+(experimento espejo: app abierta mientras corre `sim`/`watch` aquí, mismo
+dispositivo) y el escenario `uproot` de kill-lab donde uProot sí executa.
+Siguientes de PLAN §12: P1.4.3 telemetría de memoria del guest, P1.4.4
+kill endurecido.
 
 ### Fase 2 (2026-12-22): `watch` + `sim` + seam de transporte — verificada tras reinicio de jcode
 
