@@ -8,7 +8,54 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a–d — aceptación de tablet en curso: síntoma "bash de la sesión de terminal no cierra" diagnosticado (es el init del guest, pid 1; ahora muestra `–`) y 170 MB en análisis (falta dato de la fila `· app`). Smoke 10/10
+## Estado actual (2026-12-22): P1.4.4a–e — 4d (el init del guest, pid 1, ya no ofrece ✕) + 4e (instrumentación `last_kill` en la UI + evaluación de revisión externa) listos, 4 commits locales sin pushear; sigue el APK nuevo para re-aceptar en tablet
+
+### P1.4.4e — instrumentación `last_kill` + evaluación de revisión externa (+1)
+
+Revisión externa (traída por el socio, vía DeepSeek) propuso tres
+hipótesis sobre "el bash no cierra". Evaluación contra el código real:
+
+- **H1 (uProot intercepta `kill(2)` / el `/proc` virtualizado miente):**
+  no refutable headless — el agente corre dentro de uProot en tablet y
+  esta VM no puede anidar proot (`kill-lab uproot` es solo tablet). Pero
+  es **comprobable** con la instrumentación nueva: ack `killed` + fila
+  que queda → `/proc` virtualizado; `alive` → la señal no llegó; "sin
+  permiso" → EPERM/credenciales. Se adoptó su sugerencia de ingeniería #1.
+- **H2 (desajuste i32/u32 en el botón de dos toques → el kill nunca
+  dispara):** **REFUTADO con el código** — `confirm` es
+  `Signal<Option<u32>>` y `pid_of()` devuelve `Option<u32>` (el `pid`
+  de `ProcessRow` es `u32`); un desajuste ni compilaría (Rust rechaza
+  `Option<i32> == Option<u32>`). Y hay evidencia previa de tablet:
+  "cuando toqué la segunda vez no desapareció" prueba que el segundo
+  toque SÍ mandaba el kill (lo absorbía el zombie). Se rechaza además
+  el botón de un toque: aumenta kills accidentales y la premisa es falsa.
+- **H3 (EPERM por credenciales virtualizadas):** plausible solo en
+  tablet; el ack ya mapea EPERM → "sin permiso para señalar ese
+  proceso" y ahora además se ve en `last_kill`. Su prueba (matar un
+  proceso lanzado desde la misma sesión) vale como experimento de tablet.
+- **SIGKILL directo (#2):** rechazado — el agente ya escala
+  SIGTERM→SIGKILL con verificación en `/proc` (4a); saltearlo pierde la
+  medición de estado, que es justo el dato que falta.
+- **Kill desde el host / mecanismo nativo de uProot (#3):** alternativa
+  de diseño válida (candidata P1.4.x) si la instrumentación demuestra
+  que uProot rompe la entrega o miente el `/proc`. Pendiente de dato.
+- **Test de integración dentro del guest (#5):** ya existe —
+  `kill-lab uproot` (agente real dentro de uProot): no anidable en esta
+  VM, solo tablet.
+
+Cambio (se adoptó la sugerencia #1):
+
+- **`ProcessTable.last_kill`:** todo resultado de kill (éxito y
+  fracaso) escribe una línea legible `"kill {pid}: {state|error} en
+  {ms} ms"`; la UI la pinta monospace atenuada bajo el contador y
+  persiste hasta el próximo kill. Diagnóstico de tablet sin logs: el
+  estado del ack se ve en un segundo.
+- **`feed-kill`** verifica la instrumentación: `last_kill` contiene
+  `kill {zom_pid}` y `zombie` (`kill_status_ok` entra en `ok` y el
+  veredicto).
+- Mediciones: `feed-kill [OK] … last_kill="kill 4492: zombie en 1 ms"`;
+  smoke **10/10** (`metrics/P1.4.4e-20261222.jsonl`); fmt, build,
+  validate-fast ✓.
 
 ### P1.4.4d — aceptación de tablet: el bash de la sesión no cierra + diagnóstico de los 170 MB (+1)
 
