@@ -8,7 +8,58 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a+4b VERIFICADOS headless (kill verificado en agente; feed/UI tratan `Z` como muerto con feedback inmediato) — smoke 10/10; sigue 4c y después 1 APK
+## Estado actual (2026-12-22): P1.4.4a+4b+4c VERIFICADOS headless (kill verificado; zombie = muerto con feedback inmediato; clasificación RowKind + fila propia de Arpía con RSS real, infra no closable) — smoke 10/10; sigue UN APK de aceptación
+
+### P1.4.4c — clasificación: fila propia de Arpía + infra no closable (+1)
+
+Síntomas de tablet que ataca este incremento:
+
+- "no hay un proceso que diga arpía cuánto RAM consume": el agente corre
+  dentro del guest y no necesariamente ve el proceso Android de la app.
+- "aparecen tres libuproot.so y tampoco cierran": son los supervisores
+  uProot — infra de la sesión, matarlos la tumba; antes se ofrecía un ✕
+  que no debía ofrecerse.
+
+Cambios:
+
+- **`engine/src/services/proc_feed.rs`:** `RowKind` (`app`/`daemon`/
+  `uproot`/`guest`) clasificado por `comm` — mismo vocabulario que el
+  `classify` de `arpia-inspect`. `ProcessRow.kind` + `ProcessRow::
+  closable()` (solo `Guest` vivos: zombie no se puede matar, y App/
+  Daemon/Uproot sacarían la app, tumbarían el feed o la sesión).
+  **Fila propia inyectada:** `self_row()` lee `VmRSS` de
+  `/proc/self/status` (siempre legible para el propio proceso) con pid
+  centinela 0 (el glob de `/proc` nunca lo emite → keys únicas) y nombre
+  `current_exe` con fallback `"arpia"`; `upsert_self_row` la inserta o
+  refresca en cada snapshot/delta (RSS fresco, lectura barata). Sin
+  cambios de protocolo — clasificación 100 % engine-side, retropatible.
+- **`src/processes.rs`:** pid 0 se pinta `–`; la fila App lleva sufijo
+  `· app`; Daemon/Uproot/muertos con nombre atenuado; `close_button` usa
+  `closable()` como regla única (glifo, color y handler) — `–` y no-op
+  para zombie, infra y la propia app.
+- **`arpia-inspect`:** el ledger de `sim` agrega `kind`/`closable` por
+  fila y el impresor columna KIND; `feed-kill` verifica además la fila
+  propia (`kind=app`, RSS real > 0, `closable=false`) y suma `self_ok`
+  al veredicto.
+- **Smoke: 10/10**, ledger `metrics/P1.4.4c-20261222.jsonl`.
+
+Mediciones headless:
+
+- `sim`: 16 filas — pid 0 `kind=app` con RSS real 8.0 MiB (nombre
+  `.l2s.arpia_insp…`: el exe de esta VM es el wrapper de jcode; en
+  tablet será el exe de la app o el fallback `"arpia"` — la
+  identificación la garantiza el sufijo `· app`); `libproot.so` 1831/
+  1885 → `uproot`; `arpia-agent` → `daemon`; el resto `guest`.
+- `feed-kill [OK]`: `self_ok=true` (`kind=app rss_kb=8572
+  closable=false`), `live_removed_ms=240`, zombie `Z`/`is_dead` ✓.
+- Divergencia documentada: la propia fila del tool (`arpia-inspect`, pid
+  real visible desde el agente) queda `guest` para el engine (su
+  `classify` la llama `tool`) — irrelevante en la app, donde ese
+  proceso no existe.
+- Puertas: fmt ✓, build workspace ✓, validate-fast ✓, smoke 10/10 ✓.
+- No medible headless: el render NSH (sufijo, atenuado, `–`) y qué
+  devuelve `current_exe` en el proceso Android — aceptación final en
+  tablet.
 
 ### P1.4.4b — feed/UI: zombie = muerto + la fila se resuelve con el ack (+1)
 
@@ -54,9 +105,10 @@ Mediciones headless:
   consecuencia determinista de `is_dead()`; la tablet es aceptación final.
 - Puertas: fmt ✓, build workspace ✓, validate-fast ✓, smoke 10/10 ✓.
 
-Sigue: **4c** (clasificación: etiqueta "arpia (app)" + su RSS real en el
-pid propio; supervisores uProot `libproot.so` = infra, ✕ deshabilitado —
-el tool ya trae `classify` para `sim`, reutilizable) → después UN APK.
+Sigue: **4c — HECHO** (sección arriba: `RowKind` + fila propia con RSS
+real + infra no closable) → ahora UN APK de aceptación: los tres
+síntomas originales (bash de 4 MB cierra y el contador baja; ✕ no oferta
+en `libuproot.so`; fila "arpía" con su RAM) se verifican en tablet.
 
 ### P1.4.4a — kill verificado en el agente + puerta de regresión (+1)
 
