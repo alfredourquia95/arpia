@@ -164,13 +164,17 @@ impl ProcessRow {
         self.state == "Z"
     }
 
-    /// Whether the panel should offer a ✕ for this row (P1.4.4c): solo
-    /// las filas [`RowKind::Guest`] vivas. Los zombies no se pueden
-    /// matar (solo el padre los reapienta), y App/Daemon/Uproot
-    /// sacarían la app, tumbarían el feed o la sesión.
+    /// Whether the panel should offer a ✕ for this row: solo las
+    /// filas [`RowKind::Guest`] vivas que no sean el init del guest
+    /// (pid 1). Los zombies no se pueden matar (solo el padre los
+    /// reapienta); App/Daemon/Uproot sacarían la app, tumbarían el
+    /// feed o la sesión; y el agente rechaza matar el init del guest
+    /// — P1.4.4d: en tablet la "sesión de terminal" (el bash que no
+    /// cerraba) es ese init, y ofrecerle ✕ era un control que siempre
+    /// falla con "no se puede matar el init del guest (pid 1)".
     #[must_use]
     pub fn closable(&self) -> bool {
-        !self.is_dead() && self.kind == RowKind::Guest
+        !self.is_dead() && self.pid != 1 && self.kind == RowKind::Guest
     }
 }
 

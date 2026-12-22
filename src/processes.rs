@@ -12,7 +12,8 @@
 //! every signal; only its parent can reap it. v1.4 (P1.4.4c) labels
 //! rows by kind: Arpía's own process always shows (`… · app`, real RSS
 //! injected by the feed with pid 0), daemon/uproot infra rows are dimmed
-//! and drop the ✕ — only guest rows are closable.
+//! and drop the ✕ — only live guest rows that are not the guest init
+//! (pid 1) are closable.
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -301,12 +302,14 @@ pub fn processes_panel() -> impl IntoElement {
 /// refuses init and itself, and lost races (the process died first)
 /// surface on the feed's error line.
 ///
-/// Zombie rows (state `Z`, P1.4.4b) and non-guest rows — Arpía itself
-/// (`app`), the agent (`daemon`), uProot supervisors (`uproot`) (P1.4.4c)
-/// — show `–` and do nothing: a zombie ignores every signal (only its
-/// parent reaps it) and killing infra would drop the app, the feed or
-/// the session. [`ProcessRow::closable`] is the single rule shared by
-/// glyph, color and handler.
+/// Zombie rows (state `Z`, P1.4.4b), non-guest rows — Arpía itself
+/// (`app`), the agent (`daemon`), uProot supervisors (`uproot`)
+/// (P1.4.4c) — and the guest init (pid 1, P1.4.4d: el agente rechaza
+/// matarlo, la "sesión de terminal") show `–` and do nothing: a zombie
+/// ignores every signal (only its parent reaps it) and killing infra or
+/// init would drop the app, the feed, or the session.
+/// [`ProcessRow::closable`] is the single rule shared by glyph, color
+/// and handler.
 ///
 /// ONE stable button, never a `when/otherwise` pair: the two-branch
 /// version rebuilt the element on every arm and the second tap did not
