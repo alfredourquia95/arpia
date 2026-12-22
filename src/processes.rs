@@ -9,7 +9,10 @@
 //! two-branch `when/otherwise` rebuild dropped the second tap. v1.3
 //! (P1.4.4b) treats zombie rows (state `Z`) as dead: out of the active
 //! count, name dimmed, and the ✕ replaced by `–` — a zombie ignores
-//! every signal; only its parent can reap it.
+//! every signal; only its parent can reap it. v1.4 (P1.4.4c) labels
+//! rows by kind: Arpía's own process always shows (`… · app`, real RSS
+//! injected by the feed with pid 0), daemon/uproot infra rows are dimmed
+//! and drop the ✕ — only guest rows are closable.
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -19,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arpia_engine::services::env::work_dir;
-use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow};
+use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow, RowKind};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
@@ -179,8 +182,19 @@ pub fn processes_panel() -> impl IntoElement {
                         .h(px(36.0))
                         .child(
                             text(move || {
-                                row.with(|r| r.as_ref().map(|r| r.pid.to_string()))
-                                    .unwrap_or_default()
+                                row.with(|r| {
+                                    r.as_ref().map(|r| {
+                                        // pid 0 = fila propia inyectada
+                                        // por el feed (P1.4.4c): no es un
+                                        // pid de /proc, se marca con `–`.
+                                        if r.pid == 0 {
+                                            "–".to_owned()
+                                        } else {
+                                            r.pid.to_string()
+                                        }
+                                    })
+                                })
+                                .unwrap_or_default()
                             })
                             .w(px(64.0))
                             .text_size(px(13.0))
@@ -189,15 +203,35 @@ pub fn processes_panel() -> impl IntoElement {
                         )
                         .child(
                             text(move || {
-                                row.with(|r| r.as_ref().map(|r| r.name.clone()))
-                                    .unwrap_or_default()
+                                row.with(|r| {
+                                    r.as_ref().map(|r| {
+                                        // P1.4.4c: la propia Arpía se
+                                        // etiqueta "· app" para
+                                        // identificarse de un vistazo
+                                        // (pedido del usuario: "un
+                                        // proceso que diga arpia").
+                                        if r.kind == RowKind::App {
+                                            format!("{} · app", r.name)
+                                        } else {
+                                            r.name.clone()
+                                        }
+                                    })
+                                })
+                                .unwrap_or_default()
                             })
                             .flex_1()
                             .text_size(px(13.0))
-                            // Zombie = muerto (P1.4.4b): nombre atenuado
-                            // para distinguirlo de los vivos a un vistazo.
+                            // Muerto (Z) o infra (daemon/uproot): nombre
+                            // atenuado. La app y los guests: normal.
                             .text_color(move || {
-                                if row.with(|r| r.as_ref().is_some_and(ProcessRow::is_dead)) {
+                                let muted = row.with(|r| {
+                                    r.as_ref().is_some_and(|r| {
+                                        r.is_dead()
+                                            || r.kind == RowKind::Daemon
+                                            || r.kind == RowKind::Uproot
+                                    })
+                                });
+                                if muted {
                                     theme().muted_foreground
                                 } else {
                                     theme().foreground
@@ -267,10 +301,12 @@ pub fn processes_panel() -> impl IntoElement {
 /// refuses init and itself, and lost races (the process died first)
 /// surface on the feed's error line.
 ///
-/// Zombie rows (state `Z`, P1.4.4b) show `–` and do nothing: a zombie
-/// ignores every signal — only its parent can reap it, so offering a
-/// ✕ there is a control that cannot work (the old "bash que no muere"
-/// symptom).
+/// Zombie rows (state `Z`, P1.4.4b) and non-guest rows — Arpía itself
+/// (`app`), the agent (`daemon`), uProot supervisors (`uproot`) (P1.4.4c)
+/// — show `–` and do nothing: a zombie ignores every signal (only its
+/// parent reaps it) and killing infra would drop the app, the feed or
+/// the session. [`ProcessRow::closable`] is the single rule shared by
+/// glyph, color and handler.
 ///
 /// ONE stable button, never a `when/otherwise` pair: the two-branch
 /// version rebuilt the element on every arm and the second tap did not
@@ -283,9 +319,9 @@ fn close_button(
     confirm: Signal<Option<u32>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
-    let dead = move || row.with(|r| r.as_ref().is_some_and(ProcessRow::is_dead));
+    let closable = move || row.with(|r| r.as_ref().is_some_and(ProcessRow::closable));
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
-    let armed = move || !dead() && pid_of().is_some_and(|pid| confirm.get() == Some(pid));
+    let armed = move || closable() && pid_of().is_some_and(|pid| confirm.get() == Some(pid));
     button()
         .h(px(28.0))
         .w(px(32.0))
@@ -301,10 +337,10 @@ fn close_button(
             // Clone por press: el handler es Fn, el Arc se clona dentro.
             let feed = Arc::clone(&feed);
             move || {
-                // El botón ya muestra `–` en zombies; el guard es la
-                // verdad double-check (la fila puede volverse `Z` entre
-                // el arm y el segundo tap).
-                if dead() {
+                // Zombie, infra o la propia app: el botón ya muestra
+                // `–`; el guard es la verdad double-check (la fila
+                // puede cambiar entre el arm y el segundo tap).
+                if !closable() {
                     return;
                 }
                 let Some(pid) = pid_of() else { return };
@@ -318,7 +354,7 @@ fn close_button(
         })
         .child(
             text(move || {
-                if dead() {
+                if !closable() {
                     "–"
                 } else if armed() {
                     "?"

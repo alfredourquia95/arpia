@@ -25,6 +25,14 @@
 //! Degradation: connection problems surface as `error` on the table (the
 //! last known rows stay visible) so the panel keeps showing data while
 //! the feed repairs itself.
+//!
+//! P1.4.4c: cada fila lleva un [`RowKind`] (`app`/`daemon`/`uproot`/
+//! `guest`) clasificado por su `comm` — el mismo vocabulario que el
+//! `classify` de `arpia-inspect` — y la mesa incluye la fila propia de
+//! Arpía (pid centinela 0, [`RowKind::App`]) con su RSS real leído de
+//! `/proc/self/status`: el proceso que corre el feed (la app en tablet,
+//! la herramienta en `sim`), para que se vea cuánto consume Arpía misma.
+//! Solo las filas [`RowKind::Guest`] son closable ([`ProcessRow::closable`]).
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -59,12 +67,68 @@ const BACKOFF_CAP: Duration = Duration::from_secs(30);
 /// a slow retry is enough — no error storm at startup.
 const PREREQ_RETRY: Duration = Duration::from_secs(5);
 
+/// Qué representa una fila para el panel (P1.4.4c). Clasificación pura
+/// por `comm` (mismo vocabulario que el `classify` de `arpia-inspect`,
+/// salvo `tool`: el proceso propio se inyecta como [`RowKind::App`]).
+/// Determinista: el mismo nombre siempre da el mismo kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// Arpía misma (la app, o el proceso que corre el feed): fila
+    /// propia con pid centinela 0 y RSS real. Matarla sale la app.
+    App,
+    /// El `arpia-agent` del guest: matarlo tumba el feed.
+    Daemon,
+    /// Supervisores uProot (`libuproot.so`/`libproot.so`): matarlos
+    /// tumba la sesión y el feed la reespaune — infra, no objetivo.
+    Uproot,
+    /// Todo lo demás del guest: las únicas filas closables.
+    Guest,
+}
+
+impl RowKind {
+    /// Etiqueta estable para el ledger (`sim`/`diff`) y la UI.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Daemon => "daemon",
+            Self::Uproot => "uproot",
+            Self::Guest => "guest",
+        }
+    }
+}
+
+/// Clasificación por nombre de kernel (`comm`, 15 chars): `arpia-agent`
+/// → daemon; `libuproot.so`/`libproot.so`/cualquier nombre con
+/// `uproot`/`libproot` → uproot; nombre de paquete
+/// (`com.alfredourq…`) o `arpia` → app; el resto → guest.
+fn kind_of(name: &str) -> RowKind {
+    let n = name.to_lowercase();
+    if n == "arpia-agent" {
+        RowKind::Daemon
+    } else if n == "libuproot.so"
+        || n == "libproot.so"
+        || n.contains("uproot")
+        || n.contains("libproot")
+    {
+        RowKind::Uproot
+    } else if n.starts_with("com.alfredourq") || n == "arpia" {
+        RowKind::App
+    } else {
+        RowKind::Guest
+    }
+}
+
 /// One guest process row as the panel shows it (PLAN.md §11.6: PID,
 /// name, CPU %, memory, state — kill comes later).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessRow {
-    /// The `/proc` directory number.
+    /// The `/proc` directory number. La fila propia de Arpía lleva el
+    /// centinela 0 (el glob de `/proc` nunca emite un pid 0, así que
+    /// las keys de la lista siguen siendo únicas).
     pub pid: u32,
+    /// Qué representa la fila para el panel (P1.4.4c).
+    pub kind: RowKind,
     /// Program name (`comm`, 15-char kernel limit).
     pub name: String,
     /// Kernel state letter (`R`, `S`, `D`, `Z`, `T`, …).
@@ -80,6 +144,7 @@ impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
     fn from(info: arpia_core::agent::ProcessInfo) -> Self {
         Self {
             pid: u32::try_from(info.pid).unwrap_or(u32::MAX),
+            kind: kind_of(&info.name),
             name: info.name,
             state: info.state.to_string(),
             cpu_pct: info.cpu_pct,
@@ -97,6 +162,15 @@ impl ProcessRow {
     #[must_use]
     pub fn is_dead(&self) -> bool {
         self.state == "Z"
+    }
+
+    /// Whether the panel should offer a ✕ for this row (P1.4.4c): solo
+    /// las filas [`RowKind::Guest`] vivas. Los zombies no se pueden
+    /// matar (solo el padre los reapienta), y App/Daemon/Uproot
+    /// sacarían la app, tumbarían el feed o la sesión.
+    #[must_use]
+    pub fn closable(&self) -> bool {
+        !self.is_dead() && self.kind == RowKind::Guest
     }
 }
 
@@ -304,7 +378,8 @@ fn drain(
                 processes,
                 ..
             })) => {
-                let rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
+                let mut rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
+                upsert_self_row(&mut rows);
                 apply(table, |t| {
                     t.rows = sort_by_pid(rows);
                     t.loaded = true;
@@ -410,6 +485,48 @@ fn mark_row_dead(table: &Arc<Mutex<ProcessTable>>, pid: i32) {
     });
 }
 
+/// La fila propia de Arpía (P1.4.4c): el proceso que corre el feed (la
+/// app en tablet, la herramienta en `sim`) aparece siempre con su RSS
+/// real leído de `/proc/self/status` (`VmRSS`, siempre legible para el
+/// propio proceso) y el pid centinela 0. Sin esto el usuario no puede
+/// ver cuánto consume Arpía misma — la queja que motivó 4c, porque el
+/// agente dentro del guest no necesariamente ve el proceso Android.
+fn self_row() -> Option<ProcessRow> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss_kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "arpia".to_owned());
+    Some(ProcessRow {
+        pid: 0,
+        kind: RowKind::App,
+        name,
+        state: String::new(),
+        cpu_pct: None,
+        mem_rss_kb: Some(rss_kb),
+    })
+}
+
+/// Inserta o refresca la fila propia en cada reconstrucción de la mesa:
+/// si ya está (pid 0) se reemplaza con el RSS más fresco; si no, se
+/// inserta. La lectura de `/proc/self/status` es un solo fichero por
+/// reconstrucción (500 ms) — barato.
+fn upsert_self_row(rows: &mut Vec<ProcessRow>) {
+    let Some(row) = self_row() else { return };
+    match rows.iter_mut().position(|r| r.pid == 0) {
+        Some(at) => rows[at] = row,
+        None => rows.push(row),
+    }
+}
+
 /// Applies a `proc/delta` to the table: upserts replace by pid (new pids
 /// append), removals drop, then the table re-sorts.
 fn apply_delta(table: &mut ProcessTable, upserts: Vec<ProcessRow>, removals: &[i32]) {
@@ -428,6 +545,7 @@ fn apply_delta(table: &mut ProcessTable, upserts: Vec<ProcessRow>, removals: &[i
             .rows
             .retain(|row| !removals.contains(&i32::try_from(row.pid).unwrap_or(i32::MAX)));
     }
+    upsert_self_row(&mut table.rows);
     sort_by_pid_in_place(&mut table.rows);
 }
 

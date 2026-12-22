@@ -969,12 +969,12 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                 out.push_str(&format!("ERROR: {err}\n"));
             }
             out.push_str(&format!(
-                "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7}\n",
-                "PID", "NAME", "ST", "CPU%", "RSS_MiB", "CLASS"
+                "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7} {:<6}\n",
+                "PID", "NAME", "ST", "CPU%", "RSS_MiB", "CLASS", "KIND"
             ));
             for p in payload["rows"].as_array().into_iter().flatten().take(20) {
                 out.push_str(&format!(
-                    "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7}\n",
+                    "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7} {:<6}\n",
                     p["pid"],
                     truncate(p["name"].as_str().unwrap_or("?"), 16),
                     p["state"],
@@ -987,6 +987,7 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                         .map(|k| format!("{:.1}", k as f64 / 1024.0))
                         .unwrap_or_else(|| "-".into()),
                     p["class"].as_str().unwrap_or("?"),
+                    p["kind"].as_str().unwrap_or("?"),
                 ));
             }
         }
@@ -1012,6 +1013,16 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                     .unwrap_or_else(|| "-".into()),
                 payload["zombie_state"].as_str().unwrap_or("-"),
                 payload["zombie_is_dead"],
+            ));
+            out.push_str(&format!(
+                "    propia: name={} kind={} rss_kb={} closable={}\n",
+                payload["self_name"].as_str().unwrap_or("-"),
+                payload["self_kind"].as_str().unwrap_or("-"),
+                payload["self_rss_kb"]
+                    .as_u64()
+                    .map(|k| k.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                payload["self_closable"],
             ));
         }
         "diff" => {
@@ -2243,6 +2254,8 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
         .map(|r| {
             json!({
                 "pid": r.pid,
+                "kind": r.kind.as_str(),
+                "closable": r.closable(),
                 "name": r.name,
                 "state": r.state,
                 "cpu_pct": r.cpu_pct,
@@ -2356,20 +2369,35 @@ fn payload_feed_kill(work: &Path, wait_ms: u64) -> Result<Value, String> {
     let _ = sleeper.wait();
     let _ = zombie_child.wait();
 
+    // P1.4.4c: la fila propia de Arpía — pid 0 inyectado por el feed con
+    // su RSS real de `/proc/self/status` — debe existir, clasificarse
+    // `app` y NO ser closable (matarla sacaría la app/herramienta).
+    let final_table = feed.table();
+    let self_row = final_table.rows.iter().find(|r| r.pid == 0);
+    let self_name = self_row.map(|r| r.name.clone()).unwrap_or_default();
+    let self_kind = self_row
+        .map(|r| r.kind.as_str().to_string())
+        .unwrap_or_default();
+    let self_rss_kb = self_row.and_then(|r| r.mem_rss_kb).unwrap_or(0);
+    let self_closable = self_row.is_some_and(|r| r.closable());
+    let self_ok = self_row.is_some() && self_kind == "app" && self_rss_kb > 0 && !self_closable;
+
     let ok = saw_live
         && saw_zombie
         && live_removed_ms.is_some()
         && zombie_is_dead
         && active_excludes_zombie
-        && table_error.is_empty();
+        && table_error.is_empty()
+        && self_ok;
     let verdict = if ok {
         format!(
-            "OK: la fila viva se removió tras feed.kill (gone → remove_row) en {} ms; el zombie cuenta como muerto (Z, is_dead, excluido del contador activo); la mesa quedó sin errores",
-            live_removed_ms.unwrap_or(0)
+            "OK: la fila viva se removió tras feed.kill (gone → remove_row) en {} ms; el zombie cuenta como muerto (Z, is_dead, excluido del contador activo); la fila propia (pid 0, kind=app, RSS real {} kB) no es closable; la mesa quedó sin errores",
+            live_removed_ms.unwrap_or(0),
+            self_rss_kb
         )
     } else {
         format!(
-            "FALLO: saw_live={saw_live} saw_zombie={saw_zombie} live_removed_ms={} zombie_state={zombie_state} is_dead={zombie_is_dead} excluido={active_excludes_zombie} error={table_error}",
+            "FALLO: saw_live={saw_live} saw_zombie={saw_zombie} live_removed_ms={} zombie_state={zombie_state} is_dead={zombie_is_dead} excluido={active_excludes_zombie} self_ok={self_ok} (kind={self_kind} rss_kb={self_rss_kb} closable={self_closable}) error={table_error}",
             live_removed_ms
                 .map(|ms| ms.to_string())
                 .unwrap_or_else(|| "-".into()),
@@ -2387,6 +2415,11 @@ fn payload_feed_kill(work: &Path, wait_ms: u64) -> Result<Value, String> {
         "zombie_state": zombie_state,
         "zombie_is_dead": zombie_is_dead,
         "active_excludes_zombie": active_excludes_zombie,
+        "self_name": self_name,
+        "self_kind": self_kind,
+        "self_rss_kb": self_rss_kb,
+        "self_closable": self_closable,
+        "self_ok": self_ok,
         "error": table_error,
     }))
 }
