@@ -29,6 +29,7 @@
 //! app), `other`. On the tablet, verify with real data before trusting labels.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
@@ -61,6 +62,12 @@ commands:
                    plain | zombie | uproot (static target under uProot
                    supervision). Records signal delivery, death/zombie
                    states and cleanup; no name = runs all three
+  watch            live streaming mirror: daemon deltas applied to a table
+                   rendered at ~2 Hz (TTY only) — the same frames the
+                   tablet UI consumes; counters + per-class RSS totals
+  sim              the app's REAL Procesos service (ProcFeed) over the
+                   host-direct transport: the exact rows/counters the
+                   tablet panel shows, headless and bounded
 
 flags:
   --json           machine-readable output
@@ -920,9 +927,74 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                 }
             }
         }
+        "watch" => {
+            out.push_str(&format!(
+                "WATCH host-direct: {} procs · ΣRSS {:.1} MiB · {} delta frames (+{}/-{}) · window {}ms\n",
+                payload["final_count"].as_u64().unwrap_or(0),
+                payload["total_rss_kb"].as_u64().unwrap_or(0) as f64 / 1024.0,
+                payload["delta_frames"].as_u64().unwrap_or(0),
+                payload["upsert_events"].as_u64().unwrap_or(0),
+                payload["removal_events"].as_u64().unwrap_or(0),
+                payload["window_ms"].as_u64().unwrap_or(0),
+            ));
+            push_class_line(&mut out, payload);
+            if payload["window_error"].as_str().is_some() {
+                out.push_str(&format!("ERROR: {}\n", payload["window_error"]));
+            }
+        }
+        "sim" => {
+            out.push_str(&format!(
+                "SIM ProcFeed+host-direct: {} rows · ΣRSS {:.1} MiB · loaded={} · version={} · {} table changes\n",
+                payload["count"].as_u64().unwrap_or(0),
+                payload["total_rss_kb"].as_u64().unwrap_or(0) as f64 / 1024.0,
+                payload["loaded"],
+                payload["table_version"],
+                payload["table_changes"].as_u64().unwrap_or(0),
+            ));
+            push_class_line(&mut out, payload);
+            let err = payload["error"].as_str().unwrap_or("");
+            if !err.is_empty() {
+                out.push_str(&format!("ERROR: {err}\n"));
+            }
+            out.push_str(&format!(
+                "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7}\n",
+                "PID", "NAME", "ST", "CPU%", "RSS_MiB", "CLASS"
+            ));
+            for p in payload["rows"].as_array().into_iter().flatten().take(20) {
+                out.push_str(&format!(
+                    "{:<7} {:<16} {:<3} {:>6} {:>8} {:<7}\n",
+                    p["pid"],
+                    truncate(p["name"].as_str().unwrap_or("?"), 16),
+                    p["state"],
+                    p["cpu_pct"]
+                        .as_f64()
+                        .map(|c| format!("{c:.1}"))
+                        .unwrap_or_else(|| "-".into()),
+                    p["rss_kb"]
+                        .as_u64()
+                        .map(|k| format!("{:.1}", k as f64 / 1024.0))
+                        .unwrap_or_else(|| "-".into()),
+                    p["class"].as_str().unwrap_or("?"),
+                ));
+            }
+        }
         _ => {}
     }
     out
+}
+
+/// La línea `classes: …` (ΣRSS por clase, ordenado desc) que comparten
+/// `watch` y `sim` — la atribución P1.4.2 sobre las filas que ve la app.
+fn push_class_line(out: &mut String, payload: &Value) {
+    if let Some(obj) = payload["by_class"].as_object() {
+        let mut classes: Vec<(&String, &Value)> = obj.iter().collect();
+        classes.sort_by_key(|(_, v)| std::cmp::Reverse(v.as_u64().unwrap_or(0)));
+        let parts: Vec<String> = classes
+            .iter()
+            .map(|(c, v)| format!("{c}: {:.1} MiB", v.as_u64().unwrap_or(0) as f64 / 1024.0))
+            .collect();
+        out.push_str(&format!("classes: {}\n", parts.join("  ")));
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1741,6 +1813,327 @@ fn payload_kill_lab(
 // CLI
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Fase 2 (P1.4.2): watch — espejo vivo a nivel de protocolo (los mismos
+// deltas que consume la UI) y sim — el servicio REAL de la app (ProcFeed)
+// sobre el transporte host-direct. Ambos acotados por --wait-ms;
+// --json/--save para el experimento espejo tablet (mismo dispositivo: la
+// app abre allá, el /proc se espejea aquí).
+// ---------------------------------------------------------------------------
+
+/// Contadores sobre filas `(nombre, rss_kb)`: total, ΣRSS y ΣRSS por
+/// clase — la misma [`classify`] que usa `procs` (atribución P1.4.2).
+fn summarize_names(
+    rows: impl Iterator<Item = (String, Option<u64>)>,
+) -> (usize, u64, BTreeMap<&'static str, u64>) {
+    let mut count = 0usize;
+    let mut total_rss_kb = 0u64;
+    let mut by_class: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (name, rss) in rows {
+        count += 1;
+        let rss = rss.unwrap_or(0);
+        total_rss_kb += rss;
+        *by_class.entry(classify(&name, "")).or_insert(0) += rss;
+    }
+    (count, total_rss_kb, by_class)
+}
+
+/// La derivación de identidad del agente (`agent/src/identity.rs`) aplicada
+/// al `/etc/os-release` del host: `ID-VERSION_CODENAME-arch` o
+/// `"unknown-unknown"`. El handshake de [`arpia_engine::infra::agent`]
+/// compara el manifest contra el `hello_ack` del agente, así que el key del
+/// manifest del work-dir de la herramienta debe derivarse igual.
+fn host_identity() -> String {
+    let content = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let mut id: Option<String> = None;
+    let mut codename: Option<String> = None;
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        match key.trim() {
+            "ID" if !value.is_empty() => id = Some(value.to_owned()),
+            "VERSION_CODENAME" if !value.is_empty() => codename = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    match (id, codename) {
+        (Some(i), Some(c)) => format!("{i}-{c}-{}", std::env::consts::ARCH),
+        _ => "unknown-unknown".to_owned(),
+    }
+}
+
+/// Materializa un `store/manifest.json` mínimo para el work-dir de la
+/// herramienta (en el entorno real lo escribe el `prepare` de la app). Sin
+/// manifest, `prereq_config` de ProcFeed degrada el feed y `sim` no arranca.
+fn ensure_tool_manifest(work: &Path) -> Result<(), String> {
+    use arpia_core::store::{
+        CompatibilityKey, MANIFEST_SCHEMA, RustToolchain, StoreManifest, StorePaths, Toolchains,
+    };
+    use arpia_engine::infra::store_layout;
+    let dirs = WorkDirs::new(work.to_path_buf());
+    if store_layout::read_manifest(&dirs).is_ok() {
+        return Ok(());
+    }
+    let key = host_identity();
+    let manifest = StoreManifest {
+        schema: MANIFEST_SCHEMA,
+        compatibility_key: CompatibilityKey::parse(&key)
+            .map_err(|e| format!("compatibility key '{key}': {e}"))?,
+        toolchains: Toolchains {
+            rust: RustToolchain {
+                channel: "stable".to_owned(),
+                path: "/opt/arpia/store/toolchains/rust".to_owned(),
+            },
+        },
+        paths: StorePaths {
+            cargo_home: "/opt/arpia/store/cargo".to_owned(),
+            rustup_home: "/opt/arpia/store/rustup".to_owned(),
+            bin: "/opt/arpia/store/bin".to_owned(),
+        },
+    };
+    store_layout::write_manifest(&dirs, &manifest)
+        .map_err(|e| format!("escribir manifest: {e}"))?;
+    Ok(())
+}
+
+/// Un frame ANSI de `watch`: home + clear, cabecera con contadores, línea
+/// de clases y las 24 filas mayores por RSS. Solo se llama con TTY.
+fn render_watch_frame(
+    table: &BTreeMap<i32, ProcessInfo>,
+    delta_frames: u64,
+    upsert_events: u64,
+    removal_events: u64,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    let rows: Vec<&ProcessInfo> = rows_by_rss_desc(table);
+    let (count, total_rss_kb, by_class) = {
+        let owned: Vec<(String, Option<u64>)> = rows
+            .iter()
+            .map(|p| (p.name.clone(), p.mem_rss_kb))
+            .collect();
+        summarize_names(owned.into_iter())
+    };
+    let mut classes: Vec<(&'static str, u64)> = by_class.into_iter().collect();
+    classes.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
+    let class_str: Vec<String> = classes
+        .iter()
+        .map(|(c, v)| format!("{c}: {:.1} MiB", *v as f64 / 1024.0))
+        .collect();
+    let mut s = String::new();
+    s.push_str("\x1b[H\x1b[2J");
+    s.push_str(&format!(
+        "arpia watch (host-direct) — {} procs · ΣRSS {:.1} MiB · {} deltas (+{}/-{})\n",
+        count,
+        total_rss_kb as f64 / 1024.0,
+        delta_frames,
+        upsert_events,
+        removal_events
+    ));
+    s.push_str(&format!("classes: {}\n", class_str.join("  ")));
+    s.push_str(&format!(
+        "{:>7} {:<16} {:<2} {:>6} {:>8} {:<7}\n",
+        "PID", "NAME", "ST", "CPU%", "RSS_MiB", "CLASS"
+    ));
+    for p in rows.iter().take(24) {
+        s.push_str(&format!(
+            "{:>7} {:<16} {:<2} {:>6} {:>8} {:<7}\n",
+            p.pid,
+            truncate(&p.name, 16),
+            p.state.to_string(),
+            p.cpu_pct
+                .map(|c| format!("{c:.1}"))
+                .unwrap_or_else(|| "-".into()),
+            p.mem_rss_kb
+                .map(|k| format!("{:.1}", k as f64 / 1024.0))
+                .unwrap_or_else(|| "-".into()),
+            classify(&p.name, "")
+        ));
+    }
+    if rows.len() > 24 {
+        s.push_str(&format!("… {} filas más\n", rows.len() - 24));
+    }
+    write!(out, "{s}")?;
+    out.flush()
+}
+
+/// Las filas de la tabla como referencias ordenadas por RSS desc (helper
+/// compartido por el render vivo).
+fn rows_by_rss_desc(table: &BTreeMap<i32, ProcessInfo>) -> Vec<&ProcessInfo> {
+    let mut rows: Vec<&ProcessInfo> = table.values().collect();
+    rows.sort_by_key(|p| std::cmp::Reverse(p.mem_rss_kb.unwrap_or(0)));
+    rows
+}
+
+/// `watch [--wait-ms N] [--sample-ms N] [--json] [--save F]`: espejo vivo
+/// a nivel de protocolo — mismo ProcWatch/ProcDelta que consume la UI de
+/// la tablet, aplicado a una tabla local. En TTY renderiza ~2 Hz; fuera de
+/// TTY solo emite el payload final (loguesible). Acotado por --wait-ms.
+fn payload_watch(work: &Path, wait_ms: u64, interval_ms: u64) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+    d.send(&ClientMessage::ProcWatch {
+        id: Some(2),
+        interval_ms,
+        include_cpu: true,
+        include_mem: true,
+    })?;
+    let tty = std::io::stdout().is_terminal();
+    let mut table: BTreeMap<i32, ProcessInfo> = BTreeMap::new();
+    let mut snapshot_count = 0usize;
+    let mut delta_frames = 0u64;
+    let mut upsert_events = 0u64;
+    let mut removal_events = 0u64;
+    let mut window_error = Value::Null;
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut last_render = Instant::now() - Duration::from_secs(2);
+    loop {
+        match d.recv(Duration::from_millis(60)) {
+            Ok(RawIn::Frame(ServerMessage::ProcSnapshot { processes, .. })) => {
+                table = processes.into_iter().map(|p| (p.pid, p)).collect();
+                snapshot_count = table.len();
+            }
+            Ok(RawIn::Frame(ServerMessage::ProcDelta {
+                upserts: u,
+                removals: r,
+                ..
+            })) => {
+                delta_frames += 1;
+                upsert_events += u.len() as u64;
+                removal_events += r.len() as u64;
+                for p in u {
+                    table.insert(p.pid, p);
+                }
+                for pid in r {
+                    table.remove(&pid);
+                }
+            }
+            Ok(RawIn::Frame(_)) => {}
+            Ok(RawIn::Eof) => {
+                window_error = json!("daemon EOF durante el watch");
+                break;
+            }
+            Ok(RawIn::Io(e)) => {
+                window_error = json!(e);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                window_error = json!("canal del daemon desconectado");
+                break;
+            }
+        }
+        if tty && last_render.elapsed() >= Duration::from_millis(500) {
+            last_render = Instant::now();
+            render_watch_frame(
+                &table,
+                delta_frames,
+                upsert_events,
+                removal_events,
+                &mut std::io::stdout(),
+            )
+            .map_err(|e| format!("render: {e}"))?;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    let stderr_tail = d.stderr_tail();
+    d.shutdown();
+    let owned: Vec<(String, Option<u64>)> = table
+        .values()
+        .map(|p| (p.name.clone(), p.mem_rss_kb))
+        .collect();
+    let (final_count, total_rss_kb, by_class) = summarize_names(owned.into_iter());
+    Ok(json!({
+        "cmd": "watch",
+        "mode": "host-direct-stream",
+        "agent": agent.display().to_string(),
+        "hello": hello,
+        "window_ms": wait_ms,
+        "interval_ms": interval_ms,
+        "tty": tty,
+        "snapshot_count": snapshot_count,
+        "final_count": final_count,
+        "total_rss_kb": total_rss_kb,
+        "by_class": by_class,
+        "delta_frames": delta_frames,
+        "upsert_events": upsert_events,
+        "removal_events": removal_events,
+        "window_error": window_error,
+        "daemon_stderr_tail": stderr_tail,
+    }))
+}
+
+/// `sim [--wait-ms N] [--json] [--save F]`: el servicio REAL de la app
+/// ([`ProcFeed`]) sobre [`HostDirectExec`] — las mismas filas, contadores
+/// y semántica de error/loaded que proyecta el panel Procesos de la
+/// tablet, headless. Muestrea `table()` mientras cambia `version()`
+/// durante la ventana.
+fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
+    use arpia_engine::infra::pipe::HostDirectExec;
+    use arpia_engine::services::proc_feed::ProcFeed;
+
+    ensure_tool_manifest(work)?;
+    let dirs = WorkDirs::new(work.to_path_buf());
+    arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let exec = HostDirectExec::new(work);
+    let feed = ProcFeed::start_with_spawn(exec, work);
+
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut last_version = 0u64;
+    let mut rows = Vec::new();
+    let mut error = String::new();
+    let mut loaded = false;
+    let mut version = 0u64;
+    let mut table_changes = 0u64;
+    while Instant::now() < deadline {
+        if feed.version() != last_version {
+            last_version = feed.version();
+            let table = feed.table();
+            rows = table.rows.clone();
+            error = table.error.clone();
+            loaded = table.loaded;
+            version = table.version;
+            table_changes += 1;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let (count, total_rss_kb, by_class) =
+        summarize_names(rows.iter().map(|r| (r.name.clone(), r.mem_rss_kb)));
+    let json_rows: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "pid": r.pid,
+                "name": r.name,
+                "state": r.state,
+                "cpu_pct": r.cpu_pct,
+                "rss_kb": r.mem_rss_kb,
+                "class": classify(&r.name, ""),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "cmd": "sim",
+        "mode": "proc-feed-host-direct",
+        "wait_ms": wait_ms,
+        "table_version": version,
+        "loaded": loaded,
+        "error": error,
+        "table_changes": table_changes,
+        "count": count,
+        "total_rss_kb": total_rss_kb,
+        "by_class": by_class,
+        "rows": json_rows,
+    }))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
@@ -1839,6 +2232,8 @@ fn main() {
         },
         "guest" => payload_guest(&work_dir, kill_pid),
         "daemon" => payload_daemon(&work_dir, wait_ms, sample_ms),
+        "watch" => payload_watch(&work_dir, wait_ms, sample_ms),
+        "sim" => payload_sim(&work_dir, wait_ms),
         "kill-lab" => payload_kill_lab(
             &work_dir,
             scenario.as_deref(),

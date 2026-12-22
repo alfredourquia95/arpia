@@ -8,7 +8,48 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.1 en curso — kill-lab HECHO (mecánica zombie replicada), commits locales pendientes de push
+## Estado actual (2026-12-22): FASE 2 HECHA (watch + sim + seam `DaemonSpawn`) — 3 commits locales pendientes de push; P1.4.1 sigue abierto hasta la confirmación en tablet
+
+### Fase 2 (2026-12-22): `watch` + `sim` + seam de transporte — verificada tras reinicio de jcode
+
+Esta fase la dejó una sesión previa que murió con jcode **sin commitear**
+(patón conocido: el IDE se cierra y la sesión se pierde). Se recuperó del
+árbol de trabajo, se verificó de punta a punta y se cierra la serie aquí.
+
+**Construido** (550 líneas, 4 archivos):
+
+- `engine/src/infra/pipe.rs`: trait **`DaemonSpawn`** (seam de transporte) +
+  **`HostDirectExec`** — spawn del agente directo en el host, sin uProot.
+- `engine/src/infra/agent.rs`: `AgentClient::connect` genérico sobre
+  `DaemonSpawn` (la app pasa `UprootExecPort`; lo headless, `HostDirectExec`).
+- `engine/src/services/proc_feed.rs`: `ProcFeed::start_with_spawn` — el
+  servicio REAL de Procesos de la app con transporte propio.
+- `engine/src/bin/arpia-inspect.rs`: **`watch`** (espejo streaming: deltas
+  del daemon aplicados a una tabla, ~2 Hz en TTY; contadores + ΣRSS por
+  clase) y **`sim`** (el ProcFeed real de la app sobre host-direct: las
+  filas/contadores exactos que muestra el panel de la tablet, headless).
+
+**Verificación (esta sesión, gates + corridas reales):**
+
+- `cargo check --all-targets` y `scripts/validate-fast.sh` → verdes.
+- `sim --wait-ms 3000`: **16 filas, ΣRSS 1023.7 MiB, loaded=true,
+  version=5, 5 table changes**; clases: other 1006.5 / uproot 8.0 /
+  tool 7.8 / daemon 1.3 MiB. En la tabla: **`arpia-agent` como fila propia
+  (daemon, 1.3 MiB)** = consumo propio visible (criterio de P1.4.2), dos
+  `libproot.so` y un **bash zombie real (pid 32137, estado Z, RSS "-")** —
+  el mismo patrón que el usuario ve en tablet, reproducido en host.
+- `watch --wait-ms 3000`: 16 procs, 5 delta frames (+32/-0) en 3 s.
+- Ledger de la sesión previa (`metrics/P1.4.2-fase2-20261222.jsonl`):
+  `sim` 13 filas loaded=true; `watch` 7 delta frames.
+
+**Qué gana el usuario (la promesa de la fase):** iterar el núcleo de
+Procesos/kill en el terminal con las MISMAS filas y contadores que la app,
+sin recompilar ni abrir la tablet; y cuando la app corra en este dispositivo
+(mismo hardware), `sim`/`watch` espejan 1:1 lo que el usuario toca en UI.
+
+**Sigue abierto:** la confirmación en tablet de P1.4.1 (el experimento del
+espejo: usuario abriendo la app mientras corre `sim`/`watch` aquí) y la fase
+3 (`scripts/smoke/` versionado + `diff` entre corridas del ledger).
 
 ### P1.4.1 (2026-12-22): `kill-lab` + `daemon` host-direct en `arpia-inspect` — MÉTRICAS REALES
 

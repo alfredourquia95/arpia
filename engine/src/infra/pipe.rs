@@ -26,7 +26,7 @@
 //! RPC daemon).
 
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -37,8 +37,9 @@ use arpia_core::agent::{
     ClientMessage, FrameError, ServerMessage, read_server_message, write_client_message,
 };
 use arpia_core::error::{CoreError, CoreResult};
+use arpia_core::path_resolver::WorkDirs;
 
-use crate::infra::container::UprootExecPort;
+use crate::infra::{agent_asset, container::UprootExecPort};
 
 /// Depth of the inbound frame channel: bounded like the NSH bridge
 /// (`src/bridge.rs`) so a stalled consumer applies backpressure to the
@@ -92,18 +93,20 @@ pub struct PipeSession {
 }
 
 impl PipeSession {
-    /// Spawns the guest command through uProot with piped stdio and starts
-    /// the reader thread. `program`/`args`/`cwd` are the guest command (the
-    /// daemon, normally); `--kill-on-exit` is always added to the uProot
-    /// argv so the supervisor sweeps the guest tree when the command exits
-    /// (evidence: uProot `main.c:2786`, §11.8.1).
+    /// Spawns the daemon through a [`DaemonSpawn`] transport with piped
+    /// stdio and starts the reader thread. `program`/`args`/`cwd` are the
+    /// guest command (the daemon, normally); for [`UprootExecPort`] the
+    /// `--kill-on-exit` flag is always added so the supervisor sweeps the
+    /// guest tree when the command exits (evidence: uProot `main.c:2786`,
+    /// §11.8.1).
     ///
     /// # Errors
-    /// [`CoreError::ContainerNotReady`] if the rootfs is not prepared, or
-    /// [`CoreError::Io`] if the binary cannot be materialized, the process
-    /// cannot be spawned, or the reader thread cannot start.
+    /// [`CoreError::ContainerNotReady`] if the transport environment is not
+    /// ready (rootfs missing for uProot), or [`CoreError::Io`] if the binary
+    /// cannot be materialized, the process cannot be spawned, or the reader
+    /// thread cannot start.
     pub fn spawn(
-        exec: &UprootExecPort,
+        exec: &impl DaemonSpawn,
         program: &str,
         args: &[String],
         cwd: Option<&Path>,
@@ -112,7 +115,7 @@ impl PipeSession {
         if !exec.is_ready() {
             return Err(CoreError::ContainerNotReady);
         }
-        let argv = exec.argv_with_extra(&["--kill-on-exit"], &bin, program, args, cwd);
+        let argv = exec.daemon_argv(&bin, program, args, cwd);
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
         command.stdin(Stdio::piped());
@@ -120,7 +123,7 @@ impl PipeSession {
         command.stderr(Stdio::piped());
         let mut child = command
             .spawn()
-            .map_err(|e| CoreError::Io(format!("cannot spawn uProot: {e}")))?;
+            .map_err(|e| CoreError::Io(format!("cannot spawn daemon: {e}")))?;
         let pid = child.id();
 
         let stdout = child
@@ -338,4 +341,107 @@ fn spawn_stderr_drain(stderr: ChildStderr) {
             }
         })
         .ok();
+}
+
+// ---------------------------------------------------------------------------
+// Spawn seam (P1.4.2 fase 2): cómo se spawnea el proceso del daemon.
+// ---------------------------------------------------------------------------
+
+/// Cómo [`PipeSession`] spawnea el daemon de Arpía.
+///
+/// La app usa [`UprootExecPort`] (el daemon corre bajo uProot, con
+/// `--kill-on-exit` para barrer el árbol del guest). Las herramientas
+/// headless en máquinas donde un proot anidado no puede execuear el guest
+/// (evidencia P1.4.0 en esta VM de dev) usan [`HostDirectExec`]: el mismo
+/// binario static-pie, el mismo protocolo, los mismos frames — solo sin la
+/// capa de ptrace. El seam son exactamente los tres métodos que
+/// [`PipeSession::spawn`] necesita; nada más cambia.
+pub trait DaemonSpawn {
+    /// Materializa y ubica el binario del daemon, devolviendo su ruta en
+    /// el host.
+    fn ensure_binary(&self) -> CoreResult<PathBuf>;
+
+    /// True cuando el entorno está listo para correr el daemon.
+    fn is_ready(&self) -> bool;
+
+    /// El argv completo para spawnear el daemon (wrapper uProot o directo).
+    fn daemon_argv(
+        &self,
+        bin: &Path,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Vec<String>;
+}
+
+impl DaemonSpawn for UprootExecPort {
+    fn ensure_binary(&self) -> CoreResult<PathBuf> {
+        UprootExecPort::ensure_binary(self)
+    }
+
+    fn is_ready(&self) -> bool {
+        UprootExecPort::is_ready(self)
+    }
+
+    fn daemon_argv(
+        &self,
+        bin: &Path,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+    ) -> Vec<String> {
+        // El sweep `--kill-on-exit` sigue siendo del lado uProot (la escalera
+        // de kill del pipe depende de él); host-direct no lo necesita.
+        self.argv_with_extra(&["--kill-on-exit"], bin, program, args, cwd)
+    }
+}
+
+/// Corre el binario del daemon DIRECTO en el host (sin uProot): para
+/// `arpia-inspect watch`/`sim` en máquinas de dev donde un proot anidado no
+/// puede execuear el guest (bloqueo estructural de P1.4.0). `program` (ruta
+/// guest) y `cwd` se ignoran — el binario del host no toma argumentos ni
+/// depende del cwd — y `--kill-on-exit` no hace falta porque la herramienta
+/// es dueña del child y lo apaga con `Shutdown`/EOF.
+pub struct HostDirectExec {
+    store: PathBuf,
+}
+
+impl HostDirectExec {
+    #[must_use]
+    pub fn new(work_dir: impl Into<PathBuf>) -> Self {
+        let dirs = WorkDirs::new(work_dir.into());
+        Self {
+            store: dirs.store(),
+        }
+    }
+
+    /// El store donde vive/se materializa el binario del daemon.
+    #[must_use]
+    pub fn store(&self) -> &Path {
+        &self.store
+    }
+}
+
+impl DaemonSpawn for HostDirectExec {
+    fn ensure_binary(&self) -> CoreResult<PathBuf> {
+        agent_asset::ensure_agent_binary(&self.store)
+    }
+
+    fn is_ready(&self) -> bool {
+        // Tras ensure_binary materializa el asset static-pie, el check
+        // instalado es la misma puerta que usa diagnostics.
+        agent_asset::agent_binary_installed(&self.store)
+    }
+
+    fn daemon_argv(
+        &self,
+        bin: &Path,
+        _program: &str,
+        args: &[String],
+        _cwd: Option<&Path>,
+    ) -> Vec<String> {
+        let mut argv = vec![bin.display().to_string()];
+        argv.extend(args.iter().cloned());
+        argv
+    }
 }

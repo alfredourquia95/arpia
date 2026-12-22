@@ -38,8 +38,7 @@ use serde_json::Value;
 
 use arpia_core::agent::{ClientMessage, FsOp, PROTOCOL_VERSION, ProcessInfo, ServerMessage};
 
-use crate::infra::container::UprootExecPort;
-use crate::infra::pipe::{PipeIn, PipeSession};
+use crate::infra::pipe::{DaemonSpawn, PipeIn, PipeSession};
 
 /// Depth of the client event channel: bounded like the NSH bridge
 /// (`src/bridge.rs`) — a slow consumer drops pushes instead of stalling
@@ -195,8 +194,11 @@ pub struct AgentClient {
 }
 
 impl AgentClient {
-    /// Spawns the daemon through uProot ([`PipeSession`]), performs the
-    /// `hello`/`hello_ack` handshake and starts the dispatcher thread.
+    /// Spawns the daemon through a [`DaemonSpawn`] transport ([`PipeSession`]),
+    /// performs the `hello`/`hello_ack` handshake and starts the dispatcher
+    /// thread. La app pasa [`UprootExecPort`](crate::infra::container::UprootExecPort);
+    /// las herramientas headless pueden pasar
+    /// [`HostDirectExec`](crate::infra::pipe::HostDirectExec).
     ///
     /// On any handshake failure the session is shut down (SIGTERM ladder)
     /// and force-killed if needed before returning the error.
@@ -205,7 +207,7 @@ impl AgentClient {
     /// [`AgentError::Transport`] for spawn/write failures,
     /// [`AgentError::Handshake`] for a missing, mismatched or timed-out
     /// `hello_ack`.
-    pub fn connect(exec: &UprootExecPort, config: &AgentConfig) -> Result<Self, AgentError> {
+    pub fn connect<S: DaemonSpawn>(exec: &S, config: &AgentConfig) -> Result<Self, AgentError> {
         let mut session = PipeSession::spawn(
             exec,
             &config.daemon_program,

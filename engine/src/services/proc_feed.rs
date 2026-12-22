@@ -36,6 +36,7 @@ use arpia_core::path_resolver::WorkDirs;
 use crate::infra::agent::{AgentClient, AgentConfig, AgentEvent};
 use crate::infra::agent_asset::{self, AGENT_GUEST_PATH};
 use crate::infra::container::UprootExecPort;
+use crate::infra::pipe::DaemonSpawn;
 use crate::infra::store_layout;
 
 /// Delta cadence asked of the daemon (it clamps to its 300 ms floor).
@@ -120,9 +121,28 @@ enum FeedCmd {
 impl ProcFeed {
     /// Starts the background feed thread over a work dir (the app's is
     /// [`work_dir`](crate::services::env::work_dir)) and returns the
-    /// handle to read the table. Non-blocking.
+    /// handle to read the table. Non-blocking. El transporte del daemon es
+    /// uProot; para headless ver [`start_with_spawn`](Self::start_with_spawn).
     #[must_use]
     pub fn start(work_dir: &Path) -> Arc<Self> {
+        let dirs = WorkDirs::new(work_dir.to_path_buf());
+        let exec = UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs())
+            .with_binds(crate::infra::container::logical_binds(&dirs));
+        Self::start_with_spawn(exec, work_dir)
+    }
+
+    /// Igual que [`start`](Self::start) pero con transporte de daemon
+    /// propio (seam [`DaemonSpawn`], P1.4.2 fase 2): la app usa uProot;
+    /// las herramientas headless pueden usar
+    /// [`HostDirectExec`](crate::infra::pipe::HostDirectExec) donde un proot
+    /// anidado no puede execuear el guest (bloqueo estructural P1.4.0). Las
+    /// puertas de prerequisito ([`prereq_config`]) siguen siendo del
+    /// entorno (rootfs + manifest + asset del agente), no del transporte.
+    #[must_use]
+    pub fn start_with_spawn<S>(spawn: S, work_dir: &Path) -> Arc<Self>
+    where
+        S: DaemonSpawn + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let feed = Arc::new(Self {
             table: Arc::new(Mutex::new(ProcessTable::default())),
@@ -135,7 +155,7 @@ impl ProcFeed {
         // con el error vacío; degradar sin tumbar la app.
         if std::thread::Builder::new()
             .name("arpia-proc-feed".into())
-            .spawn(move || run(work_dir, table_for_thread, cmd_rx))
+            .spawn(move || run(spawn, work_dir, table_for_thread, cmd_rx))
             .is_err()
         {
             set_error(&table, "no se pudo iniciar el hilo del feed de procesos");
@@ -175,10 +195,13 @@ impl ProcFeed {
 }
 
 /// Feed loop: keep the subscription alive forever, repairing on death.
-fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>, cmd_rx: Receiver<FeedCmd>) {
+fn run<S: DaemonSpawn>(
+    spawn: S,
+    work_dir: std::path::PathBuf,
+    table: Arc<Mutex<ProcessTable>>,
+    cmd_rx: Receiver<FeedCmd>,
+) {
     let dirs = WorkDirs::new(work_dir);
-    let exec = UprootExecPort::new(dirs.work_dir.clone(), dirs.rootfs())
-        .with_binds(crate::infra::container::logical_binds(&dirs));
     let mut backoff = BACKOFF_START;
 
     loop {
@@ -194,7 +217,7 @@ fn run(work_dir: std::path::PathBuf, table: Arc<Mutex<ProcessTable>>, cmd_rx: Re
             let _ = std::fs::create_dir_all(&dir);
         }
 
-        let client = match AgentClient::connect(&exec, &config) {
+        let client = match AgentClient::connect(&spawn, &config) {
             Ok(client) => client,
             Err(error) => {
                 set_error(&table, &format!("agente: {error} — reintentando…"));
