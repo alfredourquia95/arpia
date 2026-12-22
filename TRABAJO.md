@@ -8,7 +8,56 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a–e — 4d (el init del guest, pid 1, ya no ofrece ✕) + 4e (instrumentación `last_kill` en la UI + evaluación de revisión externa) listos, 4 commits locales sin pushear; sigue el APK nuevo para re-aceptar en tablet
+## Estado actual (2026-12-22): P1.4.4a–e + P1.4.5 — el fix de escalada a SIGKILL listo (guardia invertida refutada en tablet con `last_kill`), smoke 11/11; pendiente push + APK para re-aceptar el ✕ del bash
+
+### P1.4.5 — la guardia de escalada estaba invertida: "alive en 313 ms" de tablet queda explicado (+1)
+
+Dato de tablet (`last_kill` haciendo su trabajo): sesión de terminal
+nueva → ✕ dos veces sobre el bash → **"kill 11982: alive en 313 ms"**
+y la fila no desaparece.
+
+Diagnóstico (headless, lectura de `kill.rs` + medición):
+
+- Los 313 ms coinciden con **un solo** presupuesto de observación
+  (300 ms): la guardia `Observed::Alive if sig < SIGKILL` compara
+  SIGTERM(15) < SIGKILL(9) = **falsa** → la escalada a SIGKILL **nunca
+  disparaba** y el ack caía en "alive … sig ya es maxima" (también
+  falso: 15 no es máximo).
+- `kill(15)` devolvió 0 (precondición del ack `alive`): **uProot es
+  inocente a nivel de syscall** — el proceso existe en el espacio de
+  PIDs del agente y es señalable (mismo uid). El bash de tablet
+  ignoraba o atrapaba SIGTERM (trap del guest o ptrace-stop del
+  tracer); SIGKILL lo habría matado — pero nunca se enviaba.
+- Por qué smoke no lo catcheó antes: ningún escenario medía la
+  escalada (`plain` muere con SIGTERM; `zombie` no escala).
+
+Cambios:
+
+- `agent/src/kill.rs`: guardia `sig < SIGKILL` → **`sig != SIGKILL`**;
+  mensaje unificado "sigue vivo tras SIGKILL"; rationale en el código.
+- **Asset del agente regenerado** (`scripts/build-agent-asset.sh` — la
+  trampa de 4a): sin esto el fix no llega a kill-lab ni a tablet.
+- Escenario nuevo **`kill-lab stopped`** (smoke ahora 11): objetivo con
+  SIGTERM en SIG_IGN (`bash -c "trap '' TERM; exec sleep 300"` — la
+  disposición ignorada sobrevive al `exec`) → exige `state=killed` +
+  `kill_ms ≥ 290` (el presupuesto de observación gastado entero). Con
+  la guardia vieja el escenario reporta `alive` (FALLO); con el fix,
+  `killed` (PASS). Es la regresión exacta del síntoma de tablet.
+- Hallazgo medido: un `sleep` SIGSTOPpeado **no** sirve de objetivo —
+  la acción por defecto de SIGTERM lo mata igual (state=gone en 56 ms);
+  el objetivo real debe IGNORAR la señal.
+- Mediciones: `kill-lab stopped [OK] state=killed kill_ms=321`; smoke
+  **11/11** (`metrics/P1.4.5-20261222.jsonl`); fmt, build,
+  validate-fast ✓.
+
+Árbol de decisión para la próxima tablet (APK con este fix):
+
+- ✕ en bash → `kill N: killed en ~320 ms` y la fila desaparece →
+  **cerrado** (uProot inocente; el kill desde el host de DeepSeek no
+  hace falta).
+- `alive en ~620 ms` (SIGKILL real ya enviado) → el kill desde el host
+  pasa a candidado real (P1.4.6).
+- `sin permiso` → EPERM/SELinux → igual host-side.
 
 ### P1.4.4e — instrumentación `last_kill` + evaluación de revisión externa (+1)
 
