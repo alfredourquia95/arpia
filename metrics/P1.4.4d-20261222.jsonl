@@ -1,0 +1,10 @@
+{"ts_ms": 1797913817590, "cmd": "smoke", "payload": {"scenario": "procs", "pass": true, "duration_s": 1, "missing_patterns": []}}
+{"ts_ms": 1797913817987, "cmd": "smoke", "payload": {"scenario": "mem", "pass": true, "duration_s": 0, "missing_patterns": []}}
+{"ts_ms": 1797913818342, "cmd": "smoke", "payload": {"scenario": "tree", "pass": true, "duration_s": 0, "missing_patterns": []}}
+{"ts_ms": 1797913820316, "cmd": "smoke", "payload": {"scenario": "daemon", "pass": true, "duration_s": 2, "missing_patterns": []}}
+{"ts_ms": 1797913822700, "cmd": "smoke", "payload": {"scenario": "sim", "pass": true, "duration_s": 2, "missing_patterns": []}}
+{"ts_ms": 1797913825061, "cmd": "smoke", "payload": {"scenario": "watch", "pass": true, "duration_s": 2, "missing_patterns": []}}
+{"ts_ms": 1797913825604, "cmd": "smoke", "payload": {"scenario": "kill-lab-plain", "pass": true, "duration_s": 0, "missing_patterns": []}}
+{"ts_ms": 1797913830084, "cmd": "smoke", "payload": {"scenario": "kill-lab-zombie", "pass": true, "duration_s": 4, "missing_patterns": []}}
+{"ts_ms": 1797913831390, "cmd": "smoke", "payload": {"scenario": "feed-kill", "pass": true, "duration_s": 1, "missing_patterns": []}}
+{"ts_ms": 1797913831707, "cmd": "smoke", "payload": {"scenario": "diff-self", "pass": true, "duration_s": 0, "missing_patterns": []}}

@@ -8,7 +8,58 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): P1.4.4a+4b+4c VERIFICADOS headless (kill verificado; zombie = muerto con feedback inmediato; clasificación RowKind + fila propia de Arpía con RSS real, infra no closable) — smoke 10/10; sigue UN APK de aceptación
+## Estado actual (2026-12-22): P1.4.4a–d — aceptación de tablet en curso: síntoma "bash de la sesión de terminal no cierra" diagnosticado (es el init del guest, pid 1; ahora muestra `–`) y 170 MB en análisis (falta dato de la fila `· app`). Smoke 10/10
+
+### P1.4.4d — aceptación de tablet: el bash de la sesión no cierra + diagnóstico de los 170 MB (+1)
+
+Síntomas de tablet (aceptación del APK 4a–4c):
+
+- "le doy cerrar al bash que es la sesión de terminal y no pasa nada".
+- "la app marca 170 MB de RAM".
+
+Auditoría del código (headless, antes de tocar nada):
+
+- El agente **rechaza** matar el init del guest (pid 1 → `invalid_request`),
+  se rechaza a sí mismo, y EPERM mapea a "sin permiso para señalar ese
+  proceso". `drain` lleva todo rechazo a `table.error` y la UI lo pinta
+  rojo bajo el contador (los deltas NO lo limpian; solo un snapshot
+  nuevo — reconnect — lo borra). Es decir: el intento de kill SÍ llegaba
+  y SÍ fallaba con un motivo concreto, pero la fila se quedaba igual y
+  el error rojo era fácil de pasar por alto → "no pasa nada".
+- Diagnóstico: el bash de "la sesión de terminal" es el **init del
+  guest (pid 1)** — el agente lo rechaza siempre. Ofrecerle ✕ era un
+  control que nunca puede funcionar (mismo principio que zombie/infra).
+
+Fix:
+
+- **`ProcessRow::closable()` excluye pid 1:** la fila del init del
+  guest muestra `–` en vez de ✕. La regla sigue siendo única
+  (glifo, color y handler la comparten).
+- Mediciones: fmt ✓, build ✓, validate-fast ✓, smoke **10/10**
+  (`metrics/P1.4.4d-20261222.jsonl`). Esta VM no tiene /proc/1, así
+  que el `–` del init es consecuencia determinista de `closable()`
+  (igual que el render NSH).
+
+170 MB — análisis (pendiente de dato de tablet):
+
+- El total ahora INCLUYE a Arpía misma (fila inyectada con su RSS
+  real): si la app pesa ~100+ MB, el total es VERDAD, no bug. Además
+  el ΣRSS de procesos cuenta páginas compartidas una vez por proceso
+  (techo, no uso único).
+- Doble conteo solo ocurriría si el agente VIERA el proceso de la app
+  (fila `com.alfredourq…` + fila inyectada = dos filas `· app`). La
+  evidencia original (el feed no mostraba ninguna fila arpia) dice que
+  NO lo ve → una sola fila → 170 MB es real.
+
+Preguntas abiertas para la siguiente aceptación de tablet:
+
+1. ¿Cuántas filas `· app` hay y qué RSS muestra la grande? (una +
+   ~100 MB = real; dos = bug de doble conteo → dedup en el siguiente
+   incremento).
+2. ¿Al pulsar ✕ en el bash apareció la línea roja "matar N: …"? ¿Qué
+   pid mostraba ese bash? (si era 1 → ya queda `–` con este fix).
+3. ¿El pid del bash cambiaba tras matarlo? (si sí → el supervisor
+   uProot lo re-spawnea: comportamiento de sesión, no bug).
 
 ### P1.4.4c — clasificación: fila propia de Arpía + infra no closable (+1)
 
