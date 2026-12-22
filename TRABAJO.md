@@ -57,6 +57,38 @@ Cambio (se adoptó la sugerencia #1):
   smoke **10/10** (`metrics/P1.4.4e-20261222.jsonl`); fmt, build,
   validate-fast ✓.
 
+**Addendum (captura de tablet 2026-12-22, segunda revisión externa):**
+
+Hechos NUEVOS confirmados en tablet (la captura responde parte de las
+preguntas abiertas de 4d):
+
+- El feed lee **PIDs del host Android** (namespace compartido, sin
+  traducción): filas 6176/6180/6231 `libuproot.so` con hijos 6179 bash
+  (4M), 6183 `arpia-agent` (2M), 6233 bash (4M). El misterio
+  `libuproot.so` queda resuelto: el agente ve el `/proc` del host.
+- La fila **`app_process64 · app` (174M) ES la fila propia inyectada**
+  (P1.4.4c funciona en tablet; el exe en Android es `app_process64`).
+  Una sola fila `· app` → **no hay doble conteo**: los 174–186 MB son
+  reales y ~94 % es el proceso Android (ART/Zygote + buffers gráficos
+  + `.so` descomprimidos), no "el código de Arpía". El RSS cuenta
+  páginas compartidas por proceso (techo); el PSS real (smaps_rollup)
+  sería menor — candidato a telemetría futura, no es bug.
+- Los bash con ✕ (6179/6233) **no son pid 1**: el fix 4d no aplica a
+  esas filas. Su fracaso de kill es exactamente lo que `last_kill`
+  (4e) diagnosticará en el próximo APK: `alive` = la señal no llegó →
+  candidado kill desde el host (P1.4.5); `killed` + fila que queda =
+  `/proc`/watch mintiendo; "sin permiso" = EPERM/SELinux.
+- La hipótesis i32/u32 se repitió: **refutada otra vez** (ambos `u32`;
+  no compilaría). Libuproot "0M" = redondeo real (< 1 MiB), no parser.
+- Rechazados: update optimista de la fila (esconde el fallo real — el
+  ack verificado de 4a es mejor) y un-toque+SIGKILL crudo (premisa
+  falsa; la escalada ya manda SIGKILL con verificación).
+- Adoptado: **fix de etiqueta** — `self_row()` descarta exe que empiezan
+  por `app_process` (no informa nada en Android) → fallback `"arpia"`:
+  la fila se ve "arpia · app" como pidió el usuario. Mediciones: build
+  ✓, feed-kill ✓ (exe de la VM intacto: `.l2s.…`), validate-fast ✓
+  (micro-fix determinista, sin ledger nuevo).
+
 ### P1.4.4d — aceptación de tablet: el bash de la sesión no cierra + diagnóstico de los 170 MB (+1)
 
 Síntomas de tablet (aceptación del APK 4a–4c):
