@@ -898,10 +898,14 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                     out.push_str(&format!("    pid={pid}\n"));
                 }
                 if let Some(k) = s["kill_ack"].as_object() {
+                    // `.get` (no index): en acks con `error`/`state`
+                    // ausentes (skip_serializing_if) el index de Map
+                    // paniquea ("no entry found for key").
                     out.push_str(&format!(
-                        "    ack_ok={} error={}\n",
+                        "    ack_ok={} error={} state={}\n",
                         k["ok"],
-                        k["error"].as_str().unwrap_or("-"),
+                        k.get("error").and_then(|v| v.as_str()).unwrap_or("-"),
+                        k.get("state").and_then(|v| v.as_str()).unwrap_or("-"),
                     ));
                 }
                 if let Some(dd) = s["death"].as_object() {
@@ -1358,7 +1362,12 @@ fn daemon_kill(d: &mut RawDaemon, id: u64, pid: i32, sig: i32) -> Result<Value, 
         |m| matches!(m, ServerMessage::ProcKillAck { id: Some(i), .. } if *i == id),
     )?;
     Ok(match frame {
-        ServerMessage::ProcKillAck { ok, error, .. } => json!({ "ok": ok, "error": error }),
+        // `state` explícito (P1.4.4): el ack del agente trae el estado
+        // final observado (gone/killed/zombie/alive); reconstruir el JSON
+        // a mano con `..` lo tiraba y el lab reportaba "state=-" falso.
+        ServerMessage::ProcKillAck {
+            ok, error, state, ..
+        } => json!({ "ok": ok, "error": error, "state": state }),
         _ => json!({}),
     })
 }
@@ -1498,18 +1507,31 @@ fn scenario_plain(
         let _ = target.wait();
     }
     let ack_ok = kill["ok"].as_bool().unwrap_or(false);
-    let verdict = if in_snapshot && ack_ok && gone {
-        "OK: el daemon vio el pid, entrego la senal y el proceso murio"
-    } else if in_snapshot && ack_ok && !gone {
-        "FALLO: ack ok pero el proceso persiste (zombie no reapado o senal ignorada)"
-    } else if in_snapshot && !ack_ok {
-        "FALLO: el daemon no pudo entregar la senal"
+    let ack_state = kill["state"].as_str().unwrap_or("");
+    // P1.4.4: el ack debe reportar el estado final del objetivo. Para un
+    // proceso vivo que recibe SIGTERM se espera `gone`; `killed` también
+    // es éxito (el daemon escaló porque la señal fue ignorada), pero se
+    // mide aparte.
+    let state_ok = ack_state == "gone" || ack_state == "killed";
+    let ok = in_snapshot && ack_ok && gone && state_ok;
+    let verdict = if !in_snapshot {
+        "ANOMALIA: el pid spawnneado por la tool no estuvo en el snapshot del daemon".to_owned()
+    } else if !ack_ok {
+        "FALLO: el daemon no pudo entregar la senal".to_owned()
+    } else if !gone {
+        "FALLO: ack ok pero el proceso persiste (zombie no reapado o senal ignorada)".to_owned()
+    } else if !state_ok {
+        format!(
+            "FALLO: el proceso murio pero el ack reporto state={ack_state} (esperado gone|killed)"
+        )
     } else {
-        "ANOMALIA: el pid spawnneado por la tool no estuvo en el snapshot del daemon"
+        format!(
+            "OK: el daemon vio el pid, entrego la senal, el proceso murio y el ack lo reporta (state={ack_state})"
+        )
     };
     Ok(json!({
         "name": "plain",
-        "ok": in_snapshot && ack_ok && gone,
+        "ok": ok,
         "pid": pid,
         "in_snapshot": in_snapshot,
         "kill_ack": kill,
@@ -1561,14 +1583,21 @@ fn scenario_zombie(d: &mut RawDaemon, interval_ms: u64, verify_ms: u64) -> Resul
     std::thread::sleep(Duration::from_millis(500));
     let reaped_after_parent_death = proc_state(zombie_pid).is_none();
     let ack_ok = kill["ok"].as_bool().unwrap_or(false);
+    let ack_state = kill["state"].as_str().unwrap_or("");
     let was_zombie = state_before.as_deref() == Some("Z");
-    let ok = was_zombie && ack_ok && survived && reaped_after_parent_death;
+    // Regresión P1.4.4: el ack debe declarar el zombie observado
+    // (state=zombie) — es el dato que la UI necesita para tratar la fila
+    // como muerta aunque persista en /proc.
+    let ack_said_zombie = ack_ok && ack_state == "zombie";
+    let ok = was_zombie && ack_said_zombie && survived && reaped_after_parent_death;
     let verdict = if ok {
-        "REPLICA: el zombie absorbe SIGTERM (ack ok=true) y la fila PERSISTE; solo desaparece cuando el padre lo reapienta — misma mecanica detras del 'bash que no muere'"
+        "REPLICA+ACK: el zombie absorbe SIGTERM y el ack lo declara state=zombie (la UI puede tratarlo como muerto ya); la fila PERSISTE en /proc hasta que el padre lo reapienta — misma mecanica detras del 'bash que no muere'".to_owned()
     } else if !was_zombie {
-        "ANOMALIA: el objetivo no estuvo en estado Z antes del kill"
+        "ANOMALIA: el objetivo no estuvo en estado Z antes del kill".to_owned()
     } else {
-        "PARCIAL: zombie confirmado pero el ciclo no cerro (ver metricas)"
+        format!(
+            "PARCIAL: zombie confirmado pero el ciclo no cerro (ack_state={ack_state}, survived={survived}, reaped={reaped_after_parent_death})"
+        )
     };
     Ok(json!({
         "name": "zombie",

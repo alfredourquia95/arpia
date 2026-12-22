@@ -203,9 +203,12 @@ where
                 }
                 Ok(ClientMessage::ProcKill { id, pid, sig }) => {
                     // kill(2) con validación de objetivo (init, propio,
-                    // rango de señal); ver `kill`. Síncrono y rápido: el
-                    // syscall no bloquea, así que corre en el loop
-                    // principal sin hilo propio.
+                    // rango de señal) + verificación del resultado y
+                    // escalada a SIGKILL (P1.4.4, ver `kill`). Síncrono
+                    // en el loop principal (sin hilo propio): desde
+                    // P1.4.4 puede bloquear hasta ~600 ms (observación
+                    // de /proc + escalada); los frames del watch se
+                    // coleccionan en el canal mientras tanto, aceptado.
                     send(&msg_tx, kill::handle(id, pid, sig));
                 }
                 Ok(ClientMessage::ExecOneShot {

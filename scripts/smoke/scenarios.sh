@@ -15,7 +15,11 @@
 #   daemon          — agente real por stdio: versión en hello_ack + snapshot
 #   sim             — ProcFeed REAL de la app: loaded=true + filas
 #   watch           — espejo streaming de deltas
-#   kill-lab-plain  — kill end-to-end: ack_ok=true + gone=true (~15 s)
+#   kill-lab-plain  — kill end-to-end: ack_ok=true + gone=true + state
+#                     reportado por el agente (P1.4.4) (~15 s)
+#   kill-lab-zombie — regresión P1.4.4: el zombie absorbe SIGTERM, el
+#                     ack declara state=zombie y la fila persiste
+#                     (gone=false) hasta que el padre reapienta (~15 s)
 #   diff-self       — mismo ledger contra sí mismo => identical=true
 SCENARIOS=(
   "procs|20|target/debug/arpia-inspect procs|MEM MemTotal=[0-9]+kB;PID +PPID +NAME;^[0-9]+ "
@@ -24,6 +28,7 @@ SCENARIOS=(
   "daemon|45|target/debug/arpia-inspect daemon --wait-ms 1500|DAEMON host-direct: agente [0-9.]+;snapshot=[0-9]+ procesos"
   "sim|45|target/debug/arpia-inspect sim --wait-ms 2000|SIM ProcFeed\+host-direct: [0-9]+ rows;loaded=true"
   "watch|45|target/debug/arpia-inspect watch --wait-ms 2000|WATCH host-direct: [0-9]+ procs"
-  "kill-lab-plain|90|target/debug/arpia-inspect kill-lab plain|KILL-LAB host-direct;plain \[OK\];ack_ok=true;gone=true"
+  "kill-lab-plain|90|target/debug/arpia-inspect kill-lab plain|KILL-LAB host-direct;plain \[OK\];ack_ok=true;gone=true;state=gone"
+  "kill-lab-zombie|90|target/debug/arpia-inspect kill-lab zombie|KILL-LAB host-direct;zombie \[OK\];ack_ok=true;state=zombie;gone=false"
   "diff-self|20|target/debug/arpia-inspect diff metrics/P1.4.1-daemon-20261222.jsonl metrics/P1.4.1-daemon-20261222.jsonl|identical=true"
 )

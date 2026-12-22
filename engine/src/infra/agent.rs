@@ -178,6 +178,10 @@ pub struct KillOutcome {
     /// Failure description when `ok` is `false` (e.g. the process died
     /// just before: ESRCH).
     pub error: Option<String>,
+    /// Final state observed by the daemon after delivery (P1.4.4):
+    /// `gone`, `killed`, `zombie` or `alive`; `None` when unverified
+    /// (delivery failed or validation error).
+    pub state: Option<String>,
 }
 
 /// A connected `arpia-agent`: owns the [`PipeSession`], the request
@@ -520,7 +524,9 @@ impl AgentClient {
             },
             id,
         )? {
-            ServerMessage::ProcKillAck { ok, error, .. } => Ok(KillOutcome { ok, error }),
+            ServerMessage::ProcKillAck {
+                ok, error, state, ..
+            } => Ok(KillOutcome { ok, error, state }),
             other => Err(AgentError::Transport(format!(
                 "unexpected response to proc/kill: {other:?}"
             ))),

@@ -165,6 +165,13 @@ impl Sampler {
     }
 }
 
+/// Carácter de estado de `/proc/<pid>/stat`; `None` = el pid ya no
+/// existe en `/proc` (o el stat es irrecuperable). Lo usa `kill` para
+/// verificar el destino tras entregar la señal (P1.4.4).
+pub(crate) fn read_state(proc_dir: &Path, pid: i32) -> Option<char> {
+    read_stat(proc_dir, pid).map(|(info, _)| info.state)
+}
+
 /// Construye el [`ProcessInfo`] base desde `/proc/<pid>/stat` (nombre,
 /// estado) junto con `utime+stime` para el baseline de CPU. Devuelve `None`
 /// si el pid ya no existe o el stat es irrecuperable (race normal, ver doc

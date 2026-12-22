@@ -375,6 +375,14 @@ pub enum ServerMessage {
         /// ya murió: ESRCH).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Estado final observado por el daemon tras entregar la señal
+        /// (P1.4.4): `gone` (murió con SIGTERM), `killed` (hizo falta
+        /// SIGKILL), `zombie` (murió, el padre aún no lo reapienta) o
+        /// `alive` (sigue vivo tras la escalada). `None` = no verificado
+        /// (fallo de entrega o error de validación). Campo opcional con
+        /// `serde(default)`: clientes viejos lo ignoran sin romperse.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
     },
     /// Resultado de un `exec/one_shot`.
     #[serde(rename = "exec/result")]
