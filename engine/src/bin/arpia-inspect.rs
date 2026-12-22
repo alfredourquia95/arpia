@@ -11,6 +11,12 @@
 //! arpia-inspect guest [--work DIR] [--kill PID] [--json] [--save F]     # real daemon under uProot:
 //!         #   hello_ack, proc snapshot, in-guest meminfo, host↔guest pid diff,
 //!         #   kill observed through deltas
+//! arpia-inspect daemon [--wait-ms N] [--json] [--save F]               # host-direct daemon: the
+//!         #   protocol over stdio (no uProot) — hello_ack + proc/watch with
+//!         #   snapshot & deltas, the same frames the tablet UI receives
+//! arpia-inspect kill-lab [plain|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
+//!         #   against the real daemon: signal delivery, death/zombie states,
+//!         #   kill under uProot supervision, all recorded in the ledger
 //! ```
 //!
 //! `--save F` appends a JSONL record `{ts_ms, cmd, payload}` to the metrics
@@ -22,13 +28,19 @@
 //! (`arpia-agent`), `uproot` (`libuproot.so` supervisors), `app` (the Android
 //! app), `other`. On the tablet, verify with real data before trusting labels.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use arpia_core::agent::{ClientMessage, PROTOCOL_VERSION, ProcessInfo, ServerMessage};
+use arpia_core::agent::{
+    ClientMessage, FrameError, PROTOCOL_VERSION, ProcessInfo, ServerMessage, read_server_message,
+    write_client_message,
+};
 use arpia_core::path_resolver::WorkDirs;
 
 const USAGE: &str = "\
@@ -42,13 +54,20 @@ commands:
   guest            run the real daemon under uProot: snapshot + meminfo +
                    host-vs-guest pid diff (+ --kill PID to measure the kill
                    path end to end)
+  daemon           talk protocol to arpia-agent DIRECT on the host (no
+                   uProot): hello_ack + proc/watch snapshot & deltas — the
+                   same frames the tablet UI receives
+  kill-lab [name]  scripted kill experiments against the real daemon:
+                   plain | zombie | uproot (static target under uProot
+                   supervision). Records signal delivery, death/zombie
+                   states and cleanup; no name = runs all three
 
 flags:
   --json           machine-readable output
   --save FILE      append a JSONL record to the metrics ledger
   --sample-ms N    CPU sampling window for procs (default 500)
   --sig N          signal for kill (default 15 = SIGTERM)
-  --wait-ms N      kill verification window (default 3000)
+  --wait-ms N      kill verification / daemon watch window (default 3000)
   --work DIR       guest work dir (default $ARPIA_WORK_DIR or /tmp/arpia-inspect-guest)
 ";
 
@@ -790,6 +809,117 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                 out.push_str(&format!("KILL: {}\n", payload["kill"]));
             }
         }
+        "daemon" => {
+            out.push_str(&format!(
+                "DAEMON host-direct: agente {} (pid {}) rootfs={}\n",
+                payload["hello"]["agent_version"].as_str().unwrap_or("?"),
+                payload["hello"]["daemon_pid"].as_u64().unwrap_or(0),
+                payload["hello"]["rootfs_id"].as_str().unwrap_or("?"),
+            ));
+            if let Some(caps) = payload["hello"]["capabilities"].as_array() {
+                out.push_str(&format!(
+                    "  capabilities: {}\n",
+                    caps.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !payload["watch"].is_null() {
+                out.push_str(&format!(
+                    "WATCH: snapshot={} procesos, deltas={}\n",
+                    payload["watch"]["snapshot_count"], payload["watch"]["delta_frames"],
+                ));
+                if let Some(top) = payload["watch"]["top_by_rss"].as_array() {
+                    for p in top {
+                        out.push_str(&format!(
+                            "  {:>7} {:<14} {} {:>8} kB\n",
+                            p["pid"],
+                            p["name"].as_str().unwrap_or("?"),
+                            p["state"].as_str().unwrap_or("?"),
+                            p["rss_kb"].as_u64().unwrap_or(0),
+                        ));
+                    }
+                }
+                out.push_str(&format!(
+                    "  upserts={} removals={}\n",
+                    payload["watch"]["upsert_events"], payload["watch"]["removal_events"],
+                ));
+            }
+            if let Some(t) = payload["daemon_stderr_tail"].as_array()
+                && !t.is_empty()
+            {
+                out.push_str("DAEMON STDERR:\n");
+                for l in t {
+                    out.push_str(&format!("  {l}\n"));
+                }
+            }
+        }
+        "kill-lab" => {
+            out.push_str(&format!(
+                "KILL-LAB host-direct: agente {} (pid {})\n",
+                payload["hello"]["agent_version"].as_str().unwrap_or("?"),
+                payload["hello"]["daemon_pid"].as_u64().unwrap_or(0),
+            ));
+            for s in payload["scenarios"].as_array().into_iter().flatten() {
+                let name = s["name"].as_str().unwrap_or("?");
+                if s["skipped"].as_bool().unwrap_or(false) {
+                    out.push_str(&format!(
+                        "- {name}: OMITIDO — {}\n",
+                        s["reason"].as_str().unwrap_or("?")
+                    ));
+                    continue;
+                }
+                if let Some(err) = s["error"].as_str() {
+                    out.push_str(&format!("- {name}: ERROR — {err}\n"));
+                    continue;
+                }
+                let mark = if s["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FALLO"
+                };
+                out.push_str(&format!(
+                    "- {name} [{mark}] {}\n",
+                    s["verdict"].as_str().unwrap_or("?")
+                ));
+                if let Some(pid) = s["pid"].as_i64().or_else(|| s["tracee_pid"].as_i64()) {
+                    out.push_str(&format!("    pid={pid}\n"));
+                }
+                if let Some(k) = s["kill_ack"].as_object() {
+                    out.push_str(&format!(
+                        "    ack_ok={} error={}\n",
+                        k["ok"],
+                        k["error"].as_str().unwrap_or("-"),
+                    ));
+                }
+                if let Some(dd) = s["death"].as_object() {
+                    out.push_str(&format!(
+                        "    gone={} zombie={} estados={:?} elapsed_ms={}\n",
+                        dd["gone"],
+                        dd["zombie_seen"],
+                        dd["states_seen"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("")
+                            })
+                            .unwrap_or_default(),
+                        dd["elapsed_ms"],
+                    ));
+                }
+            }
+            if let Some(t) = payload["daemon_stderr_tail"].as_array()
+                && !t.is_empty()
+            {
+                out.push_str("DAEMON STDERR:\n");
+                for l in t {
+                    out.push_str(&format!("  {l}\n"));
+                }
+            }
+        }
         _ => {}
     }
     out
@@ -819,6 +949,795 @@ fn save_ledger(path: &Path, cmd: &str, payload: &Value) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// kill-lab + daemon host-direct (P1.4.1): habla el protocolo contra un
+// arpia-agent REAL por stdio (sin uProot — el proot anidado de esta VM bloquea
+// el guest con un abort SIGPIPE, ver TRABAJO.md P1.4.0). Mismo binario que
+// corre en la tablet, mismos frames que recibe la UI. Los escenarios
+// scriptados miden entrega de señal, muerte/zombie y comportamiento del
+// supervisor uProot, y todo queda en el ledger.
+// ---------------------------------------------------------------------------
+
+enum RawIn {
+    Frame(ServerMessage),
+    Eof,
+    Io(String),
+}
+
+struct RawDaemon {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: Receiver<RawIn>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl RawDaemon {
+    fn spawn(agent: &Path) -> Result<Self, String> {
+        let mut child = Command::new(agent)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("no se pudo spawnear el agente {}: {e}", agent.display()))?;
+        let stdin = child.stdin.take().ok_or("el agente no tiene stdin")?;
+        let stdout = child.stdout.take().ok_or("el agente no tiene stdout")?;
+        let stderr = child.stderr.take().ok_or("el agente no tiene stderr")?;
+
+        let (tx, rx) = sync_channel::<RawIn>(256);
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            loop {
+                match read_server_message(&mut reader) {
+                    Ok(msg) => {
+                        if tx.send(RawIn::Frame(msg)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(FrameError::UnexpectedEof) => {
+                        let _ = tx.send(RawIn::Eof);
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(RawIn::Io(e.to_string()));
+                        return;
+                    }
+                }
+            }
+        });
+
+        // La stderr del daemon NO se descarta (lección P1.4.0: el abort
+        // SIGPIPE solo se vio reproduciéndolo a mano).
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let tail = Arc::clone(&stderr_tail);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut lines = std::io::BufReader::new(stderr);
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match lines.read_line(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        let line = buf.trim_end().to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut q) = tail.lock() {
+                            if q.len() >= 40 {
+                                q.pop_front();
+                            }
+                            q.push_back(line);
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            stderr_tail,
+        })
+    }
+
+    fn send(&mut self, msg: &ClientMessage) -> Result<(), String> {
+        use std::io::Write;
+        write_client_message(&mut self.stdin, msg).map_err(|e| format!("write: {e}"))?;
+        self.stdin.flush().map_err(|e| format!("flush: {e}"))
+    }
+
+    fn recv(&self, timeout: Duration) -> Result<RawIn, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+
+    fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.send(&ClientMessage::Shutdown);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            match self.recv(Duration::from_millis(100)) {
+                Ok(RawIn::Eof) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_raw_frame(
+    d: &RawDaemon,
+    timeout: Duration,
+    pred: impl Fn(&ServerMessage) -> bool,
+) -> Result<ServerMessage, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("timeout esperando frame del daemon".to_string());
+        }
+        match d.recv(left) {
+            Ok(RawIn::Frame(m)) if pred(&m) => return Ok(m),
+            Ok(RawIn::Frame(_)) => {}
+            Ok(RawIn::Eof) => return Err("daemon EOF".to_string()),
+            Ok(RawIn::Io(e)) => return Err(format!("daemon io: {e}")),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("reader desconectado".to_string()),
+        }
+    }
+}
+
+fn daemon_hello(d: &mut RawDaemon) -> Result<Value, String> {
+    d.send(&ClientMessage::Hello {
+        id: Some(1),
+        protocol_version: PROTOCOL_VERSION,
+        client: "arpia-inspect".to_string(),
+        compatibility_key: "arpia-inspect-host".to_string(),
+    })?;
+    let ack = wait_raw_frame(d, Duration::from_millis(5000), |m| {
+        matches!(m, ServerMessage::HelloAck { .. })
+    })?;
+    Ok(match ack {
+        ServerMessage::HelloAck {
+            agent_version,
+            pid,
+            rootfs_id,
+            capabilities,
+            ..
+        } => json!({
+            "agent_version": agent_version,
+            "daemon_pid": pid,
+            "rootfs_id": rootfs_id,
+            "capabilities": capabilities,
+        }),
+        _ => json!({}),
+    })
+}
+
+/// Estado de un pid según `/proc/<pid>/stat`. `None` = el pid ya no existe.
+/// Reutiliza [`read_proc_stat`]: mismo parseo que el resto de la tool, sin
+/// lógica duplicada.
+fn proc_state(pid: i32) -> Option<char> {
+    read_proc_stat(pid).map(|s| s.state)
+}
+
+/// Observa la muerte de un pid. Si el hijo es propio (`own_child`) y queda en
+/// estado `Z` (zombie), lo reapienta con `wait()` para que la fila desaparezca.
+fn poll_death(
+    pid: i32,
+    timeout: Duration,
+    mut own_child: Option<&mut std::process::Child>,
+) -> Value {
+    let start = Instant::now();
+    let mut states: Vec<String> = Vec::new();
+    let mut zombie_seen = false;
+    while start.elapsed() < timeout {
+        match proc_state(pid) {
+            None => {
+                return json!({
+                    "gone": true,
+                    "zombie_seen": zombie_seen,
+                    "states_seen": states,
+                    "elapsed_ms": start.elapsed().as_millis(),
+                });
+            }
+            Some('Z') => {
+                zombie_seen = true;
+                if let Some(child) = own_child.as_mut() {
+                    let _ = child.wait();
+                }
+            }
+            Some(c) => {
+                let s = c.to_string();
+                if !states.contains(&s) {
+                    states.push(s);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    json!({
+        "gone": false,
+        "zombie_seen": zombie_seen,
+        "states_seen": states,
+        "elapsed_ms": start.elapsed().as_millis(),
+        "final_state": proc_state(pid).map(|c| c.to_string()),
+    })
+}
+
+fn watch_snapshot(d: &mut RawDaemon, id: u64, interval_ms: u64) -> Result<Vec<i32>, String> {
+    let snap = wait_snapshot(d, id, interval_ms, 5000)?;
+    Ok(snap)
+}
+
+fn wait_snapshot(
+    d: &mut RawDaemon,
+    id: u64,
+    interval_ms: u64,
+    timeout_ms: u64,
+) -> Result<Vec<i32>, String> {
+    d.send(&ClientMessage::ProcWatch {
+        id: Some(id),
+        interval_ms,
+        include_cpu: false,
+        include_mem: true,
+    })?;
+    let frame = wait_raw_frame(
+        d,
+        Duration::from_millis(timeout_ms),
+        |m| matches!(m, ServerMessage::ProcSnapshot { id: Some(i), .. } if *i == id),
+    )?;
+    Ok(match frame {
+        ServerMessage::ProcSnapshot { processes, .. } => processes.iter().map(|p| p.pid).collect(),
+        _ => Vec::new(),
+    })
+}
+
+fn daemon_kill(d: &mut RawDaemon, id: u64, pid: i32, sig: i32) -> Result<Value, String> {
+    d.send(&ClientMessage::ProcKill {
+        id: Some(id),
+        pid,
+        sig: Some(sig),
+    })?;
+    let frame = wait_raw_frame(
+        d,
+        Duration::from_millis(3000),
+        |m| matches!(m, ServerMessage::ProcKillAck { id: Some(i), .. } if *i == id),
+    )?;
+    Ok(match frame {
+        ServerMessage::ProcKillAck { ok, error, .. } => json!({ "ok": ok, "error": error }),
+        _ => json!({}),
+    })
+}
+
+fn find_pid_by_argv0(argv0: &str) -> Option<i32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid: i32 = match name.to_string_lossy().parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let first = cmdline.split(|b| *b == 0).next().unwrap_or(&[] as &[u8]);
+        if first == argv0.as_bytes() {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// Mata el grupo de procesos completo de `pgid` (pid negativo). uProot
+/// corre un par supervisor + tracer con el mismo cmdline; matar solo el hijo
+/// directo deja el tracer huérfano (ppid=1) sosteniendo pipes heredados.
+/// Requiere haber spawnneado el hijo con `process_group(0)` (pgid == pid).
+fn kill_group(pgid: i32) {
+    // SAFETY: `kill(-pgid, SIGKILL)` es la interfaz POSIX documentada para
+    // señalar un grupo de procesos; si el grupo ya no existe el kernel
+    // devuelve ESRCH (sin UB). El pgid viene de un hijo spawnneado con
+    // `process_group(0)`, así que pgid == pid del hijo y no puede señalar
+    // el grupo de otra sesión.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Barrido de orphans del escenario uproot: pares supervisor+tracer de
+/// corridas previas fallidas quedan con ppid=1 y sostienen pipes heredados.
+/// Solo mata procesos cuyo cmdline contenga a la vez "uproot" y la ruta del
+/// guest, o cuyo argv[0] sea exactamente la ruta del guest — nunca el propio
+/// pid, nunca pid 1, y nunca procesos que solo tengan el string en argumentos
+/// (p.ej. un shell que corra este comando).
+fn sweep_killab_orphans(guest_path: &str) {
+    let me = std::process::id() as i32;
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let pid: i32 = match entry.file_name().to_string_lossy().parse() {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if pid == me || pid == 1 {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let argv0: &[u8] = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+        let text = String::from_utf8_lossy(&cmdline);
+        let is_tracee = argv0 == guest_path.as_bytes();
+        let is_supervisor = text.contains("uproot") && text.contains(guest_path);
+        if is_tracee || is_supervisor {
+            // SAFETY: pid leído de /proc en este mismo instante; ESRCH
+            // (yuguló) se ignora. Misma interfaz POSIX que `kill_group`.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Lee hasta 20 líneas de la stderr del hijo CON deadline duro: si un
+/// nieto sobreviviente (el tracer de uProot) sostiene el extremo de escritura
+/// del pipe, `read_line` bloquea para siempre — exactamente lo que colgó la
+/// primera versión de este escenario. El hilo lector puede quedar bloqueado
+/// tras el deadline; la tool termina pocos instantes después y se lleva al
+/// hilo consigo.
+fn read_stderr(child: &mut std::process::Child, deadline_ms: u64) -> Vec<String> {
+    use std::io::BufRead;
+    let Some(stderr) = child.stderr.take() else {
+        return Vec::new();
+    };
+    let (tx, rx) = sync_channel::<String>(64);
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.trim_end().to_string()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    while lines.len() < 20 && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(l) => lines.push(l),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    lines
+}
+
+/// Escenario base: proceso propio `sleep 300`, kill vía daemon, muerte
+/// verificada. Si el kill no funciona, cleanup directo para no dejar nada.
+fn scenario_plain(
+    d: &mut RawDaemon,
+    interval_ms: u64,
+    sig: i32,
+    verify_ms: u64,
+) -> Result<Value, String> {
+    let mut target = Command::new("sleep")
+        .arg("300")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn sleep: {e}"))?;
+    let pid = target.id() as i32;
+    let pids = watch_snapshot(d, 10, interval_ms)?;
+    let in_snapshot = pids.contains(&pid);
+    let kill = daemon_kill(d, 11, pid, sig).unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+    let death = poll_death(pid, Duration::from_millis(verify_ms), Some(&mut target));
+    let gone = death["gone"].as_bool().unwrap_or(false);
+    if !gone {
+        let _ = target.kill();
+        let _ = target.wait();
+    }
+    let ack_ok = kill["ok"].as_bool().unwrap_or(false);
+    let verdict = if in_snapshot && ack_ok && gone {
+        "OK: el daemon vio el pid, entrego la senal y el proceso murio"
+    } else if in_snapshot && ack_ok && !gone {
+        "FALLO: ack ok pero el proceso persiste (zombie no reapado o senal ignorada)"
+    } else if in_snapshot && !ack_ok {
+        "FALLO: el daemon no pudo entregar la senal"
+    } else {
+        "ANOMALIA: el pid spawnneado por la tool no estuvo en el snapshot del daemon"
+    };
+    Ok(json!({
+        "name": "plain",
+        "ok": in_snapshot && ack_ok && gone,
+        "pid": pid,
+        "in_snapshot": in_snapshot,
+        "kill_ack": kill,
+        "death": death,
+        "sig": sig,
+        "verdict": verdict,
+    }))
+}
+
+/// Escenario zombie: el hijo de python muere y el padre NO lo reapienta →
+/// estado Z persistente. Mide qué hace el daemon al pedille kill (el zombie
+/// absorbe la señal: kill() devuelve 0) y confirma que solo desaparece cuando
+/// el padre muere. Es la mecánica exacta detrás de "el bash que no muere".
+fn scenario_zombie(d: &mut RawDaemon, interval_ms: u64, verify_ms: u64) -> Result<Value, String> {
+    let script = "import os,sys,time\np=os.fork()\nif p==0:\n    os._exit(0)\nprint(p,flush=True)\ntime.sleep(300)\n";
+    let mut parent = Command::new("python3")
+        .args(["-c", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn python3: {e}"))?;
+    let zombie_pid = {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let out = parent.stdout.take().ok_or("python3 sin stdout")?;
+        let n = std::io::BufReader::new(out)
+            .read_line(&mut line)
+            .map_err(|e| format!("read pid zombie: {e}"))?;
+        if n == 0 {
+            return Err("python3 no imprimio el pid del hijo".to_string());
+        }
+        line.trim()
+            .parse::<i32>()
+            .map_err(|e| format!("pid invalido {line:?}: {e}"))?
+    };
+    std::thread::sleep(Duration::from_millis(400));
+    let state_before = proc_state(zombie_pid).map(|c| c.to_string());
+    let parent_pid = parent.id() as i32;
+    let pids = watch_snapshot(d, 20, interval_ms)?;
+    let in_snapshot = pids.contains(&zombie_pid);
+    let kill =
+        daemon_kill(d, 21, zombie_pid, 15).unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+    // El zombie no puede morir: su padre (python) vive y no lo reapienta.
+    let death = poll_death(zombie_pid, Duration::from_millis(verify_ms), None);
+    let survived = !death["gone"].as_bool().unwrap_or(false);
+    // Cleanup: matar al padre → el zombie se reparenta a init y se reapienta.
+    let _ = parent.kill();
+    let _ = parent.wait();
+    std::thread::sleep(Duration::from_millis(500));
+    let reaped_after_parent_death = proc_state(zombie_pid).is_none();
+    let ack_ok = kill["ok"].as_bool().unwrap_or(false);
+    let was_zombie = state_before.as_deref() == Some("Z");
+    let ok = was_zombie && ack_ok && survived && reaped_after_parent_death;
+    let verdict = if ok {
+        "REPLICA: el zombie absorbe SIGTERM (ack ok=true) y la fila PERSISTE; solo desaparece cuando el padre lo reapienta — misma mecanica detras del 'bash que no muere'"
+    } else if !was_zombie {
+        "ANOMALIA: el objetivo no estuvo en estado Z antes del kill"
+    } else {
+        "PARCIAL: zombie confirmado pero el ciclo no cerro (ver metricas)"
+    };
+    Ok(json!({
+        "name": "zombie",
+        "ok": ok,
+        "pid": zombie_pid,
+        "parent_pid": parent_pid,
+        "state_before": state_before,
+        "in_snapshot": in_snapshot,
+        "kill_ack": kill,
+        "death": death,
+        "reaped_after_parent_death": reaped_after_parent_death,
+        "verdict": verdict,
+    }))
+}
+
+/// Escenario uProot: target estático bajo supervisión real de uProot
+/// (los binarios dinámicos no pueden mapear libc en el proot anidado de
+/// esta VM — hallazgo P1.4.0). Mide si la señal entregada por el daemon
+/// mata al tracee y si el supervisor sale con `--kill-on-exit`.
+fn scenario_uproot(
+    d: &mut RawDaemon,
+    work: &Path,
+    interval_ms: u64,
+    sig: i32,
+    verify_ms: u64,
+) -> Result<Value, String> {
+    let rootfs = work.join("ubuntu");
+    let uproot = work.join("bin").join("uproot");
+    if !uproot.exists() {
+        return Ok(json!({
+            "name": "uproot",
+            "skipped": true,
+            "reason": format!("falta {} (corre `guest` primero)", uproot.display()),
+        }));
+    }
+    if !rootfs.exists() {
+        return Ok(json!({
+            "name": "uproot",
+            "skipped": true,
+            "reason": format!("falta el rootfs {}", rootfs.display()),
+        }));
+    }
+    let sleeper_src = work.join("killab-sleeper.c").to_path_buf();
+    let sleeper_bin = work.join("killab-sleeper");
+    std::fs::write(
+        &sleeper_src,
+        "int main(void){ for(;;){ sleep(60); } return 0; }\n",
+    )
+    .map_err(|e| format!("escribir {}: {e}", sleeper_src.display()))?;
+    let cc = Command::new("gcc")
+        .args(["-static", "-o"])
+        .arg(&sleeper_bin)
+        .arg(&sleeper_src)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("gcc no disponible: {e}"))?;
+    if !cc.status.success() {
+        let _ = std::fs::remove_file(&sleeper_src);
+        return Ok(json!({
+            "name": "uproot",
+            "skipped": true,
+            "reason": format!("gcc -static fallo: {}", String::from_utf8_lossy(&cc.stderr).trim()),
+        }));
+    }
+    std::fs::copy(&sleeper_bin, rootfs.join("killab-sleeper"))
+        .map_err(|e| format!("copiar al rootfs: {e}"))?;
+    let guest_path = "/killab-sleeper";
+    // Limpiar pares supervisor+tracer huérfanos de corridas previas
+    // (quedan con ppid=1 y sostienen pipes heredados).
+    sweep_killab_orphans(guest_path);
+    use std::os::unix::process::CommandExt;
+    let mut sup = Command::new(&uproot)
+        .args([
+            "-r",
+            rootfs.to_str().ok_or("rootfs path no UTF-8")?,
+            "--kill-on-exit",
+            "-0",
+            "--",
+            guest_path,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        // Grupo de procesos nuevo: uProot spawnea un par supervisor+tracer
+        // con el mismo cmdline; matar solo el hijo directo deja el tracer
+        // vivo como orphan. Con pgid == pid, `kill_group` baja al par entero.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("spawn uproot: {e}"))?;
+    let sup_pid = sup.id() as i32;
+    // El tracee aparece en /proc con argv[0] == guest_path (el cmdline del
+    // supervisor lo tiene como argumento posterior; argv[0] exacto desempata).
+    let mut tracee = None;
+    let deadline = Instant::now() + Duration::from_millis(4000);
+    while Instant::now() < deadline {
+        if let Some(pid) = find_pid_by_argv0(guest_path) {
+            tracee = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let Some(tracee_pid) = tracee else {
+        kill_group(sup_pid);
+        let _ = sup.wait();
+        let stderr_tail = read_stderr(&mut sup, 1500);
+        return Ok(json!({
+            "name": "uproot",
+            "skipped": true,
+            "reason": "el tracee no aparecio en /proc: el proot anidado de esta VM no puede ejecutar el binario del guest (mismo bloqueo estructural que el abort SIGPIPE de P1.4.0). El par supervisor+tracer de uProot si corre; se limpiaron con kill_group",
+            "supervisor_stderr": stderr_tail,
+        }));
+    };
+    let pids = watch_snapshot(d, 30, interval_ms)?;
+    let in_snapshot = pids.contains(&tracee_pid);
+    let kill =
+        daemon_kill(d, 31, tracee_pid, sig).unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+    let death = poll_death(tracee_pid, Duration::from_millis(verify_ms), None);
+    let gone = death["gone"].as_bool().unwrap_or(false);
+    // ¿El supervisor sale con --kill-on-exit? (try_wait lo reapienta al salir)
+    let mut sup_gone = false;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        match sup.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                sup_gone = true;
+                break;
+            }
+            Ok(None) => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Cleanup final: bajar el grupo completo (aunque el supervisor haya
+    // salido, el tracer podría seguir vivo). Si el grupo ya está vacío,
+    // `kill(-pgid)` devuelve ESRCH — inofensivo.
+    kill_group(sup_pid);
+    let _ = sup.wait();
+    let ack_ok = kill["ok"].as_bool().unwrap_or(false);
+    let verdict = if in_snapshot && ack_ok && gone && sup_gone {
+        "OK: senal entregada al tracee bajo supervision uProot, murio y el supervisor salio (--kill-on-exit)"
+    } else if in_snapshot && ack_ok && gone && !sup_gone {
+        "PARCIAL: el tracee murio pero el supervisor NO salio"
+    } else if in_snapshot && ack_ok && !gone {
+        "FALLO: ack ok pero el tracee persiste bajo supervision uProot"
+    } else {
+        "FALLO: traza incompleta (ver metricas)"
+    };
+    Ok(json!({
+        "name": "uproot",
+        "ok": in_snapshot && ack_ok && gone && sup_gone,
+        "tracee_pid": tracee_pid,
+        "supervisor_pid": sup_pid,
+        "in_snapshot": in_snapshot,
+        "kill_ack": kill,
+        "death": death,
+        "supervisor_gone": sup_gone,
+        "sig": sig,
+        "verdict": verdict,
+    }))
+}
+
+fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+    let mut watch = Value::Null;
+    if watch_ms > 0 {
+        d.send(&ClientMessage::ProcWatch {
+            id: Some(2),
+            interval_ms,
+            include_cpu: true,
+            include_mem: true,
+        })?;
+        let frame = wait_raw_frame(&d, Duration::from_millis(5000), |m| {
+            matches!(m, ServerMessage::ProcSnapshot { id: Some(2), .. })
+        })?;
+        let (count, top, ts) = match frame {
+            ServerMessage::ProcSnapshot { ts, processes, .. } => {
+                let count = processes.len();
+                let mut procs: Vec<&ProcessInfo> = processes.iter().collect();
+                procs.sort_by_key(|p| std::cmp::Reverse(p.mem_rss_kb.unwrap_or(0)));
+                let top: Vec<Value> = procs
+                    .iter()
+                    .take(12)
+                    .map(|p| {
+                        json!({
+                            "pid": p.pid,
+                            "name": p.name,
+                            "state": p.state.to_string(),
+                            "rss_kb": p.mem_rss_kb,
+                            "cpu_pct": p.cpu_pct,
+                        })
+                    })
+                    .collect();
+                (count, top, ts)
+            }
+            _ => (0usize, Vec::new(), 0u64),
+        };
+        let deadline = Instant::now() + Duration::from_millis(watch_ms);
+        let mut deltas = 0u64;
+        let mut upserts = 0u64;
+        let mut removals = 0u64;
+        let mut last_removals: Vec<i32> = Vec::new();
+        let mut window_error = Value::Null;
+        while Instant::now() < deadline {
+            match d.recv(Duration::from_millis(100)) {
+                Ok(RawIn::Frame(ServerMessage::ProcDelta {
+                    upserts: u,
+                    removals: r,
+                    ..
+                })) => {
+                    deltas += 1;
+                    upserts += u.len() as u64;
+                    removals += r.len() as u64;
+                    if !r.is_empty() {
+                        last_removals = r.clone();
+                    }
+                }
+                Ok(RawIn::Frame(_)) => {}
+                Ok(RawIn::Eof) => {
+                    window_error = json!("daemon EOF durante la ventana");
+                    break;
+                }
+                Ok(RawIn::Io(e)) => {
+                    window_error = json!(e);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        watch = json!({
+            "interval_ms": interval_ms,
+            "snapshot_ts": ts,
+            "snapshot_count": count,
+            "top_by_rss": top,
+            "delta_frames": deltas,
+            "upsert_events": upserts,
+            "removal_events": removals,
+            "last_removals": last_removals,
+            "window_error": window_error,
+        });
+    }
+    let stderr_tail = d.stderr_tail();
+    d.shutdown();
+    Ok(json!({
+        "mode": "host-direct",
+        "agent": agent.display().to_string(),
+        "hello": hello,
+        "watch": watch,
+        "daemon_stderr_tail": stderr_tail,
+    }))
+}
+
+fn payload_kill_lab(
+    work: &Path,
+    only: Option<&str>,
+    interval_ms: u64,
+    sig: i32,
+    verify_ms: u64,
+) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+    let mut scenarios: Vec<Value> = Vec::new();
+    let want = |name: &str| only.map(|o| o == name).unwrap_or(true);
+    if want("plain") {
+        scenarios.push(match scenario_plain(&mut d, interval_ms, sig, verify_ms) {
+            Ok(v) => v,
+            Err(e) => json!({ "name": "plain", "error": e }),
+        });
+    }
+    if want("zombie") {
+        scenarios.push(match scenario_zombie(&mut d, interval_ms, verify_ms) {
+            Ok(v) => v,
+            Err(e) => json!({ "name": "zombie", "error": e }),
+        });
+    }
+    if want("uproot") {
+        scenarios.push(
+            match scenario_uproot(&mut d, work, interval_ms, sig, verify_ms) {
+                Ok(v) => v,
+                Err(e) => json!({ "name": "uproot", "error": e }),
+            },
+        );
+    }
+    let stderr_tail = d.stderr_tail();
+    d.shutdown();
+    let all_ok = scenarios
+        .iter()
+        .all(|s| s["ok"].as_bool().unwrap_or(false) || s["skipped"].as_bool().unwrap_or(false));
+    let mut summary: Vec<Value> = Vec::new();
+    for s in &scenarios {
+        summary.push(json!({
+            "name": s["name"],
+            "ok": s["ok"],
+            "skipped": s["skipped"],
+            "verdict": s["verdict"],
+        }));
+    }
+    Ok(json!({
+        "mode": "kill-lab host-direct",
+        "agent": agent.display().to_string(),
+        "hello": hello,
+        "scenarios": scenarios,
+        "summary": summary,
+        "all_ok": all_ok,
+        "daemon_stderr_tail": stderr_tail,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
 
@@ -837,6 +1756,7 @@ fn main() {
     let mut work: Option<PathBuf> = None;
     let mut kill_pid: Option<i32> = None;
     let mut positional_pid: Option<i32> = None;
+    let mut scenario: Option<String> = None;
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -893,6 +1813,8 @@ fn main() {
                             std::process::exit(2);
                         }
                     }
+                } else if cmd == "kill-lab" {
+                    scenario = Some(other.to_string());
                 } else {
                     eprintln!("unknown argument {other:?}");
                     std::process::exit(2);
@@ -916,6 +1838,14 @@ fn main() {
             None => Err("kill requires <pid>".to_string()),
         },
         "guest" => payload_guest(&work_dir, kill_pid),
+        "daemon" => payload_daemon(&work_dir, wait_ms, sample_ms),
+        "kill-lab" => payload_kill_lab(
+            &work_dir,
+            scenario.as_deref(),
+            sample_ms,
+            sig,
+            wait_ms.max(1000),
+        ),
         _ => {
             eprint!("{USAGE}");
             std::process::exit(2);

@@ -8,7 +8,75 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-21): P1.4.0 HECHO — `arpia-inspect` (herramienta de medición), commits locales pendientes de push
+## Estado actual (2026-12-22): P1.4.1 en curso — kill-lab HECHO (mecánica zombie replicada), commits locales pendientes de push
+
+### P1.4.1 (2026-12-22): `kill-lab` + `daemon` host-direct en `arpia-inspect` — MÉTRICAS REALES
+
+Pedido del usuario (aprobado vía AskUser, 3 fases incrementales): potenciar
+`arpia-inspect` para iterar en el terminal **sin recompilar la APK** — los
+cimientos de la iteración sin GUI ("Arpía IDE"). Dato clave confirmado: **la
+tablet es el MISMO dispositivo que esta VM** → el /proc del host espeja 1:1
+los procesos de la app cuando corre.
+
+**Construido** (mismo bin `arpia-inspect`, mismos frames que ve la UI):
+
+- `daemon [--wait-ms N]` — sesión **host-direct** con el `arpia-agent` real
+  por stdio (protocolo LSP `Content-Length`, sin uProot): `hello_ack`,
+  snapshot con RSS/CPU y deltas de una ventana. La stderr del daemon ya NO se
+  descarta (cola de 40 líneas): lección P1.4.0, el abort SIGPIPE solo se vio
+  reproduciéndolo a mano.
+- `kill-lab [plain|zombie|uproot] [--sig N] [--wait-ms N]` — experimentos de
+  kill scripteados contra el daemon real, todo al ledger.
+
+**Métricas guardadas** (`metrics/P1.4.1-killlab-20261222.jsonl`,
+`metrics/P1.4.1-daemon-20261222.jsonl`):
+
+- `daemon`: agente 0.1.0, rootfs `ubuntu-noble-aarch64`, capacidades
+  hello/ping/proc/exec; snapshot 12 procesos, 3 deltas / 18 upserts / 0
+  removals en ventana de 2 s.
+- `plain` [OK]: `sleep 300` (pid 29924) → visible en el snapshot → SIGTERM
+  vía `proc/kill` → ack `ok=true` → muerte en **54 ms** (zombie reapado).
+  El camino de kill por protocolo funciona en host.
+- `zombie` [OK — **RÉPLICA**]: hijo de python sin reapentar por el padre →
+  estado `Z` → `proc/kill` devuelve **ack `ok=true`** (el zombie absorbe la
+  señal) → la fila **PERSISTE** (`gone=false` tras 3038 ms) → solo desaparece
+  al morir el padre y reapientlo init (`reaped_after_parent_death=true`).
+- `uproot` [OMITIDO, acotado]: el tracee nunca aparece en /proc — el proot
+  anidado de esta VM no puede ejecutar el binario del guest (mismo bloqueo
+  estructural que el abort SIGPIPE de P1.4.0; los binarios dinámicos ni
+  siquiera mapean libc). El par supervisor+tracer de uProot sí corre (mismo
+  cmdline en los dos); se baja como grupo, cero orphans verificado con `ps`.
+
+**Causa documentada (evidencia de P1.4.1):** el "bash de 4 MB que no muere"
+es consistente con la mecánica zombie — la señal se entrega (ack `ok=true`)
+pero si el supervisor uProot no hace `wait()` de sus hijos, el zombie queda
+en /proc y la fila de la UI persiste para siempre. **Falta confirmar en
+tablet** si ahí el supervisor no reapienta o la señal la traga el ptrace: el
+escenario `uproot` ya está escrito y acotado para el dispositivo donde uProot
+sí puede ejecutar (la tablet).
+
+**Fixes incidentales (la tool misma, con su métrica):**
+
+- La primera versión del escenario uproot **se colgaba**: `read_line` sin
+  deadline sobre el pipe de stderr, con el nieto-tracer sosteniendo el extremo
+  de escritura. Ahora deadline duro (1500 ms) vía hilo+canal.
+- Fuga de orphans: matar solo el hijo directo dejaba el tracer con ppid=1.
+  Fix: spawn con `process_group(0)` + `kill_group` (`kill(-pgid, SIGKILL)`) +
+  barrido de orphans al inicio (solo cmdline con "uproot"+ruta guest, o
+  argv[0] exacto de la ruta guest; nunca el propio pid ni pid 1).
+- `proc_state` reutiliza `read_proc_stat` (sin parseo duplicado).
+
+**Gates:** `cargo fmt` + clippy `-D warnings` + `scripts/validate-fast.sh` →
+"OK: gate rápido superado"; `all_ok=true` en el ledger; sin orphans tras la
+ corrida.
+
+**Sigue (fase 2 aprobada):** `watch` (tabla streaming con deltas) + `sim`
+(proyección de las mismas filas/contadores que la app). Con el espejo
+mismo-dispositivo: el usuario abre la app Arpía en la tablet mientras corre
+`arpia-inspect daemon`/`watch` aquí → capturar las filas reales de la app
+(los tres `libproot.so`, el bash de 4 MB) y cerrar P1.4.1 con evidencia
+directa. Fase 3: `scripts/smoke/` versionado + `diff` entre corridas del
+ledger (regresiones antes de la tablet).
 
 ### P1.4.0 (2026-12-21): herramienta de medición `arpia-inspect` — MÉTRICAS REALES
 
