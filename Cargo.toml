@@ -31,3 +31,9 @@ nsh-platform-macos = { version = "0.10.1", default-features = false, features = 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
+
+# Dev profile: line-tables-only debug info. Full DWARF pushed target/ past
+# 40 GB on the tablet (scarce storage); line tables keep panic backtraces
+# useful at a fraction of the size. The release profile (CI APK) is untouched.
+[profile.dev]
+debug = 1
