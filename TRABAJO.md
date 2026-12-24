@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-24): P1.5.x pusheado (CI ✓ run 51493627397, APK listo) + higiene de almacenamiento: 41 GB liberados de `target/`, sccache + `debug = 1` (commit `f6c5eeb` LOCAL, sin pushear — no afecta el APK). Pendiente: aceptación en tablet del socio
+## Estado actual (2026-12-24): APK de P1.5.x **ACEPTADO en tablet** (socio: "muy bien, se siente mucho más rápida") + higiene de almacenamiento (41 GB liberados, sccache + `debug = 1`; commits `f6c5eeb`/`807b1f5`/`e1a2ecd` locales, sin pushear — no afectan el APK). Pendiente fino: confirmar CPU% con quemador (heredado de P1.4.6)
 
 ### Higiene y almacenamiento (2026-12-24)
 
@@ -34,14 +34,17 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   `arpia-ram-pressure.md` actualizada (jobs=4 ya global, no hace falta
   prefijar `CARGO_BUILD_JOBS`).
 
-### P1.5.x — pusheado, pendiente de aceptación (detalle en la sección siguiente)
+### P1.5.x — ACEPTADO en tablet (2026-12-24)
 
 - `c49b977` pusheado: CI **✓** (run 51493627397, 11m46s), artifact
-  `arpia-apk-arm64-v8a` listo para descargar.
-- Pendiente del socio: aceptar el APK de P1.5 (sin cambios visibles — es
-  robustez del núcleo: sin OOM por cola ilimitada, protocolo que se
-  resincroniza, exec con cap, rootfs confiable) y confirmar CPU% con
-  quemador (heredado de P1.4.6).
+  `arpia-apk-arm64-v8a`. **Aceptado por el socio**: "el p1.5 ya esta
+  probado, muy bien, se siente mucho mas rapida".
+- La sensación de velocidad es coherente con **P1.5.1** (conflation: la UI
+  ya no procesa backlog de deltas viejos — siempre trabaja con el snapshot
+  más fresco) + resync de protocolo (el daemon ya no queda mudo tras un
+  frame malo). Percepción del usuario = evidencia real del fix.
+- Pendiente fino heredado de P1.4.6: confirmar CPU% con quemador
+  (`sh -c 'while :; do :; done'` → ~100 % en la vista Tasks).
 - Siguiente frente: P1.4.3 (telemetría de memoria del guest) o lo que
   pida el socio.
 
