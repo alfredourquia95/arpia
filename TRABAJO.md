@@ -2,7 +2,7 @@
 
 Archivo de trabajo vivo: resume qué se está haciendo y qué queda pendiente, para
 no perder contexto si se cierra la sesión del agente o el IDE jcode.
-Complementa a `PLAN.md` (plan normativo) y `proyecto-arpia.txt` (fuente de verdad).
+Complementa a `PLAN.md` (plan normativo), a `proyecto-arpia.txt` (fuente de verdad) y a `FUTURO.md` (futuras implementaciones aún no comprometidas).
 Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 `cargo check --workspace --all-targets`, y check del target Android).
 
