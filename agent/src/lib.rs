@@ -17,9 +17,17 @@
 //!
 //! Motivos:
 //! - El loop principal **nunca puede bloquearse indefinidamente** por el
-//!   watch: si el client deja de leer, el writer se bloquea en `write_all`
-//!   pero el loop principal sigue vivo (el canal `mpsc` de std nunca bloquea
-//!   al emisor: su capacidad crece con la cola).
+//!   watch: si el client deja de leer, el writer se bloquea en `write_all`,
+//!   pero desde P1.5.1 el canal es **acotado** ([`WRITER_QUEUE_CAP`]) y el
+//!   watch **conflaciona**: con la cola llena los deltas periódicos se
+//!   descartan (el próximo tick llega más fresco), así la cola no crece sin
+//!   límite —un client que deja de leer (pero mantiene stdin abierto)
+//!   acumulaba deltas cada ≥300 ms para siempre: OOM gradual en la tablet
+//!   (auditoría Qwen, P1.4.6). El trade-off honesto: las respuestas
+//!   (pong, acks, snapshots, resultados de exec) usan `send` bloqueante —
+//!   nunca se pierden, pero si el client deja de leer de verdad pueden
+//!   bloquear al emisor; cuando el pipe muere (EPIPE) el writer corta el
+//!   lazo y todo se desenreda limpio (§11.8.1).
 //! - Con un `Mutex<W>` compartido, un watch bloqueado en un pipe lleno
 //!   retendría el mutex y congelaría al loop principal: exactamente lo que la
 //!   regla de backpressure de PLAN.md §11.3 (deltas acotados a ≥ 300 ms, solo
@@ -56,7 +64,7 @@
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -77,6 +85,16 @@ mod watch;
 /// bridge del motor ya coalescea a 150 ms).
 const MIN_INTERVAL_MS: u64 = 300;
 
+/// Cota del canal del writer (P1.5.1): con un canal **ilimitado**, un client
+/// que deja de leer (pero mantiene stdin abierto) acumulaba deltas del watch
+/// cada ≥300 ms sin tope — OOM gradual en la tablet (auditoría Qwen,
+/// P1.4.6). Acotado: las respuestas y el snapshot usan `send` bloqueante
+/// (nunca se pierden); los deltas periódicos conflacionan —con la cola
+/// llena se descartan y el próximo tick llega más fresco (ver
+/// [`watch::publish`]). 256 mensajes ≈ colas de ~2.5 MB con deltas grandes:
+/// acotado y de sobra para el loop principal + un watch.
+const WRITER_QUEUE_CAP: usize = 256;
+
 /// Capacidades que este build anuncia en `hello_ack`: solo lo realmente
 /// implementado. `fs-mutate` llega con el explorador (P1.3b, regla dura
 /// §11.2), el supervisor de sesiones PTY también en P1.3b, y el
@@ -85,7 +103,7 @@ const CAPABILITIES: [&str; 4] = ["hello", "ping", "proc", "exec"];
 
 /// Comandos hacia el hilo escritor único (ver doc del módulo). El sentinel
 /// [`WriterCmd::Stop`] existe porque los hilos detached de `exec` clonan el
-/// [`Sender`]: sus clones mantienen vivo al [`Receiver`] incluso después de
+/// [`SyncSender`]: sus clones mantienen vivo al [`Receiver`] incluso después de
 /// que [`run`] regrese, así que el writer no puede depender solo del cierre
 /// del canal para saber que debe flush-ear y morir.
 pub(crate) enum WriterCmd {
@@ -118,13 +136,14 @@ pub(crate) enum WriterCmd {
 ///
 /// - `shutdown` → flush y retorno limpio (exit 0).
 /// - EOF en stdin → retorno limpio (§11.8.1, ver doc del módulo).
-/// - `TooLarge` → se descartan best-effort los bytes anunciados (en chunks
-///   acotados; nunca se asigna el tamaño hostil) para intentar resincronizar
-///   el stream y seguir vivos.
+/// - `TooLarge` → desde P1.5.2 el núcleo ya resincroniza: `read_frame`
+///   consume el resto del bloque de headers y el payload anunciado en
+///   chunks acotados (nunca se asigna el tamaño hostil), así que el stream
+///   queda alineado con el frame siguiente y el daemon sigue vivo.
 /// - `Header`/`Json` → se responde `error { invalid_request }` y se
 ///   **continúa vivos**: un frame corrupto no derriba el daemon mientras el
-///   stream siga vivo. Con `Header` la posición exacta de resincronización es
-///   desconocible; un client bien portado no dispara ese camino.
+///   stream siga vivo. Con `Header` la posición exacta de resincronización
+///   es desconocible; un client bien portado no dispara ese camino.
 ///
 /// # Hijos de `exec` al terminar
 ///
@@ -137,7 +156,7 @@ where
     R: Read + BufRead,
     W: Write + Send,
 {
-    let (msg_tx, msg_rx) = mpsc::channel::<WriterCmd>();
+    let (msg_tx, msg_rx) = sync_channel::<WriterCmd>(WRITER_QUEUE_CAP);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<watch::Cmd>();
     let ident = identity::detect(Path::new("/etc/os-release"));
 
@@ -244,9 +263,11 @@ where
                         // EOF / IO: el peer murió o el pipe se rompió (§11.8.1
                         // no hay PDEATHSIG): auto-terminación limpia.
                         FrameError::UnexpectedEof | FrameError::Io(_) => break 'main,
-                        // Frame gigante: descartar el payload anunciado para
-                        // intentar resincronizar y seguir vivos.
-                        FrameError::TooLarge(n) => skip_payload(input, *n),
+                        // Frame gigante: el núcleo ya resincronizó el stream
+                        // (P1.5.2 — consumió el resto de los headers y el
+                        // payload anunciado en chunks acotados); solo
+                        // responder y seguir vivos, alineados.
+                        FrameError::TooLarge(_) => {}
                         // Header/Json: responder y continuar.
                         FrameError::Header(_) | FrameError::Json(_) => {}
                     }
@@ -278,8 +299,12 @@ where
 }
 
 /// Envía `msg` al writer ignorando la desconexión (writer muerto = el client
-/// se fue; el loop principal verá su EOF/EPIPE y saldrá).
-fn send(tx: &Sender<WriterCmd>, msg: ServerMessage) {
+/// se fue; el loop principal verá su EOF/EPIPE y saldrá). P1.5.1: el canal
+/// es acotado ([`WRITER_QUEUE_CAP`]) —con la cola llena, `send` bloquea
+/// hasta que haya espacio (o hasta que el writer muera y devuelva `Err`):
+/// backpressure honesta para respuestas que no se pueden perder. La
+/// conflation de los deltas periódicos vive en [`watch::publish`].
+fn send(tx: &SyncSender<WriterCmd>, msg: ServerMessage) {
     let _ = tx.send(WriterCmd::Msg(msg));
 }
 
@@ -308,22 +333,6 @@ fn not_implemented(msg: &ClientMessage) -> ServerMessage {
         message: format!(
             "{feature} no está implementado en el esqueleto P1.3a; llega en {milestone}"
         ),
-    }
-}
-
-/// Descarta best-effort `announced` bytes del stream para recuperarse de un
-/// frame mayor a [`arpia_core::agent::MAX_FRAME_BYTES`], en chunks acotados:
-/// el tamaño anunciado puede ser hostil, nunca se asigna lo anunciado.
-fn skip_payload<R: Read>(input: &mut R, announced: usize) {
-    const CHUNK: usize = 64 * 1024;
-    let mut remaining = announced;
-    let mut buf = [0u8; CHUNK];
-    while remaining > 0 {
-        let take = CHUNK.min(remaining);
-        match input.read(&mut buf[..take]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => remaining -= n,
-        }
     }
 }
 

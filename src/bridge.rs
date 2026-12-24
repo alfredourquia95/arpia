@@ -14,6 +14,7 @@
 //! log lines are display-only.
 
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
@@ -37,6 +38,15 @@ pub enum BridgeEvent {
 /// forever — a second engine would publish into the void.
 static EVENTS: RwLock<Option<SyncSender<BridgeEvent>>> = RwLock::new(None);
 
+/// One bridge por proceso (P1.5.8, auditoría Qwen): un segundo `start`
+/// creaba un canal huérfano y un drainer zombie —un `set_interval` de 150 ms
+/// drenando un canal que nadie escribía, para siempre. El único caller es el
+/// body del root (una vez por proceso); el guard hace el invariante
+/// explícito y determinista: el primer `start` gana, los siguientes son
+/// no-ops. Si algún día hay dos engines por proceso, este guard es el punto
+/// a revisar (hoy no existe ese caso).
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 /// Where background threads publish events; `None` before [`start`].
 pub fn event_sender() -> Option<SyncSender<BridgeEvent>> {
     EVENTS.read().ok().and_then(|guard| guard.clone())
@@ -56,6 +66,10 @@ pub fn emit(event: BridgeEvent) {
 /// component — closing that component closes the drainer (PLAN.md P1.1.2
 /// lifecycle), so call it from the root's body.
 pub fn start(store: &AppStore) {
+    if STARTED.swap(true, Ordering::SeqCst) {
+        // Bridge ya en marcha: reutilizar el existente (ver `STARTED`).
+        return;
+    }
     let (tx, rx) = sync_channel::<BridgeEvent>(256);
     if let Ok(mut guard) = EVENTS.write() {
         *guard = Some(tx);

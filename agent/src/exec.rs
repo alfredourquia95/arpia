@@ -10,7 +10,11 @@
 //! fue, el `send` falla y el hilo termina sin pánico.
 //!
 //! stdout/stderr se drenan en dos hilos hijos para que un pipe lleno nunca
-//! deadlockee al proceso hijo (clásico de `wait` con pipes grandes).
+//! deadlockee al proceso hijo (clásico de `wait` con pipes grandes). La
+//! captura está topada a [`MAX_CAPTURE`] por stream (P1.5.3): un `cat` de
+//! un log grande ya no produce un frame mayor al cap de 8 MiB del núcleo
+//! (mataba el stream y obligaba a respawnear el daemon); la truncación se
+//! reporta en el resultado.
 //!
 //! # Timeout
 //!
@@ -42,12 +46,24 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use arpia_core::agent::{ServerMessage, error_codes};
 
 use crate::WriterCmd;
+
+/// Tope de captura por stream (P1.5.3): `read_to_end` sin tope hacía que un
+/// `cat` de un log grande produjera un frame mayor al cap de 8 MiB del
+/// núcleo —el reader lo rechazaba (`TooLarge`), el stream moría y el motor
+/// respanicneaba el daemon (auditoría Qwen, P1.4.6). 512 KiB por stream: el
+/// peor caso de escapeo JSON (`\uXXXX` = 6 bytes por carácter de control,
+/// ~12.5 % de bytes aleatorios) mantiene el frame bajo el cap (~3.5 MiB con
+/// los dos streams + overhead). La truncación se reporta con
+/// `stdout_truncated`/`stderr_truncated` (el child NO se bloquea: más allá
+/// del tope los bytes se leen y se descartan). Un corte en medio de un
+/// carácter UTF-8 multi-byte se reemplaza con U+FFFD (`from_utf8_lossy`).
+const MAX_CAPTURE: usize = 512 * 1024;
 
 /// Parámetros de un `exec/one_shot` ya desacoplados del mensaje.
 pub(crate) struct Request {
@@ -68,7 +84,7 @@ pub(crate) struct Request {
 
 /// Lanza el worker detached de un `exec/one_shot`. Nunca falla visiblemente:
 /// un spawn imposible se reporta como [`ServerMessage::Error`] de IO.
-pub(crate) fn spawn(out: &Sender<WriterCmd>, req: Request) {
+pub(crate) fn spawn(out: &SyncSender<WriterCmd>, req: Request) {
     let out_for_closure = out.clone();
     // El id se copia antes de mover `req` al closure: la ruta de error del
     // spawn lo necesita para correlacionar.
@@ -89,7 +105,7 @@ pub(crate) fn spawn(out: &Sender<WriterCmd>, req: Request) {
 
 /// Worker de un one-shot: corre el comando, drena pipes, aplica timeout y
 /// publica el [`ServerMessage::ExecResult`] (o un error de spawn).
-fn run(out: &Sender<WriterCmd>, req: Request) {
+fn run(out: &SyncSender<WriterCmd>, req: Request) {
     let started = Instant::now();
     let mut command = Command::new(&req.cmd);
     command.args(&req.args);
@@ -140,8 +156,8 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
         Some(timeout_ms) => wait_with_timeout(&mut child, timeout_ms),
     };
 
-    let stdout = join_reader(stdout_rx);
-    let stderr = join_reader(stderr_rx);
+    let (stdout, stdout_truncated) = join_reader(stdout_rx);
+    let (stderr, stderr_truncated) = join_reader(stderr_rx);
     let duration_ms = started.elapsed().as_millis() as u64;
     let code = status.and_then(|status| status.code());
 
@@ -152,6 +168,9 @@ fn run(out: &Sender<WriterCmd>, req: Request) {
         stdout,
         stderr,
         duration_ms,
+        // P1.5.3: el flag solo viaja cuando hubo truncación (None = no).
+        stdout_truncated: stdout_truncated.then_some(true),
+        stderr_truncated: stderr_truncated.then_some(true),
     }));
 }
 
@@ -189,24 +208,47 @@ fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> (Option<ExitStatus>,
     }
 }
 
-/// Hilo que drena un pipe a un canal de un solo uso; el handle joined al
-/// final para no perder la salida cuando el child murió normalmente.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+/// Hilo que drena un pipe a un canal de un solo uso con tope de captura
+/// ([`MAX_CAPTURE`], P1.5.3): más allá del tope los bytes se LEEN y se
+/// descartan (el child nunca se bloquea en un pipe lleno) y se marca
+/// `truncated`. El handle se joined al final para no perder la salida
+/// cuando el child murió normalmente.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut truncated = false;
         if let Some(mut pipe) = pipe {
             // Un error de lectura a mitad de drenaje entrega lo ya capturado.
-            let _ = pipe.read_to_end(&mut buf);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_CAPTURE {
+                            let room = MAX_CAPTURE - buf.len();
+                            let take = n.min(room);
+                            buf.extend_from_slice(&chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
         }
-        buf
+        (buf, truncated)
     })
 }
 
 /// Join del drainer tolerante a pánico: salida vacía es mejor que tumbar el
-/// worker de exec.
-fn join_reader(handle: std::thread::JoinHandle<Vec<u8>>) -> String {
+/// worker de exec. Devuelve `(texto, truncado)`.
+fn join_reader(handle: std::thread::JoinHandle<(Vec<u8>, bool)>) -> (String, bool) {
     handle
         .join()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map(|(bytes, truncated)| (String::from_utf8_lossy(&bytes).into_owned(), truncated))
         .unwrap_or_default()
 }

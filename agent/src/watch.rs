@@ -19,7 +19,7 @@
 //! queda reemplazada sin hilos huérfanos.
 
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 
 use arpia_core::agent::ServerMessage;
 
@@ -53,7 +53,7 @@ pub(crate) struct Request {
 const PROC_DIR: &str = "/proc";
 
 /// Loop del hilo de watch hasta [`Cmd::Stop`] o la muerte del canal.
-pub(crate) fn run(ctrl: Receiver<Cmd>, out: Sender<WriterCmd>) {
+pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
     let mut sampler = Sampler::default();
     let proc_dir = Path::new(PROC_DIR);
 
@@ -70,7 +70,8 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: Sender<WriterCmd>) {
             continue;
         };
 
-        // Snapshot inmediato de la (re)suscripción.
+        // Snapshot inmediato de la (re)suscripción (nunca se pierde:
+        // publish bloqueante, ver doc).
         let processes = sampler.snapshot(proc_dir, req.include_cpu, req.include_mem);
         if publish(
             &out,
@@ -79,6 +80,7 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: Sender<WriterCmd>) {
                 ts: now_ms(),
                 processes,
             },
+            false,
         ) {
             return;
         }
@@ -96,6 +98,7 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: Sender<WriterCmd>) {
                             upserts: delta.upserts,
                             removals: delta.removals,
                         },
+                        true,
                     ) {
                         return;
                     }
@@ -113,6 +116,25 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: Sender<WriterCmd>) {
 
 /// Publica `msg` en el canal del writer. Devuelve `true` si el canal murió
 /// (writer/daemon yéndose): el watch termina sin pánico.
-fn publish(out: &Sender<WriterCmd>, msg: ServerMessage) -> bool {
-    out.send(WriterCmd::Msg(msg)).is_err()
+///
+/// P1.5.1 (conflation): los deltas periódicos usan `try_send` —con la cola
+/// llena ([`crate::WRITER_QUEUE_CAP`]) se **descartan**: el próximo tick
+/// llega más fresco y la cola no crece sin límite si el client deja de
+/// leer (OOM gradual en la tablet, auditoría Qwen). El snapshot es la
+/// excepción: es el único mensaje que materializa la tabla en el UI, así
+/// que usa `send` bloqueante (nunca se pierde; si el writer murió, el
+/// `Err` termina el watch).
+fn publish(out: &SyncSender<WriterCmd>, msg: ServerMessage, periodic: bool) -> bool {
+    let cmd = WriterCmd::Msg(msg);
+    if !periodic {
+        // Snapshot: bloqueante, nunca se pierde.
+        return out.send(cmd).is_err();
+    }
+    match out.try_send(cmd) {
+        Ok(()) => false,
+        // Cola llena = delta conflado (el próximo tick gana); el patrón
+        // cubre ambos variants de `WriterCmd` para ser exhaustivo.
+        Err(TrySendError::Full(WriterCmd::Msg(_))) => false,
+        Err(TrySendError::Full(WriterCmd::Stop)) | Err(TrySendError::Disconnected(_)) => true,
+    }
 }

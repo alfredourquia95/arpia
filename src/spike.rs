@@ -16,17 +16,34 @@ static PREPARE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Runs [`prepare`] on a background thread unless one is already running.
 /// Returns whether this call started it. The flag clears when the run
-/// ends, success or failure — the run reports both through the bridge.
+/// ends —éxito, error o **pánico** (guard RAII, P1.5.8)— y la run reporta
+/// ambos resultados por el bridge.
 pub fn spawn_prepare() -> bool {
     if PREPARE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         bridge::emit(BridgeEvent::Line("preparación ya en curso…".to_string()));
         return false;
     }
     std::thread::spawn(|| {
+        // P1.5.8: el `store(false)` manual después de `prepare()` dejaba el
+        // flag en `true` para siempre si `prepare()` paniqueaba (el hilo
+        // muere antes de la línea) —todos los clicks siguientes reportaban
+        // "preparación ya en curso" hasta reiniciar la app (auditoría
+        // Qwen). El guard limpia en `Drop`, que corre con el unwind del
+        // pánico incluido.
+        let _guard = PrepareGuard;
         prepare();
-        PREPARE_IN_FLIGHT.store(false, Ordering::SeqCst);
     });
     true
+}
+
+/// Limpia [`PREPARE_IN_FLIGHT`] al salir del hilo, incluso en pánico
+/// (P1.5.8): `Drop` corre con el unwind, así el flag nunca queda pegado.
+struct PrepareGuard;
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        PREPARE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Runs [`probe`] on a background thread (the probe stays manual: it

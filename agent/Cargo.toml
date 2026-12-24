@@ -1,6 +1,6 @@
 [package]
 name = "arpia-agent"
-description = "Arpía guest daemon: /proc estructurado, exec one-shot y fs/mutate dentro de uProot (PLAN.md §11.3). Se distribuye como binario estático musl aarch64 embebido como asset del motor (decisión D1)."
+description = "Arpía guest daemon: /proc estructurado, exec one-shot y fs/mutate dentro de uProot (PLAN.md §11.3). Se distribuye como binario glibc static-pie aarch64 (NEEDED=0, P1.5.8: antes decía 'musl' y el asset real es estático glibc vía `crt-static`) embebido como asset del motor (decisión D1; ver scripts/build-agent-asset.sh)."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -9,7 +9,8 @@ publish = false
 # -> core; solo depende de arpia-core (protocolo `agent` y dominio, puros)
 # y `libc` (syscalls puros de Linux: kill(2) para `proc/kill`, P1.3b).
 # No NSH, no Android, no dependencias de plataforma: debe compilar estático
-# para aarch64 sin libc dinámica.
+# para aarch64 sin loader dinámico (glibc static-pie, NEEDED=0 —el asset
+# verificado por scripts/build-agent-asset.sh).
 [dependencies]
 arpia-core = { path = "../core" }
 libc = "0.2"

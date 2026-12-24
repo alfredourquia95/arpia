@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,8 +40,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use arpia_core::agent::{
-    ClientMessage, FrameError, PROTOCOL_VERSION, ProcessInfo, ServerMessage, read_server_message,
-    write_client_message,
+    ClientMessage, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProcessInfo, ServerMessage,
+    read_server_message, write_client_message, write_frame,
 };
 use arpia_core::path_resolver::WorkDirs;
 
@@ -78,7 +79,23 @@ commands:
                    read stime+cutime and the burner showed ~0 %
   exec-lab         regression P1.4.6: exec/one_shot timeout must kill the
                    whole process GROUP — before the fix a background
-                   grandchild held the pipes and ExecResult was late
+                   grandchild held the pipes and ExecResult was late.
+                   Also P1.5.3: capture is capped at 512 KiB with a
+                   `truncated` flag — before the fix a >8 MiB stdout
+                   frame killed the wire (core cap) and respawned the
+                   daemon
+  proto-lab        protocol robustness P1.5.2: ping -> frame with
+                   Content-Length beyond the 8 MiB cap -> ping. Before
+                   the fix the agent's skip_payload left the stream
+                   misaligned (headers + CRLF desync) and the second
+                   ping died as invalid_request; after, core resyncs and
+                   the daemon keeps serving
+  queue-lab        watch memory conflation P1.5.1: subscribe + flood with
+                   churn while reading slowly; before the fix the
+                   writer queue was unbounded (grows with every tick,
+                   OOM on a tablet); after, bounded + conflating.
+                   Long by design (default 300 s): the cap only saturates
+                   after ~520 ticks (~156 s)
   diff <a.jsonl> <b.jsonl>
                    compare the last ledger record per cmd between two
                    runs: changed scalars, by_class deltas and row-name
@@ -90,7 +107,15 @@ flags:
   --sample-ms N    CPU sampling window for procs (default 500)
   --sig N          signal for kill (default 15 = SIGTERM)
   --wait-ms N      kill verification / daemon watch window (default 3000)
+  --secs N         queue-lab flood window (default 300; ≥300 para un veredicto
+                   concluyente — el pipeline absorbe ~900 frames).
+                   daemon/watch use --wait-ms instead
   --work DIR       guest work dir (default $ARPIA_WORK_DIR or /tmp/arpia-inspect-guest)
+
+env:
+  ARPIA_AGENT      use this agent binary instead of the embedded asset for
+                   exec-lab/proto-lab/queue-lab — A/B between agent
+                   versions without touching the asset (P1.5)
 ";
 
 fn now_ms() -> u64 {
@@ -988,6 +1013,47 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                 "FALLO"
             };
             out.push_str(&format!("exec [{tag}] {verdict}\n"));
+            out.push_str(&format!(
+                "    cap-lab: ok={} stdout={} chars truncated={} — {}\n",
+                payload["cap_ok"],
+                payload["cap_stdout_chars"],
+                payload["cap_truncated"],
+                payload["cap_detail"].as_str().unwrap_or("?"),
+            ));
+        }
+        "proto-lab" => {
+            out.push_str(&format!(
+                "PROTO-LAB host-direct (P1.5.2): pong_a={} err_b={} pong_c={} oversized={}\n",
+                payload["pong_a"], payload["err_b"], payload["pong_c"], payload["oversized"],
+            ));
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!("proto-lab [{tag}] {verdict}\n"));
+        }
+        "queue-lab" => {
+            out.push_str(&format!(
+                "QUEUE-LAB host-direct (P1.5.1): secs={} frames={} (snapshot={} delta={}) bound={}\n",
+                payload["secs"],
+                payload["frames"],
+                payload["snapshots"],
+                payload["deltas"],
+                payload["bound"],
+            ));
+            out.push_str(&format!(
+                "    RSS agente: {} → {} → {} kB (inicio → fin del flood → drenado)\n",
+                payload["rss_start_kb"], payload["rss_flood_end_kb"], payload["rss_drained_kb"],
+            ));
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!("queue-lab [{tag}] {verdict}\n"));
         }
         "sim" => {
             out.push_str(&format!(
@@ -1276,6 +1342,16 @@ impl RawDaemon {
         self.stdin.flush().map_err(|e| format!("flush: {e}"))
     }
 
+    /// Frame crudo (payload arbitrario, no un `ClientMessage` tipado): para
+    /// los labs de protocolo (P1.5.2, frame oversized). El writer del agente
+    /// no tiene cap —solo el reader—, así que el frame sale completo y el
+    /// daemon debe rechazarlo + resincronizar.
+    fn send_raw(&mut self, payload: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        write_frame(&mut self.stdin, payload).map_err(|e| format!("write: {e}"))?;
+        self.stdin.flush().map_err(|e| format!("flush: {e}"))
+    }
+
     fn recv(&self, timeout: Duration) -> Result<RawIn, RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
@@ -1299,6 +1375,38 @@ impl RawDaemon {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Binario del agente para los labs host-direct: `ARPIA_AGENT` sobreescribe
+/// el asset embebido (P1.5: A/B rojo-verde entre versiones del daemon sin
+/// tocar el asset —p. ej. `/tmp/arpia-agent-old` contra el arreglado).
+fn lab_agent(dirs: &WorkDirs) -> Result<PathBuf, String> {
+    // `var` + filter: un `ARPIA_AGENT=` vacío cuenta como ausente (no como
+    // ruta ""), para poder desactivarlo con `ARPIA_AGENT= cmd ...`.
+    if let Ok(path) = std::env::var("ARPIA_AGENT")
+        && !path.is_empty()
+    {
+        return Ok(PathBuf::from(path));
+    }
+    arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
+        .map_err(|e| format!("agent asset: {e}"))
+}
+
+/// VmRSS de un pid desde `/proc/<pid>/status` en kB: la métrica de memoria
+/// del `queue-lab` (P1.5.1) —cola ilimitada crece, cola acotada plafona.
+fn proc_rss_kb(pid: u32) -> Result<u64, String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("/proc/{pid}/status: {e}"))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("/proc/{pid}: VmRSS sin valor").to_string());
+        }
+    }
+    Err(format!("/proc/{pid}: VmRSS ausente"))
 }
 
 fn wait_raw_frame(
@@ -2335,17 +2443,25 @@ fn payload_cpu_burn(work: &Path, wait_ms: u64) -> Result<Value, String> {
     }))
 }
 
-/// `exec-lab [--json] [--save F]`: regresión P1.4.6 — el timeout de
-/// `exec/one_shot` debe matar el **árbol** de procesos, no solo al hijo
-/// directo. Antes del fix, los nietos heredaban los pipes y `read_to_end`
-/// bloqueaba hasta EOF: `sh -c 'sleep 8 & wait'` con timeout 800 ms solo
-/// devolvía `ExecResult` tras ~8000 ms, y el hilo detached quedaba colgado
-/// mientras viviera cualquier nieto (en `env.rs` eso cuelga la preparación
-/// del entorno entera).
+/// `exec-lab [--json] [--save F]`: laboratorio de regresión — dos casos
+/// contra el daemon real (host-direct, sin uProot):
+///
+/// 1. **Timeout de grupo (P1.4.6)**: el timeout de `exec/one_shot` debe matar
+///    el **árbol** de procesos, no solo al hijo directo. Antes del fix, los
+///    nietos heredaban los pipes y `read_to_end` bloqueaba hasta EOF:
+///    `sh -c 'sleep 8 & wait'` con timeout 800 ms solo devolvía `ExecResult`
+///    tras ~8000 ms, y el hilo detached quedaba colgado mientras viviera
+///    cualquier nieto (en `env.rs` eso cuelga la preparación del entorno
+///    entera).
+/// 2. **Cap de captura (P1.5.3)**: `head -c 12000000 /dev/urandom` produce
+///    ~12 MB de bytes aleatorios; el escapeo JSON (~12.5 % de chars de
+///    control → `\uXXXX`) hincha el frame más allá del cap de 8 MiB del
+///    núcleo. Antes del fix: el reader rechazaba el frame (TooLarge), el
+///    stream moría y el motor respawnaba el daemon. Después: stdout topado
+///    a 512 KiB con `stdout_truncated=true` y el frame sobrevive.
 fn payload_exec_lab(work: &Path) -> Result<Value, String> {
     let dirs = WorkDirs::new(work.to_path_buf());
-    let agent = arpia_engine::infra::agent_asset::ensure_agent_binary(&dirs.store())
-        .map_err(|e| format!("agent asset: {e}"))?;
+    let agent = lab_agent(&dirs)?;
     let mut d = RawDaemon::spawn(&agent)?;
     let hello = daemon_hello(&mut d)?;
     let timeout_ms: u64 = 800;
@@ -2395,41 +2511,320 @@ fn payload_exec_lab(work: &Path) -> Result<Value, String> {
             }
         }
     }
+    // --- Caso 2: cap de captura (P1.5.3). ---
+    let mut cap_ok = false;
+    let mut cap_stdout_chars = 0usize;
+    let mut cap_truncated: Value = Value::Null;
+    d.send(&ClientMessage::ExecOneShot {
+        id: Some(42),
+        cmd: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "head -c 12000000 /dev/urandom".to_owned()],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout_ms: Some(30_000),
+    })?;
+    let cap_detail = match wait_raw_frame(&d, Duration::from_secs(30), |m| {
+        matches!(m, ServerMessage::ExecResult { id: Some(42), .. })
+    }) {
+        Ok(ServerMessage::ExecResult {
+            stdout,
+            stdout_truncated,
+            ..
+        }) => {
+            cap_stdout_chars = stdout.chars().count();
+            cap_truncated = stdout_truncated.map(|t| json!(t)).unwrap_or(Value::Null);
+            cap_ok = cap_stdout_chars <= 512 * 1024 && stdout_truncated == Some(true);
+            if cap_ok {
+                format!(
+                    "OK: stdout topado a {cap_stdout_chars} chars con truncated=true — el frame (<8 MiB) sobrevivió el wire"
+                )
+            } else {
+                format!(
+                    "FALLO: ExecResult llegó pero stdout={cap_stdout_chars} chars truncated={cap_truncated} — el cap de 512 KiB no se aplicó"
+                )
+            }
+        }
+        Ok(other) => format!("FALLO: frame inesperado en vez de ExecResult id=42: {other:?}"),
+        // Agente viejo: el frame (~15 MB: 12 MB aleatorios + escapeo JSON)
+        // superaba el cap de 8 MiB del núcleo — TooLarge mataba el reader y
+        // el stream moría; el motor respawnaba el daemon.
+        Err(e) => {
+            format!("FALLO: no llegó ExecResult id=42 — el reader murió con el frame (>8 MiB): {e}")
+        }
+    };
+
     d.shutdown();
-    let Some(r) = result else {
-        return Ok(json!({
-            "name": "exec-lab",
-            "ok": false,
-            "timeout_ms": timeout_ms,
-            "hello": hello,
-            "window_error": window_error,
-            "verdict": format!("FALLO: no llegó ExecResult en 20 s ({window_error}) — el worker quedó colgado por un nieto"),
-        }));
+
+    // --- Veredicto: los dos casos. ---
+    let (timeout_ok, killed, duration_ms, code, verdict) = match &result {
+        Some(r) => {
+            let killed = r["killed"].as_bool().unwrap_or(false);
+            let duration_ms = r["duration_ms"].as_u64().unwrap_or(u64::MAX);
+            let code = r["code"].clone();
+            let ok = killed && duration_ms < timeout_ms + 2000;
+            let verdict = if !killed {
+                "FALLO: el timeout no marcó killed=true".to_owned()
+            } else if duration_ms >= timeout_ms + 2000 {
+                format!(
+                    "FALLO: killed=true pero duration_ms={duration_ms} (timeout={timeout_ms}): el grupo no se mató — un nieto sostuvo los pipes y read_to_end bloqueó hasta EOF"
+                )
+            } else {
+                format!(
+                    "OK: el timeout mató el grupo completo en {duration_ms} ms (killed=true, code=None)"
+                )
+            };
+            (ok, killed, duration_ms, code, verdict)
+        }
+        None => (
+            false,
+            false,
+            u64::MAX,
+            Value::Null,
+            format!(
+                "FALLO: no llegó ExecResult en 20 s ({window_error}) — el worker quedó colgado por un nieto"
+            ),
+        ),
     };
-    let killed = r["killed"].as_bool().unwrap_or(false);
-    let duration_ms = r["duration_ms"].as_u64().unwrap_or(u64::MAX);
-    let code = r["code"].clone();
-    let ok = killed && duration_ms < timeout_ms + 2000;
-    let verdict = if !killed {
-        "FALLO: el timeout no marcó killed=true".to_owned()
-    } else if duration_ms >= timeout_ms + 2000 {
-        format!(
-            "FALLO: killed=true pero duration_ms={duration_ms} (timeout={timeout_ms}): el grupo no se mató — un nieto sostuvo los pipes y read_to_end bloqueó hasta EOF"
-        )
-    } else {
-        format!(
-            "OK: el timeout mató el grupo completo en {duration_ms} ms (killed=true, code=None)"
-        )
-    };
+    let ok = timeout_ok && cap_ok;
     Ok(json!({
         "name": "exec-lab",
         "ok": ok,
+        "agent": agent.display().to_string(),
         "timeout_ms": timeout_ms,
         "killed": killed,
         "duration_ms": duration_ms,
         "code": code,
+        "cap_ok": cap_ok,
+        "cap_stdout_chars": cap_stdout_chars,
+        "cap_truncated": cap_truncated,
+        "cap_detail": cap_detail,
         "hello": hello,
         "window_error": window_error,
+        "verdict": verdict,
+    }))
+}
+
+/// `proto-lab [--json] [--save F]`: robustez de protocolo contra un cliente
+/// malformado (P1.5.2). Secuencia: (A) ping → pong; (B) frame con
+/// `Content-Length` fuera del cap de 8 MiB + payload exacto → `invalid_request`;
+/// (C) ping → pong de nuevo.
+///
+/// Pre-fix, (B) dejaba el stream desalineado: el `skip_payload` del agente
+/// consumía `announced` bytes pero el header del frame oversized venía con
+/// `\r\n` pendiente y los bytes del payload sobraban 2 — el ping (C) leía
+/// basura (`xxContent-Length: …`) y respondía `invalid_request` en vez de
+/// pong: el daemon quedaba funcionalmente muerto pero vivo (el motor lo
+/// detectaba recién al siguiente frame). Post-fix, el núcleo resincroniza
+/// (`read_frame` consume resto de headers + payload en chunks acotados de
+/// 64 KiB) y (C) recupera el pong.
+fn payload_proto_lab(work: &Path) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = lab_agent(&dirs)?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+
+    // (A) Ping base: el daemon vivo responde pong.
+    d.send(&ClientMessage::Ping {
+        id: Some(11),
+        ts: now_ms(),
+    })?;
+    let pong_a = wait_raw_frame(&d, Duration::from_secs(5), |m| {
+        matches!(m, ServerMessage::Pong { id: Some(11), .. })
+    });
+
+    // (B) Frame oversized: `Content-Length` = cap+1 con payload exacto. El
+    // writer del agente no tiene cap (solo el reader), así que el frame sale
+    // completo. 8 MiB por el pipe: instantáneo (memoria).
+    let oversized = MAX_FRAME_BYTES + 1;
+    let mut frame = format!("Content-Length: {oversized}\r\n\r\n").into_bytes();
+    frame.resize(frame.len() + oversized, b'x');
+    let sent_b = d.send_raw(&frame);
+
+    // Respuesta esperada: `invalid_request` (el frame era ilegible; sin id).
+    let err_b = wait_raw_frame(&d, Duration::from_secs(10), |m| {
+        matches!(m, ServerMessage::Error { .. })
+    });
+
+    // (C) El examen: ping DESPUÉS del frame oversized. Pre-fix el stream
+    // estaba desalineado y este ping moría (invalid_request en vez de pong).
+    d.send(&ClientMessage::Ping {
+        id: Some(13),
+        ts: now_ms(),
+    })?;
+    let pong_c = wait_raw_frame(&d, Duration::from_secs(5), |m| {
+        matches!(m, ServerMessage::Pong { id: Some(13), .. })
+    });
+    d.shutdown();
+
+    let a_ok = pong_a.is_ok();
+    let b_ok = sent_b.is_ok() && err_b.is_ok();
+    let c_ok = pong_c.is_ok();
+    let c_detail = match &pong_c {
+        Ok(_) => "pong".to_string(),
+        Err(e) => format!("sin pong: {e}"),
+    };
+    let ok = a_ok && b_ok && c_ok;
+    let verdict = if ok {
+        "OK: el ping sobrevivió al frame oversized — el núcleo resincronizó (P1.5.2)".to_string()
+    } else if !b_ok {
+        format!(
+            "FALLO: el frame oversized no se rechazó limpio (send_ok={}, error_response={})",
+            sent_b.is_ok(),
+            err_b.is_ok()
+        )
+    } else {
+        format!(
+            "FALLO: tras el frame oversized el ping final no obtuvo pong ({c_detail}) — stream desalineado (pre-P1.5.2: skip_payload desfasado por headers + \\r\\n)"
+        )
+    };
+    Ok(json!({
+        "name": "proto-lab",
+        "ok": ok,
+        "agent": agent.display().to_string(),
+        "hello": hello,
+        "pong_a": a_ok,
+        "err_b": err_b.is_ok(),
+        "pong_c": c_ok,
+        "oversized": oversized,
+        "verdict": verdict,
+    }))
+}
+
+/// `queue-lab [--secs N] [--json] [--save F]`: conflation de memoria bajo
+/// flood del watch (P1.5.1). Se suscribe al watch con churn (~20 concurrentes
+/// `sleep 0.5`) y durante N segundos lee poco el stdout del agente: el hilo
+/// reader satura su propio canal acotado → el pipe se llena → el writer se
+/// bloquea → la cola del agente se llena.
+///
+/// Pre-fix (canal `mpsc` ilimitado): la cola crecía con cada tick (~3.3/s a
+/// 300 ms) — OOM gradual en la tablet si el client dejaba de leer (auditoría
+/// Qwen). Post-fix (canal acotado a 256 + conflation: deltas descartados
+/// cuando la cola está llena, snapshots nunca): el flood se entrega parcial
+/// y la RSS plafona.
+///
+/// Métricas: frames entregados tras drenar (pre-fix ≈ ticks totales; post-fix
+/// ≈ capacidad del pipeline: 256 cola + 256 canal + ~290 pipe ≈ 800) y RSS
+/// del agente (inicio → fin del flood → drenado). No va al smoke: dura
+/// `--secs` por diseño (default 300 — el pipeline satura tras ~800 frames,
+/// así que el flood necesita ≥900 ticks para ser concluyente); métrica de
+/// hito, se guarda al ledger.
+fn payload_queue_lab(work: &Path, secs: u64) -> Result<Value, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = lab_agent(&dirs)?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let hello = daemon_hello(&mut d)?;
+
+    // Suscripción al watch: desde aquí el lab lee POCO el stdout — el hilo
+    // reader acumula en su canal (cap 256) y se bloquea; el pipe y la cola
+    // del agente absorben el resto. `interval_ms: 0` lo acota el agente a
+    // ≥300 ms.
+    d.send(&ClientMessage::ProcWatch {
+        id: Some(21),
+        interval_ms: 0,
+        include_cpu: true,
+        include_mem: true,
+    })?;
+    // Confirmar la suscripción con el snapshot inicial (si no, el flood
+    // empieza a ciegas).
+    let _ = wait_raw_frame(&d, Duration::from_secs(5), |m| {
+        matches!(m, ServerMessage::ProcSnapshot { .. })
+    });
+
+    let agent_pid = d.child.id();
+    let rss0 = proc_rss_kb(agent_pid)?;
+
+    // Churn: ~20 concurrentes `sleep 0.5` (spawn cada 25 ms) para que cada
+    // delta lleve ~40 upserts/removals (~5-10 KB): flood medible.
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn_stop = Arc::clone(&stop);
+    let churn = std::thread::spawn(move || {
+        let mut kids: Vec<std::process::Child> = Vec::new();
+        while !churn_stop.load(Ordering::SeqCst) {
+            if let Ok(kid) = Command::new("/bin/sleep").arg("0.5").spawn() {
+                kids.push(kid);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            kids.retain_mut(|k| k.try_wait().map(|o| o.is_none()).unwrap_or(true));
+        }
+        for mut k in kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+    });
+
+    std::thread::sleep(Duration::from_secs(secs));
+    stop.store(true, Ordering::SeqCst);
+    let _ = churn.join();
+
+    // RSS en el pico (cola llena, antes de drenar): la métrica que importa.
+    let rss1 = proc_rss_kb(agent_pid)?;
+
+    // Drenado: leer hasta 3 s de silencio (o 90 s máx). Cada frame consumido
+    // deja que el reader jale del pipe y de la cola del agente — lo que llega
+    // es lo que nunca se descartó.
+    let mut frames = 0_u64;
+    let mut deltas = 0_u64;
+    let mut snapshots = 0_u64;
+    let drain_deadline = Instant::now() + Duration::from_secs(90);
+    let mut last_frame = Instant::now();
+    while Instant::now() < drain_deadline && last_frame.elapsed() < Duration::from_secs(3) {
+        match d.recv(Duration::from_millis(200)) {
+            Ok(RawIn::Frame(m)) => {
+                frames += 1;
+                last_frame = Instant::now();
+                match m {
+                    ServerMessage::ProcSnapshot { .. } => snapshots += 1,
+                    ServerMessage::ProcDelta { .. } => deltas += 1,
+                    _ => {}
+                }
+            }
+            Ok(RawIn::Eof) | Ok(RawIn::Io(_)) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let rss2 = proc_rss_kb(agent_pid).unwrap_or(rss1);
+    d.shutdown();
+
+    // Veredicto: pre-fix la cola ilimitada entrega ~ticks (secs/0.3) y
+    // crece con --secs; post-fix (cola acotada + conflation) la entrega
+    // satura en la capacidad del pipeline: cola del agente (256) + canal
+    // del lab (256) + pipe (~290 frames al delta observado ≈ 227 B) ≈ 800.
+    // El flood debe SUPERAR esa capacidad para ser concluyente (de ahí el
+    // default de 300 s = 1000 ticks); el drenaje añade unos segundos de
+    // ticks extra al conteo (el agente sigue muestreando hasta shutdown).
+    let ticks_est = secs * 10 / 3;
+    let bound = 900_u64;
+    let meaningful = ticks_est > bound;
+    let ok = meaningful && (snapshots + deltas) <= bound;
+    let verdict = if !meaningful {
+        format!(
+            "INCONCLUSO: flood de {secs}s (~{ticks_est} ticks) no supera la capacidad del pipeline (~{bound} frames) — usá --secs ≥ 300"
+        )
+    } else if ok {
+        format!(
+            "OK: flood de {secs}s conflado — {frames} frames entregados ≤ {bound} (capacidad del pipeline), RSS {}→{}→{} kB",
+            rss0, rss1, rss2
+        )
+    } else {
+        format!(
+            "FALLO: flood de {secs}s entregó {frames} frames (> {bound}) — la cola ilimitada crece con cada tick (pre-P1.5.1); RSS {}→{}→{} kB",
+            rss0, rss1, rss2
+        )
+    };
+    Ok(json!({
+        "name": "queue-lab",
+        "ok": ok,
+        "agent": agent.display().to_string(),
+        "secs": secs,
+        "hello": hello,
+        "frames": frames,
+        "snapshots": snapshots,
+        "deltas": deltas,
+        "rss_start_kb": rss0,
+        "rss_flood_end_kb": rss1,
+        "rss_drained_kb": rss2,
+        "bound": bound,
         "verdict": verdict,
     }))
 }
@@ -2984,6 +3379,7 @@ fn main() {
     let mut sample_ms: u64 = 500;
     let mut sig: i32 = 15;
     let mut wait_ms: u64 = 3000;
+    let mut secs: u64 = 300;
     let mut work: Option<PathBuf> = None;
     let mut kill_pid: Option<i32> = None;
     let mut positional_pid: Option<i32> = None;
@@ -3019,6 +3415,13 @@ fn main() {
                 Some(v) => wait_ms = v,
                 None => {
                     eprintln!("--wait-ms requires a number");
+                    std::process::exit(2);
+                }
+            },
+            "--secs" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(v) => secs = v,
+                None => {
+                    eprintln!("--secs requires a number");
                     std::process::exit(2);
                 }
             },
@@ -3078,6 +3481,8 @@ fn main() {
         "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
         "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
         "exec-lab" => payload_exec_lab(&work_dir),
+        "proto-lab" => payload_proto_lab(&work_dir),
+        "queue-lab" => payload_queue_lab(&work_dir, secs.max(30)),
         "diff" => match (positional_paths.first(), positional_paths.get(1)) {
             (Some(a), Some(b)) => payload_diff(Path::new(a), Path::new(b)),
             _ => Err("diff requires <old.jsonl> <new.jsonl>".to_string()),

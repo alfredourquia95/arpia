@@ -26,9 +26,17 @@
 #   cpu-burn        — regresión P1.4.6: el agente lee utime+stime de
 #                     /proc/pid/stat (off-by-one corregido); quemador
 #                     user-mode puro debe reportar >50 % (pre-fix: 0.0 %)
-#   exec-lab        — regresión P1.4.6: el timeout de exec/one_shot mata
-#                     el grupo (pre-fix: un nieto sostenía los pipes y el
-#                     resultado llegaba a los 8080 ms con timeout 800)
+#   exec-lab        — regresión P1.4.6 + P1.5.3: el timeout de exec/one_shot
+#                     mata el grupo (pre-fix: un nieto sostenía los pipes y
+#                     el resultado llegaba a los 8080 ms con timeout 800) Y
+#                     la captura topa a 512 KiB con truncated=true (pre-fix:
+#                     12 MB de urandom superaban el cap de 8 MiB y mataban
+#                     el stream)
+#   proto-lab       — regresión P1.5.2: resincronización de protocolo tras
+#                     un frame oversized (ping → Content-Length cap+1 con
+#                     payload exacto → ping). Pre-fix el skip_payload del
+#                     agente quedaba desfasado por los headers restantes y
+#                     el \r\n: el último ping no devolvía pong
 #   feed-kill       — P1.4.4b: el ProcFeed real remueve la fila viva
 #                     (gone) y cuenta el zombie como muerto (~20 s)
 #   diff-self       — mismo ledger contra sí mismo => identical=true
@@ -44,6 +52,7 @@ SCENARIOS=(
   "kill-lab-stopped|90|target/debug/arpia-inspect kill-lab stopped|KILL-LAB host-direct;stopped \[OK\];ack_ok=true;state=killed;gone=true"
   "cpu-burn|60|target/debug/arpia-inspect cpu-burn|CPU-BURN host-direct;cpu-burn \[OK\];max_cpu="
   "exec-lab|60|target/debug/arpia-inspect exec-lab|EXEC-LAB host-direct;exec \[OK\];killed=true;duration_ms="
+  "proto-lab|45|target/debug/arpia-inspect proto-lab|PROTO-LAB host-direct;proto-lab \[OK\];pong_a=true;err_b=true;pong_c=true"
   "feed-kill|90|target/debug/arpia-inspect feed-kill|FEED-KILL;feed-kill \[OK\]"
   "diff-self|20|target/debug/arpia-inspect diff metrics/P1.4.1-daemon-20261222.jsonl metrics/P1.4.1-daemon-20261222.jsonl|identical=true"
 )

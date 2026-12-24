@@ -119,14 +119,48 @@ pub fn ensure_guest_resolv_conf(rootfs: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+/// ¿El marker de "listo" existe y corresponde a lo que esta build
+/// instala (versión, arch y SHA-256)? (P1.5.5)
+///
+/// El fast path viejo solo miraba `bin/bash`: una extracción interrumpida
+/// (muerte de batería o LMK a mitad del unpack) dejaba un rootfs parcial
+/// que se reportaba "listo" para siempre. Con el marker validado, la
+/// ausencia/corrupción/desactualización fuerza la re-extracción completa
+/// (el unpack sobreescribe y el marker se reescribe al final).
+fn ready_marker_valid(target_dir: &Path, arch: UbuntuArch) -> bool {
+    let Ok(marker) = std::fs::read_to_string(target_dir.join(UBUNTU_READY_MARKER)) else {
+        return false;
+    };
+    let mut version = None;
+    let mut arch_field = None;
+    let mut sha256 = None;
+    for line in marker.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "version" => version = Some(value.trim()),
+            "arch" => arch_field = Some(value.trim()),
+            "sha256" => sha256 = Some(value.trim()),
+            _ => {}
+        }
+    }
+    version == Some(UBUNTU_BASE_VERSION)
+        && arch_field == Some(arch.as_str())
+        && sha256 == Some(arch.tarball_sha256())
+}
+
 /// Ensures that `target_dir` contains an Ubuntu Base 24.04.5 rootfs.
 ///
-/// The presence of `bin/bash` is the cache fast path: an existing rootfs is
-/// returned immediately without network access or progress callbacks.
-/// Otherwise the official archive is streamed to a temporary file in
-/// `target_dir`, its SHA-256 is checked before extraction, and
-/// [UBUNTU_READY_MARKER] is written only after a successful unpack. Calling
-/// this again is idempotent.
+/// The cache fast path (P1.5.5) requires BOTH `bin/bash` and a valid
+/// [`UBUNTU_READY_MARKER`] (version + arch + SHA-256 matching this build):
+/// an interrupted extraction leaves no valid marker, so the next call
+/// re-extracts instead of trusting a partial rootfs forever. An existing
+/// rootfs with a valid marker is returned immediately without network
+/// access or progress callbacks. Otherwise the official archive is streamed
+/// to a temporary file in `target_dir`, its SHA-256 is checked before
+/// extraction, and the marker is written only after a successful unpack.
+/// Calling this again is idempotent.
 ///
 /// `progress` receives `(bytes_downloaded, content_length)`; the total is
 /// `None` when the server does not provide it. This function blocks: run it
@@ -138,7 +172,7 @@ pub fn ensure_ubuntu_rootfs(
     progress: impl Fn(u64, Option<u64>),
 ) -> CoreResult<PathBuf> {
     let target_dir = target_dir.as_ref();
-    if target_dir.join("bin/bash").is_file() {
+    if target_dir.join("bin/bash").is_file() && ready_marker_valid(target_dir, arch) {
         // Cached rootfs: still guarantee guest DNS (an install predates the
         // fix, or its resolv.conf is the dangling base symlink).
         ensure_guest_resolv_conf(target_dir)?;
@@ -202,6 +236,19 @@ mod tests {
         let rootfs = temp.path().join("ubuntu");
         std::fs::create_dir_all(rootfs.join("bin")).unwrap();
         std::fs::write(rootfs.join("bin/bash"), b"fake rootfs").unwrap();
+        // P1.5.5: el fast path ahora exige el marker válido (versión + arch
+        // + sha256 de esta build); sin él, una extracción interrumpida se
+        // re-extraería en vez de confiarse para siempre.
+        std::fs::write(
+            rootfs.join(UBUNTU_READY_MARKER),
+            format!(
+                "version={}\narch={}\nsha256={}\n",
+                UBUNTU_BASE_VERSION,
+                UbuntuArch::Amd64.as_str(),
+                UbuntuArch::Amd64.tarball_sha256()
+            ),
+        )
+        .unwrap();
 
         let progress_calls = Cell::new(0);
         for _ in 0..2 {

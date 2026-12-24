@@ -220,9 +220,14 @@ impl UprootExecPort {
         let argv = self.argv(&bin, program, args, cwd);
         let mut command = std::process::Command::new(&argv[0]);
         command.args(&argv[1..]);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
+        // P1.5.7: NO se fija el cwd del proceso host. uProot no hereda el
+        // cwd host al guest (evidencia en la doc de `argv`), el cwd del
+        // guest viaja en `--workdir=<cwd>` dentro de argv, y un
+        // `current_dir(ruta_guest)` aquí era redundante Y una bomba de
+        // tiempo: un caller que pasara una ruta lógica del guest
+        // (p. ej. `/workspace`) recibiría ENOENT en el spawn host
+        // (auditoría Qwen). `process.rs` (adapter host puro) conserva su
+        // `current_dir` —ahí el cwd sí es host y legítimo.
         let output = command
             .output()
             .map_err(|e| CoreError::Io(format!("cannot spawn uProot: {e}")))?;
@@ -249,9 +254,8 @@ impl ExecPort for UprootExecPort {
         let argv = self.argv(&bin, program, args, cwd);
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
+        // P1.5.7: sin `current_dir` host —ver el comentario completo en
+        // `exec_blocking` (más arriba).
         let output = command
             .output()
             .await

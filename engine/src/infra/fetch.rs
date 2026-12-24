@@ -4,15 +4,36 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
+use ureq::{Agent, config::Config};
 
 use arpia_core::error::{CoreError, CoreResult};
 
 pub(crate) static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Agente de descarga con timeouts reales (P1.5.4): `ureq::get()` usaba la
+/// config por defecto, que NO tiene ningún timeout —un servidor estancado
+/// (WiFi inestable, la realidad venezolana) dejaba el hilo de "Preparar
+/// entorno" colgado indefinidamente, sin error ni retry (auditoría Qwen,
+/// P1.4.6). Sin `timeout_global`/`per_call`: una descarga legítima de
+/// ~30 MiB en un enlace lento tarda minutos; lo acotado es cada
+/// **estancamiento**: DNS, conexión, envío y cada lectura del transporte
+/// (30 s sin un byte = error, no hang).
+fn download_agent() -> Agent {
+    Agent::new_with_config(
+        Config::builder()
+            .timeout_resolve(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_send_request(Some(Duration::from_secs(15)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .build(),
+    )
+}
 
 /// Streams `url` into `archive_path`, hashing on the fly, and fails on
 /// SHA-256 mismatch or a short body against `Content-Length`. `progress`
@@ -24,7 +45,8 @@ pub(crate) fn fetch_verified_tarball(
     archive_path: &Path,
     progress: &impl Fn(u64, Option<u64>),
 ) -> CoreResult<()> {
-    let mut response = ureq::get(url)
+    let mut response = download_agent()
+        .get(url)
         .call()
         .map_err(|error| CoreError::Io(format!("cannot download {url}: {error}")))?;
     let total = response.body().content_length();
@@ -78,13 +100,42 @@ pub(crate) fn fetch_verified_tarball(
     Ok(())
 }
 
+/// Valida una ruta de archivo ANTES de unirla al destino (P1.5.6,
+/// defensa en profundidad contra tar-slip): debe ser relativa y no
+/// contener componentes `..`, raíces ni prefijos. `tar::Archive::unpack`
+/// NO previene escrituras fuera de `dst` (documentado en tar 0.4.47);
+/// hasta hoy la única barrera era el SHA-256 pineado del tarball —esta
+/// validación cubre cada entrada por si una build futura cambia de
+/// fuente o un hash se ve comprometido. Riesgo residual aceptado y
+/// documentado: un symlink del archivo apuntando fuera del rootfs
+/// seguido de escrituras a través de él (requeriría un tarball
+/// comprometido de Canonical).
+fn safe_join(target_dir: &Path, path: &Path) -> CoreResult<PathBuf> {
+    let unsafe_path = path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
+    if unsafe_path {
+        return Err(CoreError::Io(format!(
+            "unsafe path in archive: {}",
+            path.display()
+        )));
+    }
+    Ok(target_dir.join(path))
+}
+
 /// Extracts a `.tar.gz` into `target_dir`, preserving symlinks and
 /// materializing hardlinks as copies.
 ///
 /// Ubuntu Base ships hardlinks (perl5.38.2 <-> perl, and others);
 /// `tar::Archive::unpack` fails on Android when the link target does not
 /// exist yet on disk. Regular entries are unpacked first, then hardlinks are
-/// copied from their targets.
+/// copied from their targets. Every path (entry and hardlink) passes
+/// through [`safe_join`] (P1.5.6).
 pub(crate) fn extract_tar_gz(archive_path: &Path, target_dir: &Path) -> CoreResult<()> {
     let file = File::open(archive_path).map_err(|error| {
         io_error(
@@ -125,7 +176,7 @@ pub(crate) fn extract_tar_gz(archive_path: &Path, target_dir: &Path) -> CoreResu
         let path = entry
             .path()
             .map_err(|error| io_error("cannot read an entry path".to_string(), error))?;
-        let dest = target_dir.join(&path);
+        let dest = safe_join(target_dir, &path)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 io_error(
@@ -140,8 +191,8 @@ pub(crate) fn extract_tar_gz(archive_path: &Path, target_dir: &Path) -> CoreResu
     }
 
     for (path, target) in hardlinks {
-        let dest = target_dir.join(&path);
-        let src = target_dir.join(&target);
+        let dest = safe_join(target_dir, &path)?;
+        let src = safe_join(target_dir, &target)?;
         std::fs::copy(&src, &dest).map_err(|error| {
             io_error(
                 format!(

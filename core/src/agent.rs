@@ -27,6 +27,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// no debe hacer al lector asignar memoria sin límite.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Tope de UNA línea de header (P1.5.2): el cap de 8 MiB solo cubría el
+/// payload, y una línea sin `\n` hacía crecer `read_line` sin límite —un
+/// client hostil con una línea de 100 MB asignaba 100 MB (OOM en la
+/// tablet). Los headers del protocolo miden decenas de bytes; 8 KiB sobra.
+const MAX_HEADER_LINE: usize = 8 * 1024;
+
 /// Códigos de [`ServerMessage::Error`].
 pub mod error_codes {
     /// La petición es válida pero esta build todavía no la implementa.
@@ -397,12 +403,23 @@ pub enum ServerMessage {
         /// [`code`](Self::code) `None`).
         #[serde(default, skip_serializing_if = "is_false")]
         killed: bool,
-        /// stdout capturado completo.
+        /// stdout capturado (topado por el agente a `MAX_CAPTURE` por
+        /// stream, P1.5.3: antes `read_to_end` sin tope podía producir un
+        /// frame mayor al cap de 8 MiB y matar el stream).
         stdout: String,
-        /// stderr capturado completo.
+        /// stderr capturado (mismo tope que [`stdout`](Self::stdout)).
         stderr: String,
         /// Duración medida en el guest, en ms.
         duration_ms: u64,
+        /// `Some(true)` cuando stdout superó el tope de captura del agente
+        /// y quedó truncado (P1.5.3). Campo opcional con `serde(default)`:
+        /// clientes viejos lo ignoran sin romperse.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_truncated: Option<bool>,
+        /// `Some(true)` cuando stderr superó el tope de captura del agente
+        /// y quedó truncado (P1.5.3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_truncated: Option<bool>,
     },
     /// Cambio semántico del estado de una sesión PTY (push, sin id).
     #[serde(rename = "session/event")]
@@ -513,25 +530,51 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<(), FrameError
 ///
 /// Consume líneas de header hasta el separador en blanco (`\r\n`), exige
 /// `Content-Length` y lee exactamente N bytes. Otros headers
-/// (p. ej. `Content-Type`) se ignoran.
+/// (p. ej. `Content-Type`) se ignoran. Cada línea de header está acotada a
+/// [`MAX_HEADER_LINE`](const.MAX_HEADER_LINE.html) (P1.5.2): una línea sin
+/// `\n` no puede hacer crecer el lector sin límite.
 ///
 /// # Errors
 /// [`FrameError::Header`] si falta o es malformado el length,
-/// [`FrameError::TooLarge`] si excede [`MAX_FRAME_BYTES`],
+/// [`FrameError::TooLarge`] si excede [`MAX_FRAME_BYTES`] —en ese caso el
+/// stream YA quedó resincronizado (se consumieron el resto de los headers
+/// y el payload anunciado en chunks acotados), P1.5.2—,
 /// [`FrameError::UnexpectedEof`] si el stream termina antes del frame
 /// completo, [`FrameError::Json`] si el payload no es JSON válido y
 /// [`FrameError::Io`] si la lectura falla.
 pub fn read_frame<R: Read + std::io::BufRead>(r: &mut R) -> Result<Value, FrameError> {
     let mut length: Option<usize> = None;
+    let mut oversize: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        let read = r.read_line(&mut line)?;
-        if read == 0 {
-            return Err(FrameError::UnexpectedEof);
+        // Línea acotada (P1.5.2): se lee vía el buffer del `BufRead` con
+        // `take(MAX_HEADER_LINE + 1)` —si la línea supera el tope se corta
+        // ahí sin asignar lo hostil. Los bytes posteriores al `\n` quedan
+        // en el buffer del `BufRead` para el siguiente frame (el iterador
+        // `Bytes` lee de a un byte vía `read_buf`: lo no cedido nunca sale
+        // del buffer interno de `R`).
+        let mut line: Vec<u8> = Vec::new();
+        let mut ended = false;
+        for b in r.bytes().take(MAX_HEADER_LINE + 1) {
+            let b = b.map_err(FrameError::Io)?;
+            if b == b'\n' {
+                ended = true;
+                break;
+            }
+            line.push(b);
         }
-        if line == "\r\n" || line == "\n" {
+        if !ended {
+            return Err(if line.len() > MAX_HEADER_LINE {
+                FrameError::Header(format!(
+                    "header line exceeds the {MAX_HEADER_LINE} byte cap"
+                ))
+            } else {
+                FrameError::UnexpectedEof
+            });
+        }
+        if line.is_empty() || line == b"\r" {
             break;
         }
+        let line = String::from_utf8_lossy(&line);
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| FrameError::Header(format!("no colon in header line {line:?}")))?;
@@ -541,10 +584,23 @@ pub fn read_frame<R: Read + std::io::BufRead>(r: &mut R) -> Result<Value, FrameE
                 .parse()
                 .map_err(|_| FrameError::Header(format!("bad Content-Length {value:?}")))?;
             if n > MAX_FRAME_BYTES {
-                return Err(FrameError::TooLarge(n));
+                oversize = Some(n);
+                break;
             }
             length = Some(n);
         }
+    }
+    if let Some(n) = oversize {
+        // P1.5.2: resincronizar ANTES de reportar. El código viejo devolvía
+        // `TooLarge` dejando en el stream el resto de los headers + el
+        // separador + el payload, y el `skip_payload(n)` del agente caía
+        // `n` bytes desde una posición equivocada (desfasado los headers
+        // sobrantes y el `\r\n`): el siguiente frame se leía desalineado y
+        // el daemon quedaba funcionalmente muerto. Ahora se consumen el
+        // resto del bloque de headers y el payload anunciado en chunks
+        // acotados, así el stream queda alineado con el frame siguiente.
+        resync_after_oversize(r, n);
+        return Err(FrameError::TooLarge(n));
     }
     let length =
         length.ok_or_else(|| FrameError::Header("missing Content-Length header".to_owned()))?;
@@ -554,6 +610,54 @@ pub fn read_frame<R: Read + std::io::BufRead>(r: &mut R) -> Result<Value, FrameE
         _ => FrameError::Io(e),
     })?;
     Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Resincronización best-effort tras un `Content-Length` oversized: consume
+/// el resto del bloque de headers (acotado: 8 KiB por línea y 64 KiB en
+/// total —una cadena hostil de headers infinitos no puede sostener al
+/// lector) y luego el payload anunciado en chunks acotados (nunca se
+/// asigna el tamaño anunciado). Si el stream se acaba o el presupuesto se
+/// agota, deja lo que sea y retorna: el próximo `read_frame` fallará y el
+/// caller respawneará (el contrato de [`FrameError`] ya lo contempla).
+fn resync_after_oversize<R: Read + std::io::BufRead>(r: &mut R, announced: usize) {
+    const CHUNK: usize = 64 * 1024;
+    const HEADER_BUDGET: usize = 64 * 1024;
+
+    // Resto de headers hasta el separador en blanco (o hasta agotar el
+    // presupuesto / el stream).
+    let mut budget = HEADER_BUDGET;
+    'headers: loop {
+        let mut line: Vec<u8> = Vec::new();
+        let mut ended = false;
+        for b in r.bytes().take(MAX_HEADER_LINE + 1) {
+            let Ok(b) = b else { break 'headers };
+            if b == b'\n' {
+                ended = true;
+                break;
+            }
+            line.push(b);
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                break 'headers;
+            }
+        }
+        // Separador en blanco (o línea vacía) = fin del bloque; sin
+        // `\n` = EOF o tope de línea: el best-effort termina acá.
+        if !ended || line.is_empty() || line == b"\r" {
+            break;
+        }
+    }
+
+    // Payload anunciado en chunks: nunca más de CHUNK en memoria.
+    let mut buf = vec![0u8; CHUNK];
+    let mut remaining = announced;
+    while remaining > 0 {
+        let take = CHUNK.min(remaining);
+        match r.read(&mut buf[..take]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => remaining -= n,
+        }
+    }
 }
 
 /// Escribe un [`ClientMessage`] frameado. Ver [`write_frame`].

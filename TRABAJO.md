@@ -8,7 +8,130 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-22): ✕ CERRADO en tablet + APK de P1.4.6 ACEPTADO ("funciona el apk", run 51007056034). Falta confirmar el CPU% con quemador (~100 %). Siguiente frente: P1.5.x (secundarios Qwen) o P1.4.3 (telemetría de memoria del guest)
+## Estado actual (2026-12-23): P1.5.x — lote completo de secundarios Qwen (8 fixes), 3 labs rojo/verde, smoke 14/14, validate-fast ✓. Pendiente: push + APK + aceptación en tablet
+
+### P1.5 — secundarios de la auditoría Qwen: lote completo con evidencia (+8)
+
+Fuente: backlog §P1.4.6 "Secundarios → backlog P1.5.x". Política igual:
+verificar cada uno contra el código, medir rojo antes del fix y verde
+después. Ledger: `metrics/P1.5-20261223.jsonl`.
+
+- **P1.5.1 — cola del writer acotada + conflation.** El canal `mpsc`
+  ilimitado acumulaba deltas cada ≥300 ms si el client dejaba de leer
+  (el "riesgo de descontrol de memoria" de socio): OOM gradual en
+  tablet. Fix: `sync_channel(256)` + `publish()` con conflation —
+  snapshots y respuestas van por `send` bloqueante (nunca se pierden);
+  los deltas periódicos por `try_send` (cola llena = se descartan, el
+  próximo tick llega más fresco).
+  - **Lab nuevo `queue-lab [--secs N]`**: flood con churn (~20
+    `sleep 0.5`) mientras el client lee poco; mide frames entregados
+    tras drenar + RSS del agente (inicio → pico → drenado).
+  - **Trampa de medición descubierta**: el primer par de corridas
+    (`--secs 200`) salió INCONCLUSO — el pipeline completo (cola 256 +
+    canal del lab 256 + pipe ~290 frames al delta observado ≈ 227 B)
+    absorbe ~800 frames ≈ los 666 ticks de 200 s: la conflation nunca
+    se ejerció y ambos agentes entregaron ~800. Además el drenaje
+    añade ticks (el agente sigue muestreando hasta shutdown). El
+    veredicto ahora es de ticks: el flood necesita >900 ticks
+    (`--secs 300`) para ser concluyente; pre-fix entrega ~ticks
+    (crece con `--secs`), post-fix satura en la capacidad del pipeline.
+  - ROJO (agente viejo, `--secs 300`): **1060 frames** entregados
+    (801@200s → 1060@300s — crece con el flood, ≈ ticks) y RSS
+    912→2808 kB (+1.9 MB: la cola ilimitada retiene los deltas).
+  - VERDE (agente nuevo, `--secs 300`): **799 frames** — saturados en
+    la capacidad del pipeline e **idénticos al run de 200 s** (799):
+    la conflation descartó ~200 deltas y la RSS quedó 12→796 kB.
+    Nota de honestidad: el veredicto de estas dos corridas salió con
+    la fórmula vieja (bound 570) por una carrera de build —un
+    `cargo build` pelado no recompila los bins del engine (hace falta
+    `--workspace`) y el job corrió el binario previo a la edición—;
+    los números crudos son válidos (la edición sólo tocó la fórmula)
+    y la corrección quedó como fila `nota-veredicto` en el ledger.
+    Sanity del veredicto nuevo: `--secs 30` → INCONCLUSO
+    (~100 ticks ≤ 900, "usá --secs ≥ 300") ✓.
+  - Dato extra medido: el agente nuevo (static-pie) arranca con
+    **12 kB de RSS** (demand paging) vs 916 kB del dinámico viejo — el
+    footprint base del daemon casi desaparece; lo que crece bajo flood
+    es la muestreación, no la cola.
+- **P1.5.2 — cap de headers + resincronización en el núcleo.**
+  `read_frame` leía los headers con `read_line` sin tope (una línea de
+  100 MB asignaba 100 MB — contradecía la doc del cap de 8 MiB) y tras
+  `TooLarge` dejaba el stream desalineado: el `skip_payload` del agente
+  caía `n` bytes desde una posición equivocada (headers restantes +
+  `\r\n`), así que el siguiente frame se leía basura y el daemon
+  quedaba funcionalmente muerto. Fix: líneas de header acotadas a
+  8 KiB + `resync_after_oversize` (consume el resto de headers con
+  presupuesto de 64 KiB y el payload anunciado en chunks de 64 KiB —
+  nunca asigna lo anunciado); el `skip_payload` del agente sobra y se
+  borró.
+  - **Lab nuevo `proto-lab`**: ping → frame oversized (`Content-Length`
+    = cap+1 con payload exacto) → ping. ROJO (agente viejo): el ping
+    final **no obtenía pong** (`pong_c=false`, stream desalineado —
+    exactamente el bug predicho). VERDE (agente nuevo): `pong_c=true`,
+    el núcleo resincronizó.
+- **P1.5.3 — cap de captura en exec.** `read_to_end` sin tope: un
+  `cat` de un log grande producía un frame mayor al cap de 8 MiB que
+  mataba el stream (el motor respanicneaba el daemon). Fix:
+  `MAX_CAPTURE` 512 KiB por stream (el peor caso de escapeo JSON
+  mantiene el frame bajo el cap); los bytes más allá del tope se LEEN
+  y se descartan (el child nunca se bloquea); flag
+  `stdout_truncated`/`stderr_truncated` en el `ExecResult` (serde
+  opcional — clientes viejos no se rompen).
+  - **exec-lab extendido** con caso cap (`head -c 12000000
+    /dev/urandom`). ROJO (agente viejo): el agente generó un frame de
+    **28.4 MB** (escapeo JSON ×2.4 sobre bytes aleatorios) — el reader
+    murió con `TooLarge` y el stream terminó. VERDE (agente nuevo):
+    stdout topado a 496,639 chars con `truncated=true` y el frame
+    sobrevivió el wire.
+- **P1.5.4 — timeouts ureq reales.** `ureq::get()` usaba la config por
+  defecto **sin ningún timeout**: un servidor estancado (WiFi inestable)
+  colgaba "Preparar entorno" indefinidamente, sin error ni retry. Fix:
+  `download_agent()` con timeout por etapa (DNS 10 s, conexión 10 s,
+  envío 15 s, lectura 30 s) — sin timeout global: una descarga
+  legítima de ~30 MiB en enlace lento tarda minutos; lo acotado es cada
+  **estancamiento**.
+- **P1.5.5 — marker de rootfs validado.** El fast path solo miraba
+  `bin/bash`: una extracción interrumpida (batería/LMK a mitad) dejaba
+  un rootfs corrupto reportado "listo" **para siempre**. Fix:
+  `ready_marker_valid()` exige versión + arch + SHA-256 de esta build;
+  sin marker válido se re-extrae (el unpack sobreescribe y el marker se
+  reescribe al final). Test del fake rootfs actualizado.
+- **P1.5.6 — `safe_join` anti tar-slip.** `tar::Archive::unpack` no
+  previene escrituras fuera de `dst` (documentado en tar 0.4.47); la
+  única barrera era el SHA-256 pineado del tarball. Fix: validación de
+  componentes en cada entrada y hardlink (nada de `..`, raíces ni
+  rutas absolutas). Riesgo residual documentado en el código: symlink
+  comprometido seguido de escritura a través de él (requeriría un
+  tarball de Canonical comprometido).
+- **P1.5.7 — `current_dir` bomba de tiempo eliminado.** Los adapters
+  uProot fijaban el cwd del proceso **host** con una ruta que hoy pasa
+  1:1 pero que un caller podría pasar como ruta guest (`/workspace` →
+  ENOENT en el spawn host). uProot no hereda el cwd host (el cwd del
+  guest viaja en `--workdir` dentro de argv): el `current_dir` era
+  redundante y peligroso. Borrado de ambos adapters; `process.rs`
+  (host puro) lo conserva — ahí el cwd sí es host y legítimo.
+- **P1.5.8 — menores.** `PREPARE_IN_FLIGHT` con guard RAII: un pánico
+  en `prepare()` dejaba el flag en `true` para siempre (todos los
+  clicks siguientes reportaban "preparación ya en curso" hasta reiniciar
+  la app). Guard `STARTED` atómico en `bridge::start`: un segundo
+  `start` creaba un canal huérfano y un drainer zombie (un
+  `set_interval` de 150 ms drenando un canal que nadie escribía, para
+  siempre) — ahora el primer `start` gana y los siguientes son no-ops.
+  `agent/Cargo.toml` decía "musl" y el asset real es glibc static-pie —
+  docs alineadas con `build-agent-asset.sh`.
+
+Gates: `cargo fmt` ✓, validate-fast ✓ (incluye el test del marker y
+clippy con let-chains), smoke **14/14** (nuevo `proto-lab`; `exec-lab`
+cubre ahora timeout + cap). Asset del agente regenerado y verificado
+(hash idéntico antes/después del rebuild — estaba fresco; static-pie
+NEEDED=0 ✓).
+
+Pendiente: push + CI + APK para aceptación en tablet; confirmar CPU%
+con quemador en tablet (heredado de P1.4.6).
+
+---
+
+## Estado anterior (2026-12-22): ✕ CERRADO en tablet + APK de P1.4.6 ACEPTADO ("funciona el apk", run 51007056034). Falta confirmar el CPU% con quemador (~100 %). Siguiente frente: P1.5.x (secundarios Qwen) o P1.4.3 (telemetría de memoria del guest)
 
 ### P1.4.6 — triage de auditoría externa (Qwen): CPU% off-by-one + timeout que no mataba el grupo (+1)
 
