@@ -8,7 +8,46 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-23): P1.5.x — lote completo de secundarios Qwen (8 fixes), 3 labs rojo/verde, smoke 14/14, validate-fast ✓. Pendiente: push + APK + aceptación en tablet
+## Estado actual (2026-12-24): P1.5.x pusheado (CI ✓ run 51493627397, APK listo) + higiene de almacenamiento: 41 GB liberados de `target/`, sccache + `debug = 1` (commit `f6c5eeb` LOCAL, sin pushear — no afecta el APK). Pendiente: aceptación en tablet del socio
+
+### Higiene y almacenamiento (2026-12-24)
+
+- **Limpieza**: `target/` había crecido a **41 GB** (repo 43 GB → **43 MB**;
+  volumen 93 % → 55 %, 50G libres). `.git` sano (13M — sin inflar). Ledger,
+  fuentes y assets intactos (`git status` limpio: `target/` es gitignored).
+- **sccache 0.23.0** (binario oficial aarch64-musl, sha256 verificado contra
+  el digest de GitHub) en `/usr/local/bin/sccache` + **config global**
+  `/home/jcode/.cargo/config.toml` (`CARGO_HOME` compartido con jcode):
+  `rustc-wrapper` + `jobs = 4` (RAM: si el LMK mata jcode, se va la sesión
+  del agente — ver memoria arpia-ram-pressure).
+- **`Cargo.toml`**: `[profile.dev] debug = 1` (solo line tables — el DWARF
+  completo era el mayor consumidor; backtraces de pánico siguen útiles;
+  **perfil release (APK de CI) sin tocar**). Commit `f6c5eeb` **local, sin
+  pushear** (no cambia el APK; viaja en el próximo push).
+- **Medido (build frío real, caché vacía)**: `target/` 41 GB → **3.2 GB
+  (−92 %)**; nsh-base 5.4G→423M, nsh-app-arpia 3.4G→467M, gtk4 1.4G→136M;
+  sccache cacheó 413 deps en **396 MB** (tope por defecto 10G). Regla nueva:
+  `rm -rf target` ahora es **barato** — las deps pegan en caché; los bins y
+  el link NO se cachean (limitación de sccache con el linker — ahí se va el
+  tiempo restante). Stats: `sccache -s`.
+- Memorias: nueva `arpia-build-hygiene.md` (qué cachea, topes, trampas) y
+  `arpia-ram-pressure.md` actualizada (jobs=4 ya global, no hace falta
+  prefijar `CARGO_BUILD_JOBS`).
+
+### P1.5.x — pusheado, pendiente de aceptación (detalle en la sección siguiente)
+
+- `c49b977` pusheado: CI **✓** (run 51493627397, 11m46s), artifact
+  `arpia-apk-arm64-v8a` listo para descargar.
+- Pendiente del socio: aceptar el APK de P1.5 (sin cambios visibles — es
+  robustez del núcleo: sin OOM por cola ilimitada, protocolo que se
+  resincroniza, exec con cap, rootfs confiable) y confirmar CPU% con
+  quemador (heredado de P1.4.6).
+- Siguiente frente: P1.4.3 (telemetría de memoria del guest) o lo que
+  pida el socio.
+
+---
+
+## Estado anterior (2026-12-23): P1.5.x — lote completo de secundarios Qwen (8 fixes), 3 labs rojo/verde, smoke 14/14, validate-fast ✓. Pusheado (`c49b977`); APK pendiente de aceptación en tablet
 
 ### P1.5 — secundarios de la auditoría Qwen: lote completo con evidencia (+8)
 
