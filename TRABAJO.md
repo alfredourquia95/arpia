@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn 101.3 % [OK]) y **P1.5.9 en curso (v2)** — parche IME del terminal ("sh"→"shSh"): v1 vendor+`[patch.crates-io]` falló en CI (el CLI de nsh exige que las deps nsh-* por path estén DENTRO de un checkout); v2 = checkout real `nsh/` (v0.10.1 = b799cb0, la revisión del CLI) + `patches/nsh-ime.patch`, las 5 deps nsh-* por path, CI clonea+aplica. Gate re-validando; sigue: commit + push + APK → socio prueba `sh` en el terminal de tablet
+## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn 101.3 % [OK]) + **P1.5.9b listo en tablet**: parche IME del terminal v2 (checkout `nsh/` + `patches/nsh-ime.patch`) — gate ✓, CI run 51855501962 ✓, **APK 9,444,283 B**; sigue: socio instala y prueba `sh` en el terminal de Arpía (aceptación)
 
 ### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche al checkout `nsh/` (RECUPERADO + rediseñado)
 
@@ -60,10 +60,21 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   verificado 2026-12-24) → el vendor se mantiene hasta que longbridge/nsh
   publique el arreglo (entonces: quitar patch + vendor + exclude y subir
   versión).
-- **Gate workspace (validate-fast)**: v1 (vendor) ✓ superado 2026-12-25
-  (EXIT=0) — pero v1 murió en CI, así que rige v2: gate **re-validando**
-  (recompila nsh desde path). `Cargo.lock`: las 5 deps nsh-* pasan de
-  registry a `path = nsh/crates/*`.
+- **Gate workspace (validate-fast)**: v2c **✓ superado 2026-12-25**
+  (EXIT=0: fmt con `-p` explícito + clippy `-D warnings` + check +
+  tests). Hallazgo: `cargo fmt --all` desciende a las deps path de
+  `nsh/` (upstream va formateado con nightly rustfmt y el estable lo
+  marca) → el gate ahora usa `-p` explícito (app+core+engine+agent).
+  sccache absorbió registry→path (solo 10 compilaciones: nsh-base
+  parcheado + app). `Cargo.lock`: las 5 deps nsh-* pasan de registry a
+  `path = nsh/crates/*`.
+- **CI + APK (v2)**: commit `65fc5f8`, run **51855501962 ✓ success**
+  (2026-12-25) — el paso "Fetch nsh checkout + apply Arpía patch"
+  (tarball v0.10.1 + `patch -p1` + grep del marcador) pasó y
+  `nsh package` aceptó las deps por path al checkout. Artifact
+  `arpia-apk-arm64-v8a`: **9,444,283 bytes**. Pendiente: aceptación en
+  tablet (anotar `sh` en el terminal de Arpía: debe quedar `sh`, no
+  `shSh`, y el backspace debe limpiar).
 - **Nota de recuperación**: el trabajo se hizo el 2026-12-24 21:20–22:29 y la
   sesión lo perdió cuando jcode se cerró a mitad; el handoff no lo incluyó.
   Recuperado el 2026-12-25 desde el log de sesión + memoria
