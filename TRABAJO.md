@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-24): APK de P1.5.x **ACEPTADO en tablet** (socio: "muy bien, se siente mucho más rápida") + higiene de almacenamiento (41 GB liberados, sccache + `debug = 1`; commits `f6c5eeb`/`807b1f5`/`e1a2ecd` locales, sin pushear — no afectan el APK). Pendiente fino: confirmar CPU% con quemador (heredado de P1.4.6)
+## Estado actual (2026-12-24): APK de P1.5.x **ACEPTADO en tablet** (socio: "muy bien, se siente mucho más rápida") + higiene de almacenamiento (41 GB liberados, sccache + `debug = 1`; commits `f6c5eeb`/`807b1f5`/`e1a2ecd` locales, sin pushear — no afectan el APK). **CPU% cerrado headless (2026-12-25): `cpu-burn` 101.3 % en 9 muestras [OK] contra el binario actual + asset del APK verificado con strings exactas del fuente — no queda nada por verificar en tablet**
 
 ### Higiene y almacenamiento (2026-12-24)
 
@@ -43,8 +43,12 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   ya no procesa backlog de deltas viejos — siempre trabaja con el snapshot
   más fresco) + resync de protocolo (el daemon ya no queda mudo tras un
   frame malo). Percepción del usuario = evidencia real del fix.
-- Pendiente fino heredado de P1.4.6: confirmar CPU% con quemador
-  (`sh -c 'while :; do :; done'` → ~100 % en la vista Tasks).
+- **Cerrado (2026-12-25, headless)**: `cpu-burn` con el binario actual →
+  `max_cpu=101.3%`, 9 muestras, [OK] (umbral >50 %); ledger
+  `metrics/P1.4.6-cpuburn-2026-12-25.jsonl`. El asset del APK aceptado fue
+  verificado con las strings exactas del fuente (`stdout_truncated`,
+  "sigue vivo tras SIGKILL") — contiene P1.4.5+P1.4.6+P1.5. No hace falta
+  test en tablet.
 - Siguiente frente: P1.4.3 (telemetría de memoria del guest) o lo que
   pida el socio.
 
