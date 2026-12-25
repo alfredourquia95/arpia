@@ -5,7 +5,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "== fmt =="
-cargo fmt --all --check
+# -p explícito, no --all: --all desciende a las deps por path de nsh/
+# (checkout upstream de nsh, formateado con nightly rustfmt) y el fmt
+# estable lo marca. Solo se formatea lo nuestro: app + core + engine +
+# agent. (P1.5.9b, 2026-12-25.)
+cargo fmt -p nsh-app-arpia -p arpia-core -p arpia-engine -p arpia-agent --check
 
 echo "== clippy =="
 cargo clippy --workspace --all-targets -- -D warnings

@@ -1,0 +1,45 @@
+--- a/crates/nsh-base/src/term/mod.rs
++++ b/crates/nsh-base/src/term/mod.rs
+@@ -286,9 +286,19 @@
+     /// The input's committed text is `text`: what the program does not
+     /// have yet. A hardware key that deletes is bound and sends its bytes;
+     /// a software keyboard's Delete edits the text, a backspace for each
+-    /// character taken off its end. Any other text that does not start
+-    /// with what was sent (the platform's own reset) sends what follows
+-    /// the part they share.
++    /// character taken off its end. Text that does not start with what was
++    /// sent: same length as the sent text, or sharing at least one prefix
++    /// character, means an input-method rewrite (autocapitalization,
++    /// autocorrect, a suggestion) — erase what it does not keep and write
++    /// the new tail (the live path's `rewrite` semantics). No shared
++    /// character and a different length is a platform reset: send what
++    /// follows the part they share.
++    ///
++    /// [Arpía patch, 2026-12-24] Upstream 0.10.1 appended rewrites as-is:
++    /// Android's IME autocapitalizing ("sh" -> "Sh") left "shSh" on the
++    /// program's line, and later backspaces could not clear it (the
++    /// hidden input's tracking diverged from the line). Drop this patch
++    /// when longbridge/nsh ships an equivalent fix.
+     fn commit(&mut self, text: &str) -> String {
+         // The emptying lands as a change that drops the line (what was
+         // typed after it was sent already); typing before it lands goes on
+@@ -312,6 +322,19 @@
+             .take_while(|(a, b)| a == b)
+             .map(|(a, _)| a.len_utf8())
+             .sum();
++        // [Arpía patch] Rewrite vs reset: an input method that rewrote what
++        // was already sent (same length, or a shared prefix of at least one
++        // character — "dont" -> "don't") erases the tail it does not keep
++        // and writes the new one; a shared zero with a different length is
++        // the platform's own reset and appends, as upstream.
++        let shared_chars = self.sent[..shared].chars().count();
++        let sent_chars = self.sent.chars().count();
++        if shared_chars >= 1 || text.chars().count() == sent_chars {
++            let erased = std::iter::repeat_n(BACKSPACE, sent_chars - shared_chars);
++            let typed: String = erased.chain(text[shared..].chars()).collect();
++            text.clone_into(&mut self.sent);
++            return typed;
++        }
+         let typed = text[shared..].to_owned();
+         text.clone_into(&mut self.sent);
+         typed

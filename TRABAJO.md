@@ -8,9 +8,9 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn headless 101.3 % [OK] + asset verificado con strings exactas) y **P1.5.9 recuperado/en curso** — parche IME del terminal (`vendor/nsh-base`, bug "sh"→"shSh" reportado el 24): validado headless (sim 7/7, tests 20/0), gate workspace corriendo. Sigue: commit + push + APK → socio prueba `sh` en el terminal de tablet
+## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn 101.3 % [OK]) y **P1.5.9 en curso (v2)** — parche IME del terminal ("sh"→"shSh"): v1 vendor+`[patch.crates-io]` falló en CI (el CLI de nsh exige que las deps nsh-* por path estén DENTRO de un checkout); v2 = checkout real `nsh/` (v0.10.1 = b799cb0, la revisión del CLI) + `patches/nsh-ime.patch`, las 5 deps nsh-* por path, CI clonea+aplica. Gate re-validando; sigue: commit + push + APK → socio prueba `sh` en el terminal de tablet
 
-### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche `vendor/nsh-base` (RECUPERADO)
+### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche al checkout `nsh/` (RECUPERADO + rediseñado)
 
 - **Reportado por el socio (2026-12-24 21:20)**: al anotar `sh` en el
   terminal de Arpía, el IME de Android lo reescribe a `Sh` y la línea queda
@@ -26,9 +26,33 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   escribir la nueva (semántica `rewrite` que upstream ya usa en el path
   live); compartido 0 con longitud distinta → append clásico (reset de
   plataforma, comportamiento upstream intacto).
-- **Mecánica**: `[patch.crates-io] nsh-base = { path = "vendor/nsh-base" }`
-  + `exclude = ["vendor/nsh-base"]` (fuera del workspace: no se lintea con
-  validate-fast ni hereda perfiles).
+- **Mecánica (v1 — vendor, FALLÓ en CI)**: `[patch.crates-io]` +
+  `vendor/nsh-base` (commit `1e66817`). CI run 51849395014 falló en
+  `nsh package`: *"nsh-app-arpia depends on nsh-base at
+  …/vendor/nsh-base, which is in no nsh checkout"* — el CLI de nsh
+  (nsh-cli `crates.rs:checkout_of`, leído del fuente upstream v0.10.1)
+  exige que TODA dep nsh-* con path esté dentro de un "checkout"
+  (cualquier directorio con `crates/nsh-core/Cargo.toml` en los
+  ancestros) y fuente única (mezclar path+registry para el mismo grafo
+  nsh-* detiene el comando).
+- **Mecánica (v2 — checkout real, vigente)**: las 5 deps nsh-* del app
+  (`nsh-core`, `nsh-base`, `nsh-platform-{linux,macos,windows}`) van
+  **por path** a `nsh/` — checkout de longbridge/nsh **v0.10.1**, que es
+  exactamente la revisión `b799cb0` con la que compila el CLI 0.10.1
+  (verificado: `git rev-parse` del tag). `nsh/` va gitignored (no se
+  commitea); el parche vive en `patches/nsh-ime.patch` (45 líneas, solo
+  `nsh-base/src/term/mod.rs` `commit()` + docs con marcador
+  `[Arpía patch]`) y lo aplica CI con tarball del tag + `patch -p1`
+  (paso "Fetch nsh checkout + apply Arpía patch" en `build` y
+  `release-checks`, con `grep "Rewrite vs reset"` de verificación).
+  **Round-trip verificado**: el parche aplica limpio sobre v0.10.1
+  pristine y produce exactamente el archivo vendorizado que pasó
+  tests 20/0 + gate v1. Resolución validada localmente (réplica de
+  `checkout_of` sobre `cargo metadata --no-deps`: las 5 deps → checkout
+  único `nsh/` ✓). `exclude = ["nsh"]` (fuera del workspace: no se
+  lintea con validate-fast ni hereda perfiles). Al publiquar
+  longbridge/nsh el arreglo: quitar el parche, las deps por path y el
+  paso de CI; volver a deps de registry.
 - **Validación**: simulación de la regla **7/7 PASO**
   (`/tmp/sinktext-sim/sim2.rs`); tests del crate `term::tests` **20/0**
   (re-verificado 2026-12-25, `CARGO_TARGET_DIR=/tmp/nshb-target`, debug=1);
@@ -36,10 +60,10 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   verificado 2026-12-24) → el vendor se mantiene hasta que longbridge/nsh
   publique el arreglo (entonces: quitar patch + vendor + exclude y subir
   versión).
-- **Gate workspace (validate-fast)**: **✓ superado 2026-12-25** (EXIT=0: fmt +
-  clippy `-D warnings` + check host y Android con el parche activo; vendor
-  excluido del workspace por diseño). `Cargo.lock` actualizado (nsh-base
-  pasa de registry a `path = vendor/nsh-base`).
+- **Gate workspace (validate-fast)**: v1 (vendor) ✓ superado 2026-12-25
+  (EXIT=0) — pero v1 murió en CI, así que rige v2: gate **re-validando**
+  (recompila nsh desde path). `Cargo.lock`: las 5 deps nsh-* pasan de
+  registry a `path = nsh/crates/*`.
 - **Nota de recuperación**: el trabajo se hizo el 2026-12-24 21:20–22:29 y la
   sesión lo perdió cuando jcode se cerró a mitad; el handoff no lo incluyó.
   Recuperado el 2026-12-25 desde el log de sesión + memoria
