@@ -8,7 +8,43 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-24): APK de P1.5.x **ACEPTADO en tablet** (socio: "muy bien, se siente mucho más rápida") + higiene de almacenamiento (41 GB liberados, sccache + `debug = 1`; commits `f6c5eeb`/`807b1f5`/`e1a2ecd` locales, sin pushear — no afectan el APK). **CPU% cerrado headless (2026-12-25): `cpu-burn` 101.3 % en 9 muestras [OK] contra el binario actual + asset del APK verificado con strings exactas del fuente — no queda nada por verificar en tablet**
+## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn headless 101.3 % [OK] + asset verificado con strings exactas) y **P1.5.9 recuperado/en curso** — parche IME del terminal (`vendor/nsh-base`, bug "sh"→"shSh" reportado el 24): validado headless (sim 7/7, tests 20/0), gate workspace corriendo. Sigue: commit + push + APK → socio prueba `sh` en el terminal de tablet
+
+### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche `vendor/nsh-base` (RECUPERADO)
+
+- **Reportado por el socio (2026-12-24 21:20)**: al anotar `sh` en el
+  terminal de Arpía, el IME de Android lo reescribe a `Sh` y la línea queda
+  `shSh`; el backspace deja de limpiar.
+- **Causa**: `SinkText::commit()` de nsh-base 0.10.1 (`src/term/mod.rs`)
+  añade el texto entero cuando el input oculto no coincide con lo ya enviado.
+  El IME latino no dispara eventos de composición (`send_composing(true)`
+  tampoco ayuda — verificado), así que la reescritura llega por `commit()`
+  como append → `shSh`, y el tracking del input oculto diverge de la línea
+  real (backspace muerto).
+- **Parche** (único cambio, `commit()`): misma longitud o prefijo compartido
+  ≥ 1 carácter → reescritura del IME: borrar la cola que no se conserva +
+  escribir la nueva (semántica `rewrite` que upstream ya usa en el path
+  live); compartido 0 con longitud distinta → append clásico (reset de
+  plataforma, comportamiento upstream intacto).
+- **Mecánica**: `[patch.crates-io] nsh-base = { path = "vendor/nsh-base" }`
+  + `exclude = ["vendor/nsh-base"]` (fuera del workspace: no se lintea con
+  validate-fast ni hereda perfiles).
+- **Validación**: simulación de la regla **7/7 PASO**
+  (`/tmp/sinktext-sim/sim2.rs`); tests del crate `term::tests` **20/0**
+  (re-verificado 2026-12-25, `CARGO_TARGET_DIR=/tmp/nshb-target`, debug=1);
+  upstream 0.11.0 **no** lo arregla (diff `term/` solo scroll/untracked,
+  verificado 2026-12-24) → el vendor se mantiene hasta que longbridge/nsh
+  publique el arreglo (entonces: quitar patch + vendor + exclude y subir
+  versión).
+- **Gate workspace (validate-fast)**: **✓ superado 2026-12-25** (EXIT=0: fmt +
+  clippy `-D warnings` + check host y Android con el parche activo; vendor
+  excluido del workspace por diseño). `Cargo.lock` actualizado (nsh-base
+  pasa de registry a `path = vendor/nsh-base`).
+- **Nota de recuperación**: el trabajo se hizo el 2026-12-24 21:20–22:29 y la
+  sesión lo perdió cuando jcode se cerró a mitad; el handoff no lo incluyó.
+  Recuperado el 2026-12-25 desde el log de sesión + memoria
+  `arpia-nsh-vendor.md` + artefactos en `/tmp`. Lección: los handoffs deben
+  declarar el trabajo sin commitear.
 
 ### Higiene y almacenamiento (2026-12-24)
 

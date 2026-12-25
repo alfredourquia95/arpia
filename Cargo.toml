@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 members = ["core", "engine", "agent"]
+# nsh-base vendorizado (parche P1.5.9): fuera del workspace — no se lintea
+# con validate-fast ni hereda perfiles; se consume solo vía [patch.crates-io].
+exclude = ["vendor/nsh-base"]
 
 [workspace.package]
 version = "0.1.0"
@@ -37,3 +40,10 @@ nsh-platform-windows = { version = "0.10.1", default-features = false, features 
 # useful at a fraction of the size. The release profile (CI APK) is untouched.
 [profile.dev]
 debug = 1
+
+# nsh-base 0.10.1 vendorizado con el parche de Arpía (P1.5.9): term/mod.rs
+# commit() ya no añade los reescritos del IME — la autocapitalización de
+# Android convertía "sh" en "shSh" y el backspace dejaba de limpiar la línea.
+# Quitar esta sección y vendor/ cuando longbridge/nsh publique el arreglo.
+[patch.crates-io]
+nsh-base = { path = "vendor/nsh-base" }
