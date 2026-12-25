@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-25): CPU% **cerrado** (cpu-burn 101.3 % [OK]) + **P1.5.9b listo en tablet**: parche IME del terminal v2 (checkout `nsh/` + `patches/nsh-ime.patch`) — gate ✓, CI run 51855501962 ✓, **APK 9,444,283 B**; sigue: socio instala y prueba `sh` en el terminal de Arpía (aceptación)
+## Estado actual (2026-12-25): **P1.5.9 CERRADO — aceptado en tablet** ("si sirvió": anotar `sh` queda `sh`, backspace limpia). CPU% cerrado (cpu-burn 101.3 % [OK]). Todo pusheado. Sigue a criterio del socio: P1.4.3 (telemetría de memoria del guest) o ítems de FUTURO.md (F.1–F.5)
 
 ### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche al checkout `nsh/` (RECUPERADO + rediseñado)
 
@@ -72,9 +72,12 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   (2026-12-25) — el paso "Fetch nsh checkout + apply Arpía patch"
   (tarball v0.10.1 + `patch -p1` + grep del marcador) pasó y
   `nsh package` aceptó las deps por path al checkout. Artifact
-  `arpia-apk-arm64-v8a`: **9,444,283 bytes**. Pendiente: aceptación en
-  tablet (anotar `sh` en el terminal de Arpía: debe quedar `sh`, no
-  `shSh`, y el backspace debe limpiar).
+  `arpia-apk-arm64-v8a`: **9,444,283 bytes**.
+- **ACEPTADO en tablet (2026-12-25)**: socio instaló el artifact y
+  anotó `sh` → quedó `sh` y el backspace limpia ("si sirvió").
+  **P1.5.9 CERRADO.** Nota de instalación: la primera vez el fix no
+  se reflejó; al reinstalar sí — si un APK nuevo no muestra el cambio
+  en tablet, reinstalar antes de reportar fallo.
 - **Nota de recuperación**: el trabajo se hizo el 2026-12-24 21:20–22:29 y la
   sesión lo perdió cuando jcode se cerró a mitad; el handoff no lo incluyó.
   Recuperado el 2026-12-25 desde el log de sesión + memoria
