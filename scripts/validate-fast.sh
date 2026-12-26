@@ -4,6 +4,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+echo "== mapa =="
+# MAPA.md es navegación viva: un mapa que apunta a archivos que ya no existen
+# engaña más que no tener mapa. No compila nada → va primero, falla barato.
+python3 scripts/check-map-paths.py
+
 echo "== fmt =="
 # -p explícito, no --all: --all desciende a las deps por path de nsh/
 # (checkout upstream de nsh, formateado con nightly rustfmt) y el fmt

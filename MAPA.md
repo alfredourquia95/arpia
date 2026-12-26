@@ -105,7 +105,8 @@ graph TD
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
 | `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
-| `scripts/validate-fast.sh` | Gate local: fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
+| `scripts/validate-fast.sh` | Gate local: rutas de MAPA + fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
+| `scripts/check-map-paths.py` | Verifica que las rutas citadas en este mapa existan (lo llama validate-fast; rojo = mapa obsoleto) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
 | `scripts/smoke/` | Escenarios de smoke |
 | `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |

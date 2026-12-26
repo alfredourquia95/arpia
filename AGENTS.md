@@ -64,6 +64,10 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
   solo checks — `validate-fast.sh`, `arpia-inspect` (kill-lab, queue-lab,
   cpu-burn, watch) y escenarios smoke. `nsh/` (vendor) conserva los tests
   upstream propios.
+- **La documentación se sostiene con checks, no con disciplina**: lo que se
+  pueda verificar máquina, va al gate (`scripts/check-map-paths.py` verifica
+  que `MAPA.md` no apunte a archivos borrados). Todo check nuevo se prueba en
+  **rojo** antes de confiarse: inyectar el error y ver que el gate lo pilla.
 - Iteración headless antes que APK: `arpia-inspect` contra el agente real por
   stdio. **Un APK de aceptación por ciclo, nunca por iteración.**
 - Entorno: `jobs = 4` global en `~/.cargo/config.toml` (NO prefijar
