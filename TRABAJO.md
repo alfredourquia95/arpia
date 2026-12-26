@@ -12,10 +12,16 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ### nsh 0.11.1 — resultado del PR (2026-12-26)
 
-- **CI**: run `51961142522` **success** (15m14s) en la rama; artifact
-  `arpia-apk-arm64-v8a` = **9,859,796 bytes** (9.86 MB, +168 KB vs los
-  9,691,476 del build 2). El job `release-checks` queda `skipping` en
-  `pull_request` (comportamiento esperado: corre en main/tag).
+- **CI**: dos runs en la rama, ambos **success** — `51961142522` (15m14s, el
+  del commit de código) y `51964611022` (6m25s, caché caliente, tras el
+  commit de docs). El artifact `arpia-apk-arm64-v8a` mide **9,859,796 B** y
+  **9,859,793 B** respectivamente: mismo APK salvo 3 B de timestamp.
+  **Autoritativo: el del run en el HEAD de la rama** (descargar el más
+  reciente del PR). +168 KB vs los 9,691,476 del build 2.
+- **Aprendizado de plataforma**: en `pull_request` el `paths-ignore` se
+  evalúa sobre el **diff total del PR**, no sobre el push → un commit
+  docs-only encima de una rama de código **sí dispara el workflow** (~6 min).
+  No hay forma de colar docs en un PR de código sin gastar otro CI.
 - **Revisión `pr-review-expert`** sobre el diff: **0 MUST FIX**
   (comentario en el PR). Verificaciones hecha: coherencia mecánica de las 5
   superficies, `checkout_of` del CLI, y que los SHA-256 pineados son los del
