@@ -58,6 +58,28 @@ owners, sin resolución de conversaciones).
 
 ---
 
+## Higiene de la metodología (2026-12-26, en curso)
+
+Tras la revisión externa de la metodología (DeepSeek), dos frentes:
+
+1. **`TRABAJO.md` partido** — de 1993 a 76 líneas, sin pérdida de contenido
+   (las 1682 líneas con contenido del tramo movido verificadas línea a línea
+   contra `git show`). La historia vive en `docs/historial/`. Mergeado
+   directo a main (`176fc55`, docs-only `[skip ci]`).
+2. **`scripts/check-map-paths.py`** — `MAPA.md` pasa de mantenerse por
+   disciplina a tener check automático: 101 rutas verificadas, 0 faltantes.
+   Probado **en rojo** (2 rutas falsas inyectadas → EXIT=1) antes de
+   confiarse. Va como primer paso de `validate-fast.sh`. En rama
+   `chore/check-map-paths`.
+
+Pendiente de la misma revisión (propuesto, **no** aprobado aún): criterio
+explícito de cuándo hace falta un ADR, backlog con IDs y disparadores
+(empezando por el parche IME, cuyo disparador —diff de `term/` contra el
+pristine— hoy lo ejecuta una persona), y la regla anti-`--admin` (si se usa
+dos veces por la misma causa, es un bug del flujo).
+
+---
+
 ## Histórico
 
 Aquí solo vive **el estado actual y lo en progreso**. El detalle por fases y
