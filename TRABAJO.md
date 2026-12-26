@@ -8,7 +8,27 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **nsh 0.11.0 → 0.11.1 — bump hecho, gates verdes, va en rama + PR hasta el APK** (pedido del socio: "sigue el patrón del plan, hasta el apk"). Es el **primer PR de código** bajo la metodología → valida en vivo el trigger `pull_request`. Antes: metodología colaborativa ACTIVA (PR #2 `f55fb3b`) y nsh 0.11.0 CERRADO (APK build 2 aceptado en tablet).
+## Estado actual (2026-12-26): **nsh 0.11.0 → 0.11.1 — PR #3 abierto con CI verde y APK build 3 listo para tablet** (rama `chore/nsh-0.11.1`, commit `178849a`, run 51961142522 ✓ 15m14s, artifact 9,859,796 B). **NO mergeado**: el socio prueba en tablet y dice "mergeale". Fue el **primer PR de código** bajo la metodología → el trigger `pull_request` quedó **validado en vivo** (disparó solo, sin dispatch). Antes: metodología colaborativa ACTIVA (PR #2 `f55fb3b`) y nsh 0.11.0 CERRADO (APK build 2 aceptado).
+
+### nsh 0.11.1 — resultado del PR (2026-12-26)
+
+- **CI**: run `51961142522` **success** (15m14s) en la rama; artifact
+  `arpia-apk-arm64-v8a` = **9,859,796 bytes** (9.86 MB, +168 KB vs los
+  9,691,476 del build 2). El job `release-checks` queda `skipping` en
+  `pull_request` (comportamiento esperado: corre en main/tag).
+- **Revisión `pr-review-expert`** sobre el diff: **0 MUST FIX**
+  (comentario en el PR). Verificaciones hecha: coherencia mecánica de las 5
+  superficies, `checkout_of` del CLI, y que los SHA-256 pineados son los del
+  release (contra tarballs descargados).
+- **Ledger**: `metrics/nsh-0.11.1-20261226.jsonl` → **+3** (bump,
+  verificación, CI).
+
+**Siguiente (lo espera el socio):** side-load del artifact en tablet →
+probar **`sh` en el terminal** (el parche IME debe seguir dando `sh` y el
+backspace limpia) + comportamiento general; el primer arranque re-descarga
+~85 MB del toolchain del guest (el marker de versión cambió, por diseño).
+Con el "mergeale": `gh pr merge 3 --squash --delete-branch` y **verificar que
+el run de main exista** (dispatch manual si falta — la anomalía del 2026-12-26).
 
 ## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, en curso)
 
@@ -56,10 +76,11 @@ funciona (sin PR ni APK de aceptación en este ciclo).
 - sccache: **caché fría** (0 hits / 115 requests, 0 failures) → el build
   tardó 19m18s frente a los 11m25s del bump 0.11.0 (que tuvo 141 hits).
 
-**Sigue (flujo AGENTS.md):** rama `chore/nsh-0.11.1` → PR a main → el CI con
-trigger `pull_request` construye el APK firmado **build 3** como artifact
-para que el socio lo side-load en tablet y pruebe **antes** de mergear. Tras
-el merge: verificar que el run de main exista (dispatch manual si falta).
+**Flujo recorrido (AGENTS.md):** rama `chore/nsh-0.11.1` → gates
+(`validate-fast.sh` + `cargo build --workspace`) → ledger → gates
+`commit-craft` (secret_gate CLEAN + message_linter CLEAN) → push → **PR #3**
+con la plantilla → CI `pull_request` → APK artifact. **Pausado aquí a
+pedido del socio ("hasta el apk")**: el merge es suyo tras probar en tablet.
 
 ## Metodología colaborativa (2026-12-26) — bootstrap
 
