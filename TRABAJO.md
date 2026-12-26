@@ -58,7 +58,7 @@ owners, sin resolución de conversaciones).
 
 ---
 
-## Higiene de la metodología (2026-12-26, en curso)
+## Higiene de la metodología (2026-12-26, **cerrada**)
 
 Tras la revisión externa de la metodología (DeepSeek), dos frentes:
 
@@ -67,10 +67,15 @@ Tras la revisión externa de la metodología (DeepSeek), dos frentes:
    contra `git show`). La historia vive en `docs/historial/`. Mergeado
    directo a main (`176fc55`, docs-only `[skip ci]`).
 2. **`scripts/check-map-paths.py`** — `MAPA.md` pasa de mantenerse por
-   disciplina a tener check automático: 101 rutas verificadas, 0 faltantes.
-   Probado **en rojo** (2 rutas falsas inyectadas → EXIT=1) antes de
-   confiarse. Va como primer paso de `validate-fast.sh`. En rama
-   `chore/check-map-paths`.
+   disciplina a tener check automático: **101 rutas verificadas, 0 faltantes**.
+   Probado **en rojo** (2 rutas falsas inyectadas → EXIT=1 señalando la línea)
+   antes de confiarse. Va como primer paso de `validate-fast.sh` (falla en
+   ms, antes de los ~5 min de compilación). PR #4 → merge `4cd5679`, CI de
+   main ✓ `51990933575`.
+
+**Regla nueva que dejó:** la documentación se sostiene con checks, no con
+disciplina — todo check nuevo se prueba en rojo antes de confiarse
+(AGENTS.md §Medición).
 
 Pendiente de la misma revisión (propuesto, **no** aprobado aún): criterio
 explícito de cuándo hace falta un ADR, backlog con IDs y disparadores
