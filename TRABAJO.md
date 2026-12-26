@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **nsh 0.10.1 → 0.11.0 actualizado y verificado en local** (build 0 errores, term 20/0, gate ✓; el parche IME sobrevive: `commit()` byte-idéntico upstream); P1.5.9 cerrado y aceptado en tablet. Sigue: CI → APK (build 2) → socio reinstala y prueba; luego el socio define el nuevo estilo de trabajo
+## Estado actual (2026-12-26): **nsh 0.11.0 CERRADO — APK aceptado en tablet** ("ya probe el apk y esta bien"; build 2 = actualización limpia, run 51874170512, 9.7 MB; build 0 errores, term 20/0, gate ✓, CI ✓; parche IME sobrevive: `commit()` byte-idéntico upstream). Sigue: el socio define el nuevo estilo de trabajo
 
 ## Actualización nsh 0.10.1 → 0.11.0 (2026-12-26)
 
@@ -41,8 +41,10 @@ byte-idéntico en 0.11.0 (el bug NO está arreglado upstream).
 - sccache: 141 hits / 485 requests — el cache por contenido absorbió el
   grafo nuevo.
 
-Pendiente: CI → APK (build 2) → socio reinstala y prueba `sh` +
-comportamiento general. El nuevo estilo de trabajo: awaits socio.
+**Cerrado:** CI ✓ run 51874170512, APK 9,691,476 B (build 2) —
+**aceptado en tablet por el socio (2026-12-26): "ya probe el apk y esta
+bien"**; el build 2 se instaló como actualización limpia (sin reinstall a
+mano, como se buscaba). El nuevo estilo de trabajo: awaits socio.
 
 ### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche al checkout `nsh/` (RECUPERADO + rediseñado)
 
