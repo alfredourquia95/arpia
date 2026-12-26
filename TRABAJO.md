@@ -8,7 +8,37 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **nsh 0.11.0 CERRADO — APK aceptado en tablet** ("ya probe el apk y esta bien"; build 2 = actualización limpia, run 51874170512, 9.7 MB; build 0 errores, term 20/0, gate ✓, CI ✓; parche IME sobrevive: `commit()` byte-idéntico upstream). Sigue: el socio define el nuevo estilo de trabajo
+## Estado actual (2026-12-26): **metodología colaborativa en bootstrap** (PR `chore/metodologia-colaborativa`: AGENTS.md + MAPA.md v1 + ADR-0001 + plantilla PR + CI en PRs + main protegida + squash). Antes: nsh 0.11.0 CERRADO — APK aceptado en tablet (build 2, run 51874170512). Sigue tras el merge: P1.4.3 (telemetría RAM del guest) o FUTURO.md
+
+## Metodología colaborativa (2026-12-26) — bootstrap
+
+El socio definió el nuevo estilo de trabajo: ágil, ordenado, rápido,
+colaborativo — "como trabajaría un equipo de colaboradores", experimento que
+será un futuro IDE. Codificado en `AGENTS.md` (metodología para cualquier
+agente), `MAPA.md` (grafo del proyecto para navegar sin releer el repo) y
+`docs/adr/0001-flujo-git.md`. Skills instalados y auditados:
+`git-workflow-and-versioning` (addyosmani, 92K installs; el audit marcó 1
+CRITICAL = falso positivo: es consejo de tamaño de PR ~100 líneas) y
+`design-system` (nextlevelbuilder, 79K; audit PASS). La normativa de UI sigue
+siendo `nsh-design-guides`.
+
+**PR `chore/metodologia-colaborativa` (primera rama bajo el nuevo flujo):**
+- `AGENTS.md`: flujo git, gates, ledger, skills por momento, nunca-hacer,
+  continuidad de sesión.
+- `MAPA.md` v1: topografía (mermaid), mapa de módulos verificado contra los
+  doc-comments `//!` reales, tabla "toco X → voy a Y", flujo de datos runtime
+  y trampas verificadas.
+- `.github/pull_request_template.md`: checklist del PR (gate, ledger, MAPA,
+  CI, build, revisión, tablet).
+- CI: trigger `pull_request` (APK firmado para probar en tablet pre-merge) +
+  `paths-ignore` docs/metrics + `[skip ci]` por condición a nivel de job.
+- main protegida (check requerido `build` strict + PR requerido + sin
+  force-push; `enforce_admins: false` para la excepción docs-only `[skip ci]`)
+  — se activa al mergear este PR. Merge: squash.
+
+**Resultados medibles (ledger `metrics/metodologia-20261226.jsonl`):** +1
+bootstrap (5 archivos + gate verde); la fila de protección/merge se agrega al
+fusar.
 
 ## Actualización nsh 0.10.1 → 0.11.0 (2026-12-26)
 

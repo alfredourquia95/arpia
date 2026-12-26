@@ -3,6 +3,14 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  # PRs a main: el CI construye el APK firmado como artifact para que el
+  # socio lo side-load en tablet y pruebe ANTES de mergear (ADR-0001).
+  # Docs-only no gastan CI (paths-ignore) ni el build de main ([skip ci]).
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'metrics/**'
   workflow_dispatch:
 
 jobs:
@@ -14,6 +22,12 @@ jobs:
   # (2026-12-20) hasta que lo necesite; el flujo quedó en el historial de
   # este archivo (commit 54e2d1b) para re-agregarlo.
   build:
+    # GitHub Actions no soporta [skip ci] de forma nativa: los commits
+    # docs-only a main llevan ese marker en el asunto y esta condición
+    # salta el build (no ~15 min de APK por documentación). En eventos
+    # pull_request / workflow_dispatch head_commit es null → la condición
+    # es true → siempre construyen.
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     env:
       # La compilación se cachea por contenido (no por target/):

@@ -1,0 +1,96 @@
+# AGENTS.md — Cómo trabajamos en Arpía
+
+Metodología codificada para cualquier agente (Ante, jcode, Codex…) o persona que
+colabore en este repo. **Leer antes de tocar nada.** Documento vivo: los cambios
+de la metodología se proponen en PR y quedan como ADR en `docs/adr/`.
+
+## Qué es Arpía
+
+Gestor visual de procesos para Android (UI NSH + guest uProot con Ubuntu),
+pensado como experimento que será un futuro IDE. Cuatro crates con regla de
+dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
+`core/` (dominio y puertos); `agent/` corre dentro del guest. `core/` y
+`engine/` **no** dependen de NSH (PLAN.md §2/§4). Navegación: **`MAPA.md`**.
+
+## Documentos vivos
+
+| Archivo | Para qué |
+|---|---|
+| `TRABAJO.md` | Estado actual, historia por fases (P1.x.y), trabajo en progreso — el primero que se lee al arrancar una sesión |
+| `MAPA.md` | Grafo del proyecto: módulo → archivos, "toco X → voy a Y". **Se actualiza en todo PR que mueva funcionalidad** (ítem del checklist) |
+| `metrics/*.jsonl` | Ledger: cada resultado medible suma +1 con comando, payload y veredicto |
+| `FUTURO.md` | Ideas futuras (teoría, sin aprobar hasta que el socio diga ok) |
+| `docs/adr/` | Decisiones irreversibles, numeradas, con contexto y alternativas rechazadas |
+| `PLAN.md`, `DESIGN.md`, `proyecto-arpia.txt` | Plan normativo, diseño y fuente de verdad |
+
+## Flujo git (main siempre lista)
+
+1. **`main` nunca recibe push directo.** Excepción: commits docs-only
+   (`*.md`, `metrics/`) con `[skip ci]` en el asunto — el workflow lo respeta
+   con una condición a nivel de job (Actions no lo soporta de forma nativa).
+2. **Una rama por entregable**: `feat/p1.4.3-guest-ram`, `fix/…`, `chore/…`,
+   `docs/…`. 1 rama = 1 PR = 1 resultado medible (+1 al ledger).
+3. **Ciclo local**: implementar → `scripts/validate-fast.sh` →
+   `cargo build --workspace` (el build pelado NO recompila los bins del
+   engine) → ledger +1 → gates `commit-craft` (secret_gate + message_linter,
+   asunto < 72 chars) → push de la rama.
+4. **PR a main** con la plantilla. El CI (`pull_request`) construye el APK
+   firmado → el socio lo side-load en tablet y prueba **antes** de mergear.
+5. **Revisión**: `pr-review-expert` sobre el diff en todo PR;
+   `adversarial-reviewer` en los grandes (>~300 líneas) o sensibles (kill,
+   pipes, framing, contenedor). MUST FIX se resuelven antes del merge.
+6. **Merge: squash** (`gh pr merge <n> --squash --delete-branch`). Historia
+   lineal; el título es un conventional commit. El detalle de fase vive en
+   TRABAJO.md y el ledger, no en la historia de git.
+7. **Number de build**: todo PR que cambie código del app sube `build` en
+   `nsh.json` (+1 sobre main). Si hay dos PRs abiertos con cambio de app, el
+   segundo rebasa main y vuelve a subir el número.
+8. CI verde en main = APK aceptado como referencia. Un APK instalado puede no
+   mostrar el cambio hasta **reinstalar** en la tablet (verificado 2026-12-25).
+
+## Medición y pruebas
+
+- **Cada resultado medible suma +1**: fila en `metrics/<fase>-<fecha>.jsonl`
+  (`cmd`, `payload`, `verdict`, `ts_ms`) + mención en TRABAJO.md. Lo que no se
+  midió, no existe.
+- **Sin tests nuevos en los crates de Arpía** (regla del socio, 2026-12-18):
+  solo checks — `validate-fast.sh`, `arpia-inspect` (kill-lab, queue-lab,
+  cpu-burn, watch) y escenarios smoke. `nsh/` (vendor) conserva los tests
+  upstream propios.
+- Iteración headless antes que APK: `arpia-inspect` contra el agente real por
+  stdio. **Un APK de aceptación por ciclo, nunca por iteración.**
+- Entorno: `jobs = 4` global en `~/.cargo/config.toml` (NO prefijar
+  `CARGO_BUILD_JOBS`); perfil dev `debug = 1`; sccache como `RUSTC_WRAPPER`
+  global; los builds comparten RAM con jcode y el LMK de Android puede matar
+  procesos (y sesiones).
+
+## Skills por momento
+
+| Momento | Skill |
+|---|---|
+| Planificar | `spec-driven-workflow`, `prd`, `rice` |
+| UI NSH | `nsh` (APIs) + `nsh-design-guides` (**normativa**, leer antes de tocar UI) + `design-system` |
+| Rust | `rust-skills`, `minimalist`, `karpathy-coder` |
+| Pre-commit | `commit-craft`, `karpathy-check`, `git-workflow-and-versioning` |
+| PR | `pr-review-expert`, `adversarial-reviewer` |
+| Paralelo | `git-worktree-manager` (1 agente = 1 worktree = 1 rama) |
+| Handoff | `session-handoff` + TRABAJO.md |
+
+## Nunca
+
+- Comitear `nsh/` (gitignored; el CI lo reconstruye del tag v0.11.0 +
+  `patches/nsh-ime.patch` — quitar el parche solo cuando upstream arregle el
+  bug IME, marker de verificación: `Rewrite vs reset`).
+- Pushear directo a main (salvo la excepción docs-only `[skip ci]`).
+- Mergear con CI rojo o MUST FIX abiertos.
+- Re-proponer decisiones rechazadas (kill desde host, un-toque, remoción
+  optimista de filas, mirroring de tablet — ver TRABAJO.md y ADRs).
+- Cambiar versiones de nsh por una sola superficie: son 5 (Cargo.toml,
+  toolchain.rs, CI, nsh.json build, checkout local) — receta en TRABAJO.md.
+
+## Continuidad de sesión
+
+El IDE jcode se cierra y las sesiones se pierden: dejar `TRABAJO.md` con el
+trabajo en progreso y el siguiente paso concreto antes de terminar. Para
+handoffs largos, `session-handoff`. Las credenciales de `gh` viven fuera del
+repo (PAT del socio en `~/.git-credentials` → `GH_TOKEN`); nunca en el repo.
