@@ -16,7 +16,8 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 
 | Archivo | Para qué |
 |---|---|
-| `TRABAJO.md` | Estado actual, historia por fases (P1.x.y), trabajo en progreso — el primero que se lee al arrancar una sesión |
+| `TRABAJO.md` | Estado actual y trabajo en progreso — el primero que se lee al arrancar una sesión. **Corto a propósito** (~75 líneas) |
+| `docs/historial/` | Historia por fases archivada: lo que se saca de `TRABAJO.md` al cerrar una fase (nada se borra) |
 | `MAPA.md` | Grafo del proyecto: módulo → archivos, "toco X → voy a Y". **Se actualiza en todo PR que mueva funcionalidad** (ítem del checklist) |
 | `metrics/*.jsonl` | Ledger: cada resultado medible suma +1 con comando, payload y veredicto |
 | `FUTURO.md` | Ideas futuras (teoría, sin aprobar hasta que el socio diga ok) |
