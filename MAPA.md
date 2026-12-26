@@ -1,0 +1,165 @@
+# MAPA.md — Grafo del proyecto Arpía
+
+Índice de navegación vivo: para ir directo a dónde tocar sin releer el repo
+entero (ahorro de tokens y tiempo de cualquier agente). **Regla: todo PR que
+mueva, agregue o quite funcionalidad actualiza este mapa** (ítem del
+checklist del PR). Última actualización: 2026-12-26 (v1, verificada contra
+los doc-comments `//!` reales de cada módulo).
+
+## 1. Topografía
+
+Regla de dependencia (inward): `app → engine → core`. `core` y `engine` no
+dependen de NSH (PLAN.md §2/§4). `nsh/` es un checkout vendor (gitignored).
+
+```mermaid
+graph TD
+  subgraph "Android (host)"
+    APP["src/ — UI NSH (nsh-app-arpia)"]
+    ENGINE["engine/ — services + infra"]
+    CORE["core/ — dominio y puertos"]
+  end
+  subgraph "uProot (guest Ubuntu)"
+    AGENT["agent/ — arpia-agent (daemon stdio)"]
+    PROCF["/proc del guest"]
+  end
+  APP --> ENGINE --> CORE
+  ENGINE -- "RPC framing estilo LSP por pipes" --> AGENT
+  AGENT --> PROCF
+  ENGINE -- "spawn + libuproot.so (W^X)" --> UP[("uproot")]
+  UP --> AGENT
+  ENGINE -- "assets: uproot-aarch64, arpia-agent-aarch64" --> STORE[("store en host")]
+```
+
+## 2. Mapa de módulos
+
+### `src/` — UI (crate `nsh-app-arpia`; raíz `App` = `src/lib.rs:58`)
+
+| Archivo | Responsabilidad |
+|---|---|
+| `main.rs` | Entrada: plataforma (nsh_platform_linux/macos/windows) y arranque del app |
+| `lib.rs` | `App()` — elemento raíz, composición de paneles |
+| `panel.rs` | `MainPanel`: rail izquierdo (Terminal, Procesos, Diagnóstico) + área de trabajo + tira de estado/acciones |
+| `processes.rs` | Tabla de procesos: filas, ✕ de dos toques (armado→confirmación), feed de kills |
+| `terminal.rs` | Terminal embebido (sesión PTY vía engine) |
+| `bridge.rs` | Puente UI↔engine (patrón qrush-bridge): hilos en background producen `BridgeEvent`s en canal acotado; la UI los proyecta a señales |
+| `store.rs` | `AppStore`: estado de la UI (struct `Copy` de señales) |
+| `spike.rs` | Cruce UI de los pasos de entorno; toda la lógica vive en `EnvService` |
+| `welcome.rs` | `WelcomeView`: landing (identidad, propuestas de valor, Iniciar) |
+| `diagnostics.rs` | Sección de diagnóstico: 5 checks sobre el store y el wiring del agente |
+| `ui/` | Controles own-style sobre `nsh/base`: badge, button, card, icon, input, status |
+
+### `core/` — dominio (sin NSH, sin I/O concreta)
+
+| Archivo | Responsabilidad |
+|---|---|
+| `ports.rs` | Puertos (traits): `ExecPort`, `ProjectScaffoldPort`, `PtyPort`, `PtySession` |
+| `agent.rs` | Protocolo `arpia-agent` v1: tipos de mensaje y framing estilo LSP (8 MiB cap) compartidos con el cliente del engine |
+| `model.rs` | Modelo de dominio (filas de proceso, resúmenes de proyecto…) |
+| `events.rs` | Vocabulario de eventos del dominio: comandos entran por puertos, `DomainEvent`s salen y el bridge NSH los proyecta a señales (snapshots en `tests/`) |
+| `path_resolver.rs` | Rutas lógicas del guest ↔ rutas físicas de Android (PLAN.md §11.1) |
+| `store.rs` | Store de Arpía: manifest, compatibility key, layout y limpieza de caché (§11.4) |
+| `error.rs` | `CoreError` / `CoreResult` |
+
+### `engine/` — services (casos de uso) + infra (adaptadores)
+
+| Zona | Responsabilidad |
+|---|---|
+| `services/proc_feed.rs` | Feed de procesos: `proc_kill` con ack; consume el watch del agente |
+| `services/terminal.rs` | Sesiones PTY para el terminal de la UI |
+| `services/project.rs` | Proyectos: crear/abrir/scaffold |
+| `services/env.rs` | Ciclo de vida del entorno: bootstrap on-demand y prueba de dispositivo |
+| `services/diagnostics.rs` | Diagnósticos (usa `AgentClient`) |
+| `infra/container.rs` | Contenedor uProot: spawn, workdir del guest, ciclo de vida |
+| `infra/uproot.rs` | Adaptador uProot (asset `engine/assets/uproot-<arch>` → `libuproot.so` del APK) |
+| `infra/pipe.rs` | Pipes host↔guest: transporte del RPC framed |
+| `infra/agent.rs` | Cliente del agente sobre pipes (`AgentClient`) |
+| `infra/agent_asset.rs` | Binario del agente embebido (solo aarch64) → store |
+| `infra/distro.rs` | Rootfs Ubuntu: extracción + `UBUNTU_READY_MARKER` |
+| `infra/fetch.rs` | Descargas (ureq) + extracción tar.gz |
+| `infra/toolchain.rs` | CLI NSH del guest: `NSH_CLI_VERSION` + URLs + SHA-256 del release |
+| `infra/process.rs` | Adaptador de procesos del host (`tokio::process`; lo usa `arpia-dev`) |
+| `infra/pty.rs` | Adaptador PTY nativo del host |
+| `infra/fake.rs` | Fakes in-memory: la referencia de contrato contra la que se mide cada adaptador real (PLAN.md §5) |
+| `infra/layout.rs` | Archivos que garantiza el scaffold; compartido por fake, adaptador uProot y suites de contrato |
+| `infra/store_layout.rs` | Mecánica host del store: layout, `manifest.json`, perfil del guest (§11.4) |
+| `bin/arpia-inspect.rs` | **Oráculo headless**: kill-lab, queue-lab, cpu-burn, watch, daemon raw por stdio |
+| `bin/arpia-dev.rs` | Ayudante de desarrollo en la máquina dev |
+
+### `agent/` — daemon dentro del guest (binario `arpia-agent`, asset aarch64)
+
+| Archivo | Responsabilidad |
+|---|---|
+| `main.rs` / `lib.rs` | Servidor stdio: loop RPC framed (hello_ack, proc/watch, exec, kill) |
+| `identity.rs` | Identidad del rootfs para el `hello_ack`: `rootfs_id` y `compatibility_key` desde `/etc/os-release` |
+| `procfs.rs` | Parseo de `/proc`: `stat` (CPU% — saltar **10** tras el token de estado, fix P1.4.6), `status`/`statm` (RSS) |
+| `watch.rs` | `proc/watch`: cola acotada con conflation de deltas (fix P1.5.1) |
+| `kill.rs` | `kill` con escalada SIGTERM→SIGKILL (guard `sig != SIGKILL`, fix P1.4.5) |
+| `exec.rs` | `exec` con timeout que mata el **grupo de procesos** (`process_group` + kill al pgid) |
+
+### Raíz y soporte
+
+| Archivo/dir | Qué es |
+|---|---|
+| `nsh.json` | Manifiesto del app: id, **`build`** (se sube cuando cambia código del app), `root: App`, theme |
+| `theme.json` | Tema visual (tokens) |
+| `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
+| `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
+| `nsh/` | Checkout longbridge/nsh v0.11.0 (`02c8f4f`) + parche — **gitignored, el CI lo reconstruye** |
+| `scripts/validate-fast.sh` | Gate local: fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
+| `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
+| `scripts/smoke/` | Escenarios de smoke |
+| `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |
+| `docs/adr/` | Decisiones irreversibles (ADR-0001 = flujo git) |
+| `.github/workflows/build-android.yml` | CI: APK firmado en push a main, **PRs** y tags; `[skip ci]` por condición de job |
+| `.github/pull_request_template.md` | Plantilla de PR con el checklist de la metodología |
+
+## 3. "Toco X → voy a Y"
+
+| Quiero cambiar… | Voy a… |
+|---|---|
+| Tabla de procesos / ✕ / métricas | `src/processes.rs` → `engine/src/services/proc_feed.rs` → `core/src/agent.rs` |
+| Señal de kill / escalada | `agent/src/kill.rs` + escenario kill-lab en `engine/src/bin/arpia-inspect.rs` |
+| CPU% medido | `agent/src/procfs.rs` (stat: saltar 10) + cpu-burn en `arpia-inspect` |
+| RAM / memoria | `agent/src/procfs.rs` (status/statm) — **abierto: P1.4.3 telemetría RAM del guest** |
+| Cola/ancho de banda de frames | `agent/src/watch.rs` (cola acotada) + queue-lab en `arpia-inspect` |
+| Terminal (PTY) | `src/terminal.rs` → `engine/src/services/terminal.rs` → `engine/src/infra/pty.rs` |
+| uProot / contenedor | `engine/src/infra/container.rs`, `infra/uproot.rs` + assets en `engine/assets/` |
+| Rootfs Ubuntu | `engine/src/infra/distro.rs` (marker) + `infra/fetch.rs` |
+| Toolchain del guest (CLI NSH) | `engine/src/infra/toolchain.rs` (versión + URLs + SHA-256 del release) |
+| Versión de nsh | 5 superficies: `Cargo.toml`, `toolchain.rs`, `build-android.yml`, `nsh.json` build, checkout `nsh/` + `patches/` |
+| Paneles / componentes visuales | `src/panel.rs`, `src/ui/`, `theme.json` — seguir `nsh-design-guides` |
+| Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
+| Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |
+| CI / APK | `.github/workflows/build-android.yml` |
+| Gate local | `scripts/validate-fast.sh` |
+
+## 4. Flujo de datos en runtime
+
+1. **UI ← engine**: hilos en background (`src/bridge.rs`) producen
+   `BridgeEvent`s en canal acotado; la UI los proyecta a señales (`src/store.rs`).
+2. **Comandos UI → engine**: paneles llaman services (`proc_feed`, `terminal`,
+   `env`, `project`) vía el bridge.
+3. **engine → guest**: `AgentClient` (`core/src/agent.rs` + `engine/src/infra/agent.rs`)
+   framea RPC estilo LSP por pipes (`infra/pipe.rs`) hacia el daemon dentro de
+   uProot (`infra/container.rs` spawnea con `libuproot.so` inyectada en el APK).
+4. **Guest**: `arpia-agent` lee `/proc`, ejecuta `exec` (mata el grupo al
+   vencer el timeout) y `kill` (escalada SIGTERM→SIGKILL); responde frames.
+5. **Regreso**: `watch.rs` emite deltas con cola acotada + conflation (P1.5.1)
+   → `ProcFeed` → bridge → filas de la UI.
+6. **Aceptación**: CI construye el APK (push a main / PR) → tablet side-load →
+   TRABAJO.md + ledger.
+
+## 5. trampas verificadas (no re-aprender)
+
+- `cargo build` pelado NO recompila los bins del engine: usar `--workspace`.
+- `validate-fast.sh` exige fmt con `-p <pkg>` explícito: `--all` desciende a
+  `nsh/` (código upstream formateado con nightly, el fmt estable lo marca).
+- Un APK recién instalado puede no mostrar el cambio hasta **reinstalar** en
+  la tablet (así se vio "roto" el fix IME la primera vez).
+- `nsh package` exige que todas las deps `nsh-*` por path estén dentro de un
+  checkout: no sirve vendor + `[patch.crates-io]` (falló en CI, run 51849395014).
+- El LMK de Android puede matar jcode (y la sesión) durante builds: `jobs=4`
+  global + `debug=1` achatan picos; `dmesg` es ilegible desde el guest, las
+  muertes del LMK se infieren, nunca se prueban.
+- El proot anidado de esta VM bloquea el guest con abort SIGPIPE (TRABAJO.md
+  P1.4.0): `arpia-inspect` habla con el agente REAL por stdio, sin uProot.
