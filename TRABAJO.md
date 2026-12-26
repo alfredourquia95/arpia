@@ -60,28 +60,36 @@ owners, sin resolución de conversaciones).
 
 ## Higiene de la metodología (2026-12-26, **cerrada**)
 
-Tras la revisión externa de la metodología (DeepSeek), dos frentes:
+Tras la revisión externa de la metodología (DeepSeek), cinco frentes:
 
 1. **`TRABAJO.md` partido** — de 1993 a 76 líneas, sin pérdida de contenido
    (las 1682 líneas con contenido del tramo movido verificadas línea a línea
    contra `git show`). La historia vive en `docs/historial/`. Mergeado
    directo a main (`176fc55`, docs-only `[skip ci]`).
 2. **`scripts/check-map-paths.py`** — `MAPA.md` pasa de mantenerse por
-   disciplina a tener check automático: **101 rutas verificadas, 0 faltantes**.
-   Probado **en rojo** (2 rutas falsas inyectadas → EXIT=1 señalando la línea)
-   antes de confiarse. Va como primer paso de `validate-fast.sh` (falla en
-   ms, antes de los ~5 min de compilación). PR #4 → merge `4cd5679`, CI de
-   main ✓ `51990933575`.
+   disciplina a tener check automático. Probado **en rojo** (2 rutas falsas
+   inyectadas → EXIT=1 señalando la línea) antes de confiarse. Va como primer
+   paso de `validate-fast.sh` (falla en ms, antes de los ~5 min de
+   compilación). PR #4 → merge `4cd5679`, CI de main ✓ `51990933575`.
+3. **Criterio de ADR + regla anti-`--admin`** en `AGENTS.md` (`ce66231`).
+   ADR solo si la decisión es difícil de revertir; y si se mergea con
+   `--admin` dos veces por la misma causa, es un bug del flujo — que es justo
+   lo que pasó con el desajuste del check requerido.
+4. **`BACKLOG.md`** — deuda conocida **con disparador comprobable** (regla:
+   sin disparador no entra). Siembra: B.1 parche IME, B.2 AAB para Play.
+5. **`scripts/check-ime-patch.sh`** — el disparador de B.1 hecho ejecutable
+   (baja el tarball del tag, aplica el parche en seco, compara con el
+   vendoriado; 0=faalta, 2=upstream movió `term/`, 3=no se pudo decidir).
+   **Fuera del gate**: necesita red. Probado los tres caminos, el 2 con un
+   pristine alterado vía `IME_PRISTINE`.
 
-**Regla nueva que dejó:** la documentación se sostiene con checks, no con
-disciplina — todo check nuevo se prueba en rojo antes de confiarse
-(AGENTS.md §Medición).
+Además `check-map-paths.py` se generalizó a `MAPA.md` + `AGENTS.md`
+(**131 rutas verificadas, 0 faltantes**).
 
-Pendiente de la misma revisión (propuesto, **no** aprobado aún): criterio
-explícito de cuándo hace falta un ADR, backlog con IDs y disparadores
-(empezando por el parche IME, cuyo disparador —diff de `term/` contra el
-pristine— hoy lo ejecuta una persona), y la regla anti-`--admin` (si se usa
-dos veces por la misma causa, es un bug del flujo).
+**Reglas que dejó:** la documentación se sostiene con checks, no con
+disciplina; y todo check nuevo se prueba en rojo antes de confiarse
+(AGENTS.md §Medición). El propio trabajo de este lote lo demuestra: el checker
+detectó un `term/` a secas que yo mismo había escrito en MAPA.md.
 
 ---
 

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verifica que MAPA.md no apunte a rutas que ya no existen.
+"""Verifica que los docs de navegación no apunten a rutas que ya no existen.
+
+Cubre `MAPA.md` y `AGENTS.md`: los dos que se leen al arrancar una sesión y
+los dos que citan archivos por nombre.
 
 Por qué existe: MAPA.md se mantiene por disciplina (ítem del checklist del
 PR), y un mapa obsoleto engaña más que no tener mapa — un agente o una
@@ -36,7 +39,7 @@ import re
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MAPA = os.path.join(REPO, "MAPA.md")
+DOCS = ["MAPA.md", "AGENTS.md"]
 
 # Directorios que nunca se recorren: el vendor de nsh (gitignored, ~miles de
 # archivos ajenos), el target de cargo y la base de datos de git.
@@ -77,8 +80,8 @@ NOT_REPO_FILES = {"manifest.json"}
 
 def looks_like_path(token: str) -> bool:
     """Filtra ruido: crates, números de fase, secciones, nombres con espacio."""
-    if token.startswith(("http://", "https://", "--", "-")):
-        return False
+    if token.startswith(("http://", "https://", "--", "-", "~/", "/")):
+        return False   # rutas de fuera del repo (~/.cargo/…, /abs/…) no son del árbol
     if not any(token.endswith(ext) for ext in TEXT_EXT) and not token.endswith("/"):
         return False
     return True
@@ -99,17 +102,14 @@ def resolves(token: str, top_level: set[str], files: set[str], dirs: set[str]) -
     return any(p == clean or p.endswith("/" + clean) for p in pool)
 
 
-def main() -> int:
-    if not os.path.exists(MAPA):
-        print(f"check-map-paths: no existe {MAPA}", file=sys.stderr)
-        return 1
-
-    files, dirs = repo_paths()
-    top_level = {p.split("/", 1)[0] for p in files} | {p.split("/", 1)[0] for p in dirs}
-
+def check_doc(name: str, top_level: set[str], files: set[str], dirs: set[str]):
+    """Devuelve (verificadas, faltantes) de un documento."""
+    path = os.path.join(REPO, name)
+    if not os.path.exists(path):
+        return None, [(0, f"<no existe el documento {name}>")]
     missing: list[tuple[int, str]] = []
     checked = 0
-    with open(MAPA, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
             for token in TOKEN_RE.findall(line):
                 if not looks_like_path(token):
@@ -125,15 +125,31 @@ def main() -> int:
                 checked += 1
                 if not resolves(token, top_level, files, dirs):
                     missing.append((lineno, token))
+    return checked, missing
 
-    if missing:
-        print(f"check-map-paths: {len(missing)} ruta(s) de MAPA.md no existen:")
-        for lineno, token in missing:
-            print(f"  MAPA.md:{lineno}  {token}")
-        print("\nEl mapa manda: corrige la ruta o la fila del mapa.")
+
+def main() -> int:
+    files, dirs = repo_paths()
+    top_level = {p.split("/", 1)[0] for p in files} | {p.split("/", 1)[0] for p in dirs}
+
+    total = 0
+    all_missing: list[tuple[str, int, str]] = []
+    for name in DOCS:
+        checked, missing = check_doc(name, top_level, files, dirs)
+        if checked is None:
+            all_missing.append((name, 0, missing[0][1]))
+            continue
+        total += checked
+        all_missing.extend((name, lineno, token) for lineno, token in missing)
+
+    if all_missing:
+        print(f"check-map-paths: {len(all_missing)} ruta(s) citada(s) que no existen:")
+        for name, lineno, token in all_missing:
+            print(f"  {name}:{lineno}  {token}")
+        print("\nEl mapa manda: corrige la ruta o la fila del doc.")
         return 1
 
-    print(f"OK: MAPA.md — {checked} rutas verificadas, 0 faltantes")
+    print(f"OK: {' + '.join(DOCS)} — {total} rutas verificadas, 0 faltantes")
     return 0
 
 

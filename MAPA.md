@@ -105,12 +105,14 @@ graph TD
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
 | `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
-| `scripts/validate-fast.sh` | Gate local: rutas de MAPA + fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
-| `scripts/check-map-paths.py` | Verifica que las rutas citadas en este mapa existan (lo llama validate-fast; rojo = mapa obsoleto) |
+| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
+| `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
+| `scripts/check-ime-patch.sh` | Disparador de la deuda B.1: ¿el parche IME sigue haciendo falta? Sale 0=faalta, 2=upstream movió `nsh/crates/nsh-base/src/term/`, 3=no se pudo decidir. **Fuera del gate** (necesita red) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
 | `scripts/smoke/` | Escenarios de smoke |
 | `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |
 | `docs/adr/` | Decisiones irreversibles (ADR-0001 = flujo git) |
+| `BACKLOG.md` | Deuda conocida **con disparador comprobable** (B.1 parche IME, B.2 AAB para Play). Sin disparador no entra |
 | `.github/workflows/build-android.yml` | CI: APK firmado en push a main, **PRs** y tags; `[skip ci]` por condición de job |
 | `.github/pull_request_template.md` | Plantilla de PR con el checklist de la metodología |
 
