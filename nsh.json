@@ -2,7 +2,7 @@
   "name": "Arpia",
   "id": "com.alfredourquia95.arpia",
   "version": "1.0.0",
-  "build": 1,
+  "build": 2,
   "rust": ".",
   "root": "App",
   "theme": "theme.json"

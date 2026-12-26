@@ -8,7 +8,41 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-25): **P1.5.9 CERRADO — aceptado en tablet** ("si sirvió": anotar `sh` queda `sh`, backspace limpia). CPU% cerrado (cpu-burn 101.3 % [OK]). Todo pusheado. Sigue a criterio del socio: P1.4.3 (telemetría de memoria del guest) o ítems de FUTURO.md (F.1–F.5)
+## Estado actual (2026-12-26): **nsh 0.10.1 → 0.11.0 actualizado y verificado en local** (build 0 errores, term 20/0, gate ✓; el parche IME sobrevive: `commit()` byte-idéntico upstream); P1.5.9 cerrado y aceptado en tablet. Sigue: CI → APK (build 2) → socio reinstala y prueba; luego el socio define el nuevo estilo de trabajo
+
+## Actualización nsh 0.10.1 → 0.11.0 (2026-12-26)
+
+El socio pidió cambiar el estilo de trabajo; primer paso: actualizar nsh a
+v0.11.0 (`02c8f4f`, publicada 2026-12-23, 689 cambios desde 0.10.1, enfoque
+en menos CPU/RAM — Android: UI thread −11–26 %, fotos 256→148 MB). El
+parche IME (P1.5.9) **sigue siendo necesario**: `SinkText::commit()` es
+byte-idéntico en 0.11.0 (el bug NO está arreglado upstream).
+
+**Bump (superficies, todas verificadas):**
+- CLI local: `nsh upgrade` → 0.11.0 (02c8f4f) + runtime android.
+- Checkout `nsh/` → v0.11.0 + `patches/nsh-ime.patch` aplica limpio
+  (2 hunks, offset 1 línea; round-trip vs pristine).
+- `Cargo.toml`: las 5 deps nsh-* → `0.11.0`.
+- `engine/src/infra/toolchain.rs` (CLI del guest): versión + URLs +
+  SHA-256 oficiales de los assets `.sha256` del release (arm64
+  `c2b75bdb…`, x86_64 `518c8536…`, ambos HTTP 200). El marker de versión
+  hace que la tablet re-descargue el toolchain del guest sola.
+- CI: `NSH_VERSION` + tarball en los 2 jobs → v0.11.0.
+- `nsh.json`: build 1→2 — la tablet ve el APK como actualización (el
+  anterior obligó a reinstalar a mano).
+
+**Verificación (todo verde, ledger `metrics/nsh-0.11.0-20261226.jsonl`):**
+- `cargo build --workspace`: **0 errores, 11m25s** — el código del app es
+  API-compatible con 0.11.0, sin cambios.
+- `term::tests` sobre el checkout parcheado: **20/0** (el parche conserva
+  el comportamiento aceptado en tablet).
+- `scripts/validate-fast.sh`: **EXIT=0** (fmt -p + clippy -D warnings +
+  check + tests core/engine + snapshots).
+- sccache: 141 hits / 485 requests — el cache por contenido absorbió el
+  grafo nuevo.
+
+Pendiente: CI → APK (build 2) → socio reinstala y prueba `sh` +
+comportamiento general. El nuevo estilo de trabajo: awaits socio.
 
 ### P1.5.9 — bug IME del terminal ("sh"→"shSh", backspace muerto) — parche al checkout `nsh/` (RECUPERADO + rediseñado)
 

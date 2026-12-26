@@ -6,7 +6,7 @@ publish = false
 
 [workspace]
 members = ["core", "engine", "agent"]
-# nsh/ = checkout de longbridge/nsh v0.10.1 con el parche IME de Arpía
+# nsh/ = checkout de longbridge/nsh v0.11.0 con el parche IME de Arpía
 # (patches/nsh-ime.patch): fuera del workspace — no se lintea con
 # validate-fast ni hereda perfiles; se consume por path (deps nsh-*).
 exclude = ["nsh"]
@@ -26,19 +26,19 @@ arpia-core = { path = "core" }
 # Deps nsh-* por path al checkout nsh/ (P1.5.9): `nsh package` exige que
 # toda dep nsh-* con path esté dentro de un checkout (nsh-cli: crates.rs
 # checkout_of busca crates/nsh-core/Cargo.toml en los ancestros). CI clonea
-# v0.10.1 y le aplica patches/nsh-ime.patch; en local nsh/ vive gitignored.
-nsh-core = { version = "0.10.1", path = "nsh/crates/nsh-core" }
-nsh-base = { version = "0.10.1", path = "nsh/crates/nsh-base" }
+# v0.11.0 y le aplica patches/nsh-ime.patch; en local nsh/ vive gitignored.
+nsh-core = { version = "0.11.0", path = "nsh/crates/nsh-core" }
+nsh-base = { version = "0.11.0", path = "nsh/crates/nsh-base" }
 env_logger = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-linux" }
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-linux" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["svg"], path = "nsh/crates/nsh-platform-macos" }
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["svg"], path = "nsh/crates/nsh-platform-macos" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.10.1", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-windows" }
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-windows" }
 
 # Dev profile: line-tables-only debug info. Full DWARF pushed target/ past
 # 40 GB on the tablet (scarce storage); line tables keep panic backtraces
@@ -47,5 +47,5 @@ nsh-platform-windows = { version = "0.10.1", default-features = false, features 
 debug = 1
 
 # El parche IME vive ahora en patches/nsh-ime.patch, aplicado al checkout
-# nsh/ (v0.10.1) en CI y en local. Quitar el parche y las deps por path
+# nsh/ (v0.11.0) en CI y en local. Quitar el parche y las deps por path
 # cuando longbridge/nsh publique el arreglo (volver a deps de registry).
