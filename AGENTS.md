@@ -41,7 +41,13 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    pipes, framing, contenedor). MUST FIX se resuelven antes del merge.
 6. **Merge: squash** (`gh pr merge <n> --squash --delete-branch`). Historia
    lineal; el título es un conventional commit. El detalle de fase vive en
-   TRABAJO.md y el ledger, no en la historia de git.
+   TRABAJO.md y el ledger, no en la historia de git. Tras el merge,
+   **verificar que el run de main exista** (`gh run list --branch main`): el
+   squash-merge del 2026-12-26 (PR #2) NO disparó el push trigger
+   (0 check-suites — anomalía de plataforma en ventana de API inestable) →
+   si falta, dispatch manual `gh workflow run build-android.yml --ref main`.
+   Los PRs de código deben mostrar su run `pull_request` automáticamente;
+   si no aparece, mismo remedio y anotar la observación en TRABAJO.md.
 7. **Number de build**: todo PR que cambie código del app sube `build` en
    `nsh.json` (+1 sobre main). Si hay dos PRs abiertos con cambio de app, el
    segundo rebasa main y vuelve a subir el número.

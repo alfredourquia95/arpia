@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **metodología colaborativa en bootstrap** (PR `chore/metodologia-colaborativa`: AGENTS.md + MAPA.md v1 + ADR-0001 + plantilla PR + CI en PRs + main protegida + squash). Antes: nsh 0.11.0 CERRADO — APK aceptado en tablet (build 2, run 51874170512). Sigue tras el merge: P1.4.3 (telemetría RAM del guest) o FUTURO.md
+## Estado actual (2026-12-26): **metodología colaborativa ACTIVA** — PR #2 fusionado (`f55fb3b`, squash): AGENTS.md + MAPA.md v1 + ADR-0001 + plantilla PR + CI en PRs + main protegida. Observación: el squash-merge no disparó run push (anomalía de plataforma; mitigación en AGENTS.md); pipeline de main re-verificado por dispatch (run 51890488606). Antes: nsh 0.11.0 CERRADO — APK aceptado en tablet (build 2). Sigue: P1.4.3 (telemetría RAM del guest) o FUTURO.md — el socio elige; el primer PR de código valida el trigger `pull_request` en vivo
 
 ## Metodología colaborativa (2026-12-26) — bootstrap
 
@@ -36,9 +36,13 @@ siendo `nsh-design-guides`.
   force-push; `enforce_admins: false` para la excepción docs-only `[skip ci]`)
   — se activa al mergear este PR. Merge: squash.
 
-**Resultados medibles (ledger `metrics/metodologia-20261226.jsonl`):** +1
-bootstrap (5 archivos + gate verde); la fila de protección/merge se agrega al
-fusar.
+**Resultados medibles (ledger `metrics/metodologia-20261226.jsonl`):** +3
+(bootstrap con gate verde; main protegida vía API; merge PR #2 `f55fb3b` +
+CI del pipeline re-verificado por dispatch). **Observación de plataforma:**
+el commit de squash-merge NO disparó el push trigger (0 check-suites en
+`f55fb3b`, anomalía en ventana de API inestable — 3 EOF hacia api.github.com)
+→ mitigación anotada en AGENTS.md: verificar el run tras cada merge; dispatch
+manual si falta.
 
 ## Actualización nsh 0.10.1 → 0.11.0 (2026-12-26)
 
