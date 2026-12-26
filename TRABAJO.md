@@ -81,7 +81,9 @@ Tras la revisión externa de la metodología (DeepSeek), cinco frentes:
    (baja el tarball del tag, aplica el parche en seco, compara con el
    vendoriado; 0=faalta, 2=upstream movió `term/`, 3=no se pudo decidir).
    **Fuera del gate**: necesita red. Probado los tres caminos, el 2 con un
-   pristine alterado vía `IME_PRISTINE`.
+   pristine alterado vía `IME_PRISTINE`. PR #5 → merge `4c91699`, CI de main
+   ✓ `52000622957`. De paso: fuera la rama muerta `fix/sccache-download-retries`
+   (0 commits propios; el remoto queda solo con `main`).
 
 Además `check-map-paths.py` se generalizó a `MAPA.md` + `AGENTS.md`
 (**131 rutas verificadas, 0 faltantes**).
