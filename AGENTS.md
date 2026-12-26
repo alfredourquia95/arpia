@@ -2,7 +2,16 @@
 
 Metodología codificada para cualquier agente (Ante, jcode, Codex…) o persona que
 colabore en este repo. **Leer antes de tocar nada.** Documento vivo: los cambios
-de la metodología se proponen en PR y quedan como ADR en `docs/adr/`.
+de la metodología se proponen en PR; los **irreversibles** quedan además como
+ADR en `docs/adr/` (criterio abajo).
+
+**Cuándo hace falta un ADR** — solo si la decisión es **difícil de revertir**:
+cierra una opción para siempre, cambia un contrato con alguien de fuera, o
+deshacerla cuesta trabajo/dinero real. Todo lo demás (una convención, una
+herramienta, un ajuste de flujo) se anota aquí + `TRABAJO.md` + ledger, y se
+corrige sobre la marcha si sale mal. El ADR no es peaje de paso: exigir uno
+por cambio trivial convierte la metodología en burocracia y la gente deja de
+escribirlo.
 
 ## Qué es Arpía
 
@@ -49,6 +58,12 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    si falta, dispatch manual `gh workflow run build-android.yml --ref main`.
    Los PRs de código deben mostrar su run `pull_request` automáticamente;
    si no aparece, mismo remedio y anotar la observación en TRABAJO.md.
+   **Regla anti-`--admin`:** si mergeamos con `--admin` dos veces por la
+   misma causa, eso **no es un workaround, es un bug del flujo** y se arregla
+   el flujo. Pasó de verdad: la protección pedía el check `build` y la matrix
+   emite `build (arm64-v8a)`; el PR #2 entró con `--admin` y el desajuste
+   pasó invisible dos ciclos hasta que el PR #3 quedó `BLOCKED` con el CI en
+   verde.
 7. **Number de build**: todo PR que cambie código del app sube `build` en
    `nsh.json` (+1 sobre main). Si hay dos PRs abiertos con cambio de app, el
    segundo rebasa main y vuelve a subir el número.
