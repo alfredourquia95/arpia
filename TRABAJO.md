@@ -8,16 +8,23 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **nsh 0.11.0 → 0.11.1 — PR #3 abierto con CI verde y APK build 3 listo para tablet** (rama `chore/nsh-0.11.1`, commit `178849a`, run 51961142522 ✓ 15m14s, artifact 9,859,796 B). **NO mergeado**: el socio prueba en tablet y dice "mergeale". Fue el **primer PR de código** bajo la metodología → el trigger `pull_request` quedó **validado en vivo** (disparó solo, sin dispatch). Antes: metodología colaborativa ACTIVA (PR #2 `f55fb3b`) y nsh 0.11.0 CERRADO (APK build 2 aceptado).
+## Estado actual (2026-12-26): **nsh 0.11.1 CERRADO** — mergeado a main como `72b83b2` (PR #3, squash), CI de main ✓ `51975243290` (17m21s, trigger `push`, disparó solo), APK **build 3** (9,859,795 B) **aceptado por el socio en tablet**. Antes: nsh 0.11.0 CERRADO (build 2) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
 
-### nsh 0.11.1 — resultado del PR (2026-12-26)
+**Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa que decida el socio — ver `FUTURO.md` y `PLAN.md`. Nada queda colgado de este ciclo.
 
-- **CI**: dos runs en la rama, ambos **success** — `51961142522` (15m14s, el
-  del commit de código) y `51964611022` (6m25s, caché caliente, tras el
-  commit de docs). El artifact `arpia-apk-arm64-v8a` mide **9,859,796 B** y
-  **9,859,793 B** respectivamente: mismo APK salvo 3 B de timestamp.
-  **Autoritativo: el del run en el HEAD de la rama** (descargar el más
-  reciente del PR). +168 KB vs los 9,691,476 del build 2.
+### nsh 0.11.1 — cómo cerró (2026-12-26)
+
+- **Merge**: `gh pr merge 3 --squash --delete-branch` → `72b83b2` en main.
+  **Sin `--admin`**: el fix del contexto del check requerido (abajo) dejó el
+  PR `CLEAN` con el CI en verde.
+- **Run de main**: `51975243290` **success** 17m21s, trigger `push` —
+  **disparó solo**, a diferencia del squash-merge del PR #2, que no creó run
+  (la anomalía de plataforma anotada en AGENTS.md §6). O sea: el remedio por
+  dispatch manual no hizo falta este vez.
+- **Aceptación**: el socio probó el APK en tablet y dio el visto bueno.
+- **CI en la rama**: 4 runs, todos success (15m14s, 6m25s, 6m23s, 5m9s); el
+  APK mide ~9,859,79x B en todos (mismo binario salvo timestamp, ±5 B).
+  +168 KB vs los 9,691,476 del build 2.
 - **Aprendizado de plataforma**: en `pull_request` el `paths-ignore` se
   evalúa sobre el **diff total del PR**, no sobre el push → un commit
   docs-only encima de una rama de código **sí dispara el workflow** (~6 min).
@@ -26,15 +33,8 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   (comentario en el PR). Verificaciones hecha: coherencia mecánica de las 5
   superficies, `checkout_of` del CLI, y que los SHA-256 pineados son los del
   release (contra tarballs descargados).
-- **Ledger**: `metrics/nsh-0.11.1-20261226.jsonl` → **+3** (bump,
-  verificación, CI).
-
-**Siguiente (lo espera el socio):** side-load del artifact en tablet →
-probar **`sh` en el terminal** (el parche IME debe seguir dando `sh` y el
-backspace limpia) + comportamiento general; el primer arranque re-descarga
-~85 MB del toolchain del guest (el marker de versión cambió, por diseño).
-Con el "mergeale": `gh pr merge 3 --squash --delete-branch` y **verificar que
-el run de main exista** (dispatch manual si falta — la anomalía del 2026-12-26).
+- **Ledger**: `metrics/nsh-0.11.1-20261226.jsonl` → **+4** (bump,
+  verificación, CI, merge).
 
 ### Bug de la protección de main (encontrado con el PR #3, corregido)
 
@@ -56,10 +56,10 @@ owners, sin resolución de conversaciones).
   **tal como lo emite GitHub** (`gh pr checks <n>`), no el nombre del job en
   el YAML. Un job con matrix lleva el sufijo.
 
-## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, en curso)
+## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, **cerrada**)
 
-Pedido del socio: subir nsh a 0.11.1 y **verificar localmente** que todo
-funciona (sin PR ni APK de aceptación en este ciclo).
+Pedido del socio: subir nsh a 0.11.1 y verificar que todo funciona; luego
+"sigue el patrón del plan, hasta el apk". Cerrado con el merge `72b83b2`.
 
 **Antes de tocar nada (verificado):**
 - v0.11.1 existe: tag `9b9260c`, publicada 2026-12-26; release de fixes y
@@ -105,8 +105,9 @@ funciona (sin PR ni APK de aceptación en este ciclo).
 **Flujo recorrido (AGENTS.md):** rama `chore/nsh-0.11.1` → gates
 (`validate-fast.sh` + `cargo build --workspace`) → ledger → gates
 `commit-craft` (secret_gate CLEAN + message_linter CLEAN) → push → **PR #3**
-con la plantilla → CI `pull_request` → APK artifact. **Pausado aquí a
-pedido del socio ("hasta el apk")**: el merge es suyo tras probar en tablet.
+con la plantilla → CI `pull_request` → APK artifact → revisión → merge
+squash `72b83b2` tras el visto bueno del socio en tablet. Flujo completo,
+primer caso de punta a punta del ADR-0001.
 
 ## Metodología colaborativa (2026-12-26) — bootstrap
 
