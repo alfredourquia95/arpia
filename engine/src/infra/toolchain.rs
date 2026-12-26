@@ -7,20 +7,20 @@
 //! The tarball is ~85 MB, so nothing is embedded in the APK.
 //!
 //! Hashes below were taken from the release's own `.sha256` assets on
-//! 2026-12-25 (v0.11.0). Bump version + URL + hashes together.
+//! 2026-12-26 (v0.11.1). Bump version + URL + hashes together.
 
 use std::path::{Path, PathBuf};
 
 use arpia_core::error::{CoreError, CoreResult};
 
 /// NSH release this toolchain pins.
-pub const NSH_CLI_VERSION: &str = "0.11.0";
-/// SHA-256 of `nsh-linux-arm64.tar.gz` (v0.11.0 release asset).
+pub const NSH_CLI_VERSION: &str = "0.11.1";
+/// SHA-256 of `nsh-linux-arm64.tar.gz` (v0.11.1 release asset).
 pub const NSH_LINUX_ARM64_SHA256: &str =
-    "c2b75bdb91ee7eb65af74b26f2a74f7e446e73c6675ef7db9666caea1b7040de";
-/// SHA-256 of `nsh-linux-x86_64.tar.gz` (v0.11.0 release asset).
+    "e5e0d2682134d42f060d3e081e18db92f96632b795269995d5ddeb85867a2e23";
+/// SHA-256 of `nsh-linux-x86_64.tar.gz` (v0.11.1 release asset).
 pub const NSH_LINUX_X86_64_SHA256: &str =
-    "518c8536ce9c4bbcf47b5827af70404027a2bb7d287c05f1537d0dbbdd4dc287";
+    "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5";
 /// Written inside the work dir only after a successful, verified unpack.
 pub const NSH_TOOLCHAIN_MARKER: &str = ".arpia-nsh-toolchain-ready";
 
@@ -57,10 +57,10 @@ impl NshCliArch {
     pub const fn tarball_url(self) -> &'static str {
         match self {
             Self::Arm64 => {
-                "https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-arm64.tar.gz"
+                "https://github.com/longbridge/nsh/releases/download/v0.11.1/nsh-linux-arm64.tar.gz"
             }
             Self::Amd64 => {
-                "https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-linux-x86_64.tar.gz"
+                "https://github.com/longbridge/nsh/releases/download/v0.11.1/nsh-linux-x86_64.tar.gz"
             }
         }
     }

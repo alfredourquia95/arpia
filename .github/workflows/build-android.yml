@@ -93,22 +93,22 @@ jobs:
           sdkmanager "ndk;27.3.13750724"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
       - name: Install NSH
-        # Debe coincidir con la versión de las deps nsh-* (0.11.0);
+        # Debe coincidir con la versión de las deps nsh-* (0.11.1);
         # un mismatch es un problema de build (PLAN.md §1).
         run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.0 sh
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.1 sh
           echo "$HOME/.nsh/bin" >> $GITHUB_PATH
       - name: Fetch nsh checkout + apply Arpía patch (P1.5.9)
         # El app depende de los crates nsh-* por path (nsh/). `nsh package`
         # exige que toda dep nsh-* con path esté dentro de un checkout
         # (nsh-cli crates.rs: checkout_of busca crates/nsh-core/Cargo.toml
-        # en los ancestros). v0.11.0 = la revisión que compila el CLI
-        # (02c8f4f). El parche IME arregla nsh-base term/mod.rs commit()
+        # en los ancestros). v0.11.1 = la revisión que compila el CLI
+        # (9b9260c). El parche IME arregla nsh-base term/mod.rs commit()
         # ("sh"→"shSh"); quitar cuando longbridge/nsh publique el arreglo.
         run: |
           curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.0.tar.gz | tar xz
-          mv nsh-0.11.0 nsh
+            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.1.tar.gz | tar xz
+          mv nsh-0.11.1 nsh
           patch -p1 -d nsh < patches/nsh-ime.patch
           grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
       - name: Decode release keystore (when secrets are configured)
@@ -197,14 +197,14 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
       - name: Install NSH
         run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.0 sh
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.1 sh
           echo "$HOME/.nsh/bin" >> $GITHUB_PATH
       - name: Fetch nsh checkout + apply Arpía patch (P1.5.9)
         # nsh test también compila los crates del app (deps nsh-* por path).
         run: |
           curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.0.tar.gz | tar xz
-          mv nsh-0.11.0 nsh
+            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.1.tar.gz | tar xz
+          mv nsh-0.11.1 nsh
           patch -p1 -d nsh < patches/nsh-ime.patch
           grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
       - name: Full headless test suite (release gate)

@@ -8,7 +8,105 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **metodología colaborativa ACTIVA** — PR #2 fusionado (`f55fb3b`, squash): AGENTS.md + MAPA.md v1 + ADR-0001 + plantilla PR + CI en PRs + main protegida. Observación: el squash-merge no disparó run push (anomalía de plataforma; mitigación en AGENTS.md); pipeline de main re-verificado por dispatch (run 51890488606). Antes: nsh 0.11.0 CERRADO — APK aceptado en tablet (build 2). Sigue: P1.4.3 (telemetría RAM del guest) o FUTURO.md — el socio elige; el primer PR de código valida el trigger `pull_request` en vivo
+## Estado actual (2026-12-26): **nsh 0.11.0 → 0.11.1 — PR #3 abierto con CI verde y APK build 3 listo para tablet** (rama `chore/nsh-0.11.1`, commit `178849a`, run 51961142522 ✓ 15m14s, artifact 9,859,796 B). **NO mergeado**: el socio prueba en tablet y dice "mergeale". Fue el **primer PR de código** bajo la metodología → el trigger `pull_request` quedó **validado en vivo** (disparó solo, sin dispatch). Antes: metodología colaborativa ACTIVA (PR #2 `f55fb3b`) y nsh 0.11.0 CERRADO (APK build 2 aceptado).
+
+### nsh 0.11.1 — resultado del PR (2026-12-26)
+
+- **CI**: dos runs en la rama, ambos **success** — `51961142522` (15m14s, el
+  del commit de código) y `51964611022` (6m25s, caché caliente, tras el
+  commit de docs). El artifact `arpia-apk-arm64-v8a` mide **9,859,796 B** y
+  **9,859,793 B** respectivamente: mismo APK salvo 3 B de timestamp.
+  **Autoritativo: el del run en el HEAD de la rama** (descargar el más
+  reciente del PR). +168 KB vs los 9,691,476 del build 2.
+- **Aprendizado de plataforma**: en `pull_request` el `paths-ignore` se
+  evalúa sobre el **diff total del PR**, no sobre el push → un commit
+  docs-only encima de una rama de código **sí dispara el workflow** (~6 min).
+  No hay forma de colar docs en un PR de código sin gastar otro CI.
+- **Revisión `pr-review-expert`** sobre el diff: **0 MUST FIX**
+  (comentario en el PR). Verificaciones hecha: coherencia mecánica de las 5
+  superficies, `checkout_of` del CLI, y que los SHA-256 pineados son los del
+  release (contra tarballs descargados).
+- **Ledger**: `metrics/nsh-0.11.1-20261226.jsonl` → **+3** (bump,
+  verificación, CI).
+
+**Siguiente (lo espera el socio):** side-load del artifact en tablet →
+probar **`sh` en el terminal** (el parche IME debe seguir dando `sh` y el
+backspace limpia) + comportamiento general; el primer arranque re-descarga
+~85 MB del toolchain del guest (el marker de versión cambió, por diseño).
+Con el "mergeale": `gh pr merge 3 --squash --delete-branch` y **verificar que
+el run de main exista** (dispatch manual si falta — la anomalía del 2026-12-26).
+
+### Bug de la protección de main (encontrado con el PR #3, corregido)
+
+La protección pedía el check requerido con contexto **`build`**, pero el job
+del workflow es una matrix (`abi: [arm64-v8a]`) y el check se reporta como
+**`build (arm64-v8a)`**. GitHub compara el nombre **exacto** → el requerido
+nunca se satisface: el PR #3 quedó `BLOCKED` **con el CI en verde** (check
+SUCCESS en HEAD, rama al día con main, 0 approvals requeridas, sin code
+owners, sin resolución de conversaciones).
+
+- **Causa:** la fila `metodologia-proteccion-main` del ledger de metodología
+  registró el contexto mal desde el origen. El PR #2 entró con `--admin`, lo
+  que **ocultó** el desajuste hasta ahora.
+- **Fix (2026-12-26, con ok del socio):** `PATCH
+  branches/main/protection/required_status_checks` →
+  `contexts=["build (arm64-v8a)"]`, `strict=true`. El PR #3 pasó de `BLOCKED`
+  a **`CLEAN`** sin `--admin`. Ledger: `metodologia-correccion-contexto-check`.
+- **Regla para el futuro:** al configurar checks requeridos, copiar el nombre
+  **tal como lo emite GitHub** (`gh pr checks <n>`), no el nombre del job en
+  el YAML. Un job con matrix lleva el sufijo.
+
+## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, en curso)
+
+Pedido del socio: subir nsh a 0.11.1 y **verificar localmente** que todo
+funciona (sin PR ni APK de aceptación en este ciclo).
+
+**Antes de tocar nada (verificado):**
+- v0.11.1 existe: tag `9b9260c`, publicada 2026-12-26; release de fixes y
+  rendimiento sobre 0.11.0, **"adds no API and removes none: upgrading is a
+  version bump"** → el código del app no debería cambiar.
+- **El bug IME (P1.5.9) SIGUE sin arreglarse upstream**: `term/mod.rs` es
+  byte-idéntico entre el pristino v0.11.0 y v0.11.1 (`diff` vacío) → el
+  parche y las deps por path siguen siendo necesarios.
+- El parche aplica **limpio** sobre v0.11.1 pristine (2 hunks, offset 1
+  línea) y el round-trip produce un archivo **idéntico** al checkout
+  parcheado validado antes (marcador `Rewrite vs reset` presente) — la
+  lógica 20/0 de `term::tests` sigue siendo evidencia válida.
+
+**Superficies (las 5 + build, movidas juntas):**
+- CLI local: `nsh upgrade` → **0.11.1 (9b9260c)** + runtime android.
+- Checkout `nsh/` → v0.11.1 + `patches/nsh-ime.patch` aplicado
+  (reconstruido desde el tarball del tag; `nsh/crates/nsh-core/Cargo.toml`
+  presente = la regla `checkout_of` de `nsh package` se cumple).
+- `Cargo.toml`: las 5 deps nsh-* → `0.11.1` (+ comentarios).
+- `engine/src/infra/toolchain.rs`: `NSH_CLI_VERSION` 0.11.1, URLs
+  v0.11.1 y los SHA-256 **oficiales** de los assets `.sha256` del release —
+  **verificados descargando los dos tarballs**: arm64 `e5e0d268…`,
+  x86_64 `2458511b…` (coinciden exactos). El marker de versión hace que la
+  tablet re-descargue el toolchain del guest sola.
+- CI: `NSH_VERSION` + tarball + comentario de revisión (`9b9260c`) en los
+  2 jobs → v0.11.1.
+- `nsh.json`: `build` 2 → **3** (la tablet ve el APK como actualización).
+- Docs vivos: `AGENTS.md` y `MAPA.md` → v0.11.1 (`9b9260c`).
+
+**Verificación (todo verde, ledger `metrics/nsh-0.11.1-20261226.jsonl`):**
+- `scripts/validate-fast.sh`: **EXIT=0** — fmt con `-p` ✓, clippy
+  `-D warnings` **0 warnings**, check `--all-targets` ✓, tests **24 passed /
+  0 failed** (2 ignored), snapshots 5 ✓.
+- `cargo build --workspace`: **0 errores, 0 warnings, 19m18s** — el código
+  del app es API-compatible con 0.11.1, sin cambios (coherente con el
+  release: "adds no API and removes none").
+- `term::tests` **no re-corridos a propósito**: el módulo `term/` entero es
+  byte-idéntico entre v0.11.0 y v0.11.1 y el archivo parcheado quedó
+  idéntico al que pasó 20/0 — son los mismos bytes con los mismos vecinos.
+- sccache: **caché fría** (0 hits / 115 requests, 0 failures) → el build
+  tardó 19m18s frente a los 11m25s del bump 0.11.0 (que tuvo 141 hits).
+
+**Flujo recorrido (AGENTS.md):** rama `chore/nsh-0.11.1` → gates
+(`validate-fast.sh` + `cargo build --workspace`) → ledger → gates
+`commit-craft` (secret_gate CLEAN + message_linter CLEAN) → push → **PR #3**
+con la plantilla → CI `pull_request` → APK artifact. **Pausado aquí a
+pedido del socio ("hasta el apk")**: el merge es suyo tras probar en tablet.
 
 ## Metodología colaborativa (2026-12-26) — bootstrap
 
