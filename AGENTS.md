@@ -84,7 +84,7 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 
 ## Nunca
 
-- Comitear `nsh/` (gitignored; el CI lo reconstruye del tag v0.11.0 +
+- Comitear `nsh/` (gitignored; el CI lo reconstruye del tag v0.11.1 +
   `patches/nsh-ime.patch` — quitar el parche solo cuando upstream arregle el
   bug IME, marker de verificación: `Rewrite vs reset`).
 - Pushear directo a main (salvo la excepción docs-only `[skip ci]`).

@@ -8,7 +8,58 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **metodología colaborativa ACTIVA** — PR #2 fusionado (`f55fb3b`, squash): AGENTS.md + MAPA.md v1 + ADR-0001 + plantilla PR + CI en PRs + main protegida. Observación: el squash-merge no disparó run push (anomalía de plataforma; mitigación en AGENTS.md); pipeline de main re-verificado por dispatch (run 51890488606). Antes: nsh 0.11.0 CERRADO — APK aceptado en tablet (build 2). Sigue: P1.4.3 (telemetría RAM del guest) o FUTURO.md — el socio elige; el primer PR de código valida el trigger `pull_request` en vivo
+## Estado actual (2026-12-26): **nsh 0.11.0 → 0.11.1 — bump hecho, gates verdes, va en rama + PR hasta el APK** (pedido del socio: "sigue el patrón del plan, hasta el apk"). Es el **primer PR de código** bajo la metodología → valida en vivo el trigger `pull_request`. Antes: metodología colaborativa ACTIVA (PR #2 `f55fb3b`) y nsh 0.11.0 CERRADO (APK build 2 aceptado en tablet).
+
+## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, en curso)
+
+Pedido del socio: subir nsh a 0.11.1 y **verificar localmente** que todo
+funciona (sin PR ni APK de aceptación en este ciclo).
+
+**Antes de tocar nada (verificado):**
+- v0.11.1 existe: tag `9b9260c`, publicada 2026-12-26; release de fixes y
+  rendimiento sobre 0.11.0, **"adds no API and removes none: upgrading is a
+  version bump"** → el código del app no debería cambiar.
+- **El bug IME (P1.5.9) SIGUE sin arreglarse upstream**: `term/mod.rs` es
+  byte-idéntico entre el pristino v0.11.0 y v0.11.1 (`diff` vacío) → el
+  parche y las deps por path siguen siendo necesarios.
+- El parche aplica **limpio** sobre v0.11.1 pristine (2 hunks, offset 1
+  línea) y el round-trip produce un archivo **idéntico** al checkout
+  parcheado validado antes (marcador `Rewrite vs reset` presente) — la
+  lógica 20/0 de `term::tests` sigue siendo evidencia válida.
+
+**Superficies (las 5 + build, movidas juntas):**
+- CLI local: `nsh upgrade` → **0.11.1 (9b9260c)** + runtime android.
+- Checkout `nsh/` → v0.11.1 + `patches/nsh-ime.patch` aplicado
+  (reconstruido desde el tarball del tag; `nsh/crates/nsh-core/Cargo.toml`
+  presente = la regla `checkout_of` de `nsh package` se cumple).
+- `Cargo.toml`: las 5 deps nsh-* → `0.11.1` (+ comentarios).
+- `engine/src/infra/toolchain.rs`: `NSH_CLI_VERSION` 0.11.1, URLs
+  v0.11.1 y los SHA-256 **oficiales** de los assets `.sha256` del release —
+  **verificados descargando los dos tarballs**: arm64 `e5e0d268…`,
+  x86_64 `2458511b…` (coinciden exactos). El marker de versión hace que la
+  tablet re-descargue el toolchain del guest sola.
+- CI: `NSH_VERSION` + tarball + comentario de revisión (`9b9260c`) en los
+  2 jobs → v0.11.1.
+- `nsh.json`: `build` 2 → **3** (la tablet ve el APK como actualización).
+- Docs vivos: `AGENTS.md` y `MAPA.md` → v0.11.1 (`9b9260c`).
+
+**Verificación (todo verde, ledger `metrics/nsh-0.11.1-20261226.jsonl`):**
+- `scripts/validate-fast.sh`: **EXIT=0** — fmt con `-p` ✓, clippy
+  `-D warnings` **0 warnings**, check `--all-targets` ✓, tests **24 passed /
+  0 failed** (2 ignored), snapshots 5 ✓.
+- `cargo build --workspace`: **0 errores, 0 warnings, 19m18s** — el código
+  del app es API-compatible con 0.11.1, sin cambios (coherente con el
+  release: "adds no API and removes none").
+- `term::tests` **no re-corridos a propósito**: el módulo `term/` entero es
+  byte-idéntico entre v0.11.0 y v0.11.1 y el archivo parcheado quedó
+  idéntico al que pasó 20/0 — son los mismos bytes con los mismos vecinos.
+- sccache: **caché fría** (0 hits / 115 requests, 0 failures) → el build
+  tardó 19m18s frente a los 11m25s del bump 0.11.0 (que tuvo 141 hits).
+
+**Sigue (flujo AGENTS.md):** rama `chore/nsh-0.11.1` → PR a main → el CI con
+trigger `pull_request` construye el APK firmado **build 3** como artifact
+para que el socio lo side-load en tablet y pruebe **antes** de mergear. Tras
+el merge: verificar que el run de main exista (dispatch manual si falta).
 
 ## Metodología colaborativa (2026-12-26) — bootstrap
 
