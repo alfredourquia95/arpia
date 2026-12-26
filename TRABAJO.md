@@ -36,6 +36,26 @@ backspace limpia) + comportamiento general; el primer arranque re-descarga
 Con el "mergeale": `gh pr merge 3 --squash --delete-branch` y **verificar que
 el run de main exista** (dispatch manual si falta — la anomalía del 2026-12-26).
 
+### Bug de la protección de main (encontrado con el PR #3, corregido)
+
+La protección pedía el check requerido con contexto **`build`**, pero el job
+del workflow es una matrix (`abi: [arm64-v8a]`) y el check se reporta como
+**`build (arm64-v8a)`**. GitHub compara el nombre **exacto** → el requerido
+nunca se satisface: el PR #3 quedó `BLOCKED` **con el CI en verde** (check
+SUCCESS en HEAD, rama al día con main, 0 approvals requeridas, sin code
+owners, sin resolución de conversaciones).
+
+- **Causa:** la fila `metodologia-proteccion-main` del ledger de metodología
+  registró el contexto mal desde el origen. El PR #2 entró con `--admin`, lo
+  que **ocultó** el desajuste hasta ahora.
+- **Fix (2026-12-26, con ok del socio):** `PATCH
+  branches/main/protection/required_status_checks` →
+  `contexts=["build (arm64-v8a)"]`, `strict=true`. El PR #3 pasó de `BLOCKED`
+  a **`CLEAN`** sin `--admin`. Ledger: `metodologia-correccion-contexto-check`.
+- **Regla para el futuro:** al configurar checks requeridos, copiar el nombre
+  **tal como lo emite GitHub** (`gh pr checks <n>`), no el nombre del job en
+  el YAML. Un job con matrix lleva el sufijo.
+
 ## Actualización nsh 0.11.0 → 0.11.1 (2026-12-26, en curso)
 
 Pedido del socio: subir nsh a 0.11.1 y **verificar localmente** que todo
