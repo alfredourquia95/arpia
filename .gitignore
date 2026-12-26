@@ -1,3 +1,5 @@
 .nsh/
 target/
 /nsh/
+__pycache__/
+*.pyc
