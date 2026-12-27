@@ -3,12 +3,13 @@
 # actualizar un PR.
 #
 #   1. rama propia (no main) y sin cambios de archivos trackeados sin commitear
-#   2. rama al día con origin/main (una rama detrás de main pagó +13 min de CI)
-#   3. si el diff toca código del app: nsh.json build > origin/main
-#   4. recordatorio (no bloqueante) si el diff no toca ledger ni TRABAJO.md
-#   5. scripts/validate-fast.sh
+#   2. rama al día con origin/main (gh 2.45 no tiene pr update-branch)
+#   3. recordatorio (no bloqueante) si el diff no toca ledger ni TRABAJO.md
+#   4. scripts/validate-fast.sh
 #
-# Lo humano (revisión, prueba en tablet) sigue en la plantilla del PR.
+# El APK de laboratorio lo construye el push de la rama (workflow); no hace
+# falta abrir PR ni subir `build` en nsh.json: el CI fija versionName/build con
+# el run number. Lo humano (revisión, prueba en tablet) sigue en la plantilla.
 #
 # Uso: scripts/pre-pr.sh
 set -uo pipefail
@@ -30,15 +31,6 @@ git merge-base --is-ancestor origin/main HEAD \
 
 changed="$(git diff --name-only origin/main...HEAD)"
 [[ -n "$changed" ]] || fail "el PR no tiene cambios respecto a main"
-
-if grep -qE '^(src/|core/|engine/|agent/|recursos/|patches/|Cargo\.toml$|Cargo\.lock$|nsh\.json$|theme\.json$)' <<<"$changed"; then
-  head_build="$(grep -oE '"build": *[0-9]+' nsh.json | grep -oE '[0-9]+' | head -1)"
-  main_build="$(git show origin/main:nsh.json 2>/dev/null | grep -oE '"build": *[0-9]+' | grep -oE '[0-9]+' | head -1)"
-  if [[ -n "$main_build" ]] && (( ${head_build:-0} <= main_build )); then
-    fail "el PR toca código del app y nsh.json build=$head_build no supera main ($main_build): súbelo +1"
-  fi
-  echo "pre-pr: build $main_build -> $head_build (código del app tocado)"
-fi
 
 grep -q '^metrics/' <<<"$changed" || echo "pre-pr: recordatorio: el diff no toca metrics/ (¿falta la fila del ledger?)" >&2
 grep -q '^TRABAJO\.md$' <<<"$changed" || echo "pre-pr: recordatorio: el diff no toca TRABAJO.md" >&2

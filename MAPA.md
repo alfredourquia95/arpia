@@ -108,14 +108,14 @@ graph TD
 | `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
 | `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
 | `scripts/check-nsh-version.sh` | Cruza la versión NSH en toolchain.rs, Cargo.toml, Cargo.lock, workflow y checkout local (gate, sin red; rojo = bump a medias) |
-| `scripts/pre-pr.sh` | Gate pre-PR: rama al día con main, `build` > main si toca app, recordatorio ledger/TRABAJO y validate-fast |
+| `scripts/pre-pr.sh` | Gate pre-PR: rama al día con main, recordatorio ledger/TRABAJO y validate-fast |
 | `scripts/check-ime-patch.sh` | Disparador de la deuda B.1: ¿el parche IME sigue haciendo falta? Sale 0=faalta, 2=upstream movió `nsh/crates/nsh-base/src/term/`, 3=no se pudo decidir. **Fuera del gate** (necesita red) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
 | `scripts/smoke/` | Escenarios de smoke; suite canónica T3 (kill/pipes/framing/contenedor): `bash scripts/smoke/run.sh` |
 | `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |
 | `docs/adr/` | Decisiones irreversibles (ADR-0001 = flujo git) |
 | `BACKLOG.md` | Deuda conocida **con disparador comprobable** (B.1 parche IME, B.2 AAB para Play). Sin disparador no entra |
-| `.github/workflows/build-android.yml` | CI: APK firmado en push a main, **PRs** y tags; `concurrency` cancela runs viejos de PR; descargas NSH verificadas por SHA-256; `release-checks` + GitHub Release al taggear; `[skip ci]` por condición de job (tags siempre construyen) |
+| `.github/workflows/build-android.yml` | CI de laboratorio: push a cualquier rama → APK preview (sin PR ni trigger `pull_request`; el run push del HEAD es el check requerido); main reconstruye en segundo plano; tags solo si se reanuda release (`release-checks` + GitHub Release); sccache por contenido (lab sin LTO, release con LTO); NSH verificado por SHA-256; `[skip ci]` por condición de job (tags siempre construyen) |
 | `.github/pull_request_template.md` | Checklist del PR partido por nivel (T1/T2/T3) |
 
 ## 3. "Toco X → voy a Y"
@@ -131,11 +131,11 @@ graph TD
 | uProot / contenedor | `engine/src/infra/container.rs`, `infra/uproot.rs` + assets en `engine/assets/` |
 | Rootfs Ubuntu | `engine/src/infra/distro.rs` (marker) + `infra/fetch.rs` |
 | Toolchain del guest (CLI NSH) | `engine/src/infra/toolchain.rs` (versión + URLs + SHA-256 del release) |
-| Versión de nsh | 5 superficies: `Cargo.toml`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), `nsh.json` build, checkout `nsh/` + `patches/`; `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
+| Versión de nsh | 5 superficies: `Cargo.toml`, `Cargo.lock`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), checkout `nsh/` (con `patches/`); `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
 | Paneles / componentes visuales | `src/panel.rs`, `src/ui/`, `theme.json` — seguir `nsh-design-guides` |
 | Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
 | Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |
-| CI / APK / release | `.github/workflows/build-android.yml` (tag `vX.Y.Z` → `release-checks` + GitHub Release) |
+| CI / APK / release | `.github/workflows/build-android.yml` (push a rama → preview APK; `vX.Y.Z` → `release-checks` + GitHub Release, en pausa hasta MVP) |
 | Icono de la app / splash | `nsh.json` (claves `icon`, `launchScreen`) — la mecánica está en §5 "trampas" |
 | Gate local / pre-PR | `scripts/validate-fast.sh`, `scripts/pre-pr.sh` |
 
@@ -152,8 +152,9 @@ graph TD
    vencer el timeout) y `kill` (escalada SIGTERM→SIGKILL); responde frames.
 5. **Regreso**: `watch.rs` emite deltas con cola acotada + conflation (P1.5.1)
    → `ProcFeed` → bridge → filas de la UI.
-6. **Aceptación**: CI construye el APK (push a main / PR) → tablet side-load →
-   TRABAJO.md + ledger.
+6. **Aceptación**: push a la rama → artifact `arpia-apk-arm64-v8a` (preview
+   `0.1.0-lab.<run>`, con build info commit+SHA) → tablet side-load →
+   iterar con más pushes; aprobado → PR + squash a main → TRABAJO.md + ledger.
 
 ## 5. trampas verificadas (no re-aprender)
 
@@ -203,8 +204,38 @@ graph TD
   `nsh.json` (no existe aún) y archivos `<name>-<version>-<platform>.apk`: el
   release publica el APK + `.sha256`; el manifiesto queda para cuando haya
   updater.
-- **Versión del APK**: `nsh.json` `version` → Android `versionName` y `build`
-  → `versionCode` (`package.rs:3013` y `android.rs:818`). Pre-1.0 la versión
-  visible es `0.x.y` y el tag del Release coincide con ella (`v0.1.0`); tocar
-  `nsh.json` (aunque solo sea `version`) cuenta como cambio de app en
-  `pre-pr.sh` → subir `build` +1.
+- **Versión del APK**: `nsh package --app-version` y `--build` pisan
+  `nsh.json` (`main.rs` opciones `app_version`/`build`; `package.rs:3013` y
+  `android.rs:818` los aplican a versionName/versionCode). El workflow fija
+  en ramas `versionName=<nsh.json version>-lab.<run_number>` y
+  `versionCode=<run_number>`, y en tags `versionName=<tag>` (exige igualdad
+  con `nsh.json version`) con `versionCode=<run_number>`. El run number es
+  monótono (instala como update) y evita bumpear `nsh.json` en cada PR;
+  `nsh.json build` queda para builds locales. `pre-pr.sh` ya no vigila build.
+- **Caché de CI (diagnóstico 2026-12-27)**: `Swatinem/rust-cache@v2` con
+  `workspaces: .nsh/rust -> target` en el job `build` era **inútil**: el step
+  corre antes de que `nsh` cree `.nsh/rust` (log: `does not exist`; el cache
+  guardado pesa ~1 KB). Se quitó del job `build`; queda solo en
+  `release-checks` (tags). No se cachea el target de Cargo: su frescura es por
+  mtime y un restore da hit/rebuild falso; `sccache` cachea por contenido.
+- **sccache + perfil `runner`**: el perfil de NSH hereda release (LTO fat,
+  1 CGU), y con LTO sccache no aprovecha el enlace Android: cada run volvía a
+  compilar `libnsh.so` (~8 min v0.11.1). En previews (non-tag) el workflow
+  exporta `CARGO_PROFILE_RUNNER_LTO=false` y
+  `CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16` (Cargo permite override de perfil
+  por entorno; nsh ya usa `CARGO_PROFILE_RUNNER_STRIP`); los tags conservan
+  el perfil release original. Clave de caché
+  `sccache-v1-{lab|release}-<hash(Cargo.lock, patch)>`: separada por perfil y
+  solo dependiente de deps, para que `main` siembre la caché por defecto que
+  ven todas las ramas (las cachés de rama no se ven entre sí). Subir
+  `SCCACHE_CACHE` invalida la época cuando cambie el perfil: `actions/cache`
+  no re-guarda si la clave primaria ya existe. **Medido (2026-12-27)**: frío
+  `52126646920` 10m50s (job 642s; sccache 0 hits/785 misses Rust; host 2m46s +
+  `libnsh.so` 6m31s) → caliente `52128532126` 2m54s (job 174s; sccache
+  935/942 = 100%, 0 misses; package 122s: host 31s + `libnsh.so` 1m13s + APK
+  7s + restore 5s).
+- **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
+  emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
+  + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
+  nuevo a la rama cancela el run anterior; `main` no se cancela y usa su run
+  para referencia/sembrar caché. Releases/tags en pausa hasta MVP.

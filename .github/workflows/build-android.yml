@@ -1,16 +1,14 @@
 name: Arpia Android (arm64)
 on:
+  # Fase laboratorio (2026-12-27): cualquier push a una rama construye el APK
+  # de preview sin abrir PR; el artefacto queda en Actions para side-load.
+  # main reconstruye en segundo plano (referencia + siembra la caché por
+  # defecto para las ramas). El check requerido de un PR es el run push de su
+  # HEAD (mismo SHA), por eso pull_request no se dispara: evita el doble build.
+  # Tags: el flujo de release sigue en pausa hasta que el socio declare MVP.
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
-  # PRs a main: el CI construye el APK firmado como artifact para que el
-  # socio lo side-load en tablet y pruebe ANTES de mergear (ADR-0001).
-  # Docs-only no gastan CI (paths-ignore) ni el build de main ([skip ci]).
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'metrics/**'
   workflow_dispatch:
 
 # Solo lectura por defecto; release-checks pide write en su propio job para
@@ -18,11 +16,11 @@ on:
 permissions:
   contents: read
 
-# PR: un push nuevo a la misma rama cancela el run anterior (cada APK cuesta
-# ~11 min). Main, tags y dispatch usan run_id: nunca se pisan entre sí.
+# Rama: un push nuevo cancela el run anterior (mismo ref). main no se cancela;
+# tags usan run_id para no pisarse entre sí.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
 
 env:
   # Fuente de verdad de la versión: engine/src/infra/toolchain.rs
@@ -33,6 +31,9 @@ env:
   NSH_SRC_SHA256: "69221278be299dcb42187f294e83dfc64b90120333362d4059ed6b8798a10199"
   # SHA-256 del release x86_64 (mismo pin que toolchain.rs).
   NSH_X86_64_SHA256: "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5"
+  # Subir la época invalida la caché sccache de CI cuando cambie el perfil o
+  # la clave (p. ej. al tocar el perfil lab de abajo).
+  SCCACHE_CACHE: "sccache-v1"
 
 jobs:
   # Sin job de validación: la validación rápida se hace en local
@@ -45,18 +46,18 @@ jobs:
   build:
     # GitHub Actions no soporta [skip ci] de forma nativa: los commits
     # docs-only a main llevan ese marker en el asunto y esta condición
-    # salta el build (no ~15 min de APK por documentación). En eventos
-    # pull_request / workflow_dispatch head_commit es null → la condición
-    # es true → siempre construyen. Tags: SIEMPRE construyen, aunque el
-    # commit etiquetado lleve [skip ci] (antes un tag de un cierre docs
-    # habría saltado el build y el release).
+    # salta el build (no un APK por documentación). En eventos
+    # workflow_dispatch head_commit es null → la condición es true → siempre
+    # construye. Tags: SIEMPRE construyen, aunque el commit etiquetado lleve
+    # [skip ci] (antes un tag de un cierre docs habría saltado el build y el
+    # release).
     if: "github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     env:
-      # La compilación se cachea por contenido (no por target/):
-      # cada run re-hace checkout y cambia mtimes, por lo que
-      # rust-cache solo no evita recompilar. sccache sí.
+      # sccache cachea por contenido (los mtimes del checkout no importan);
+      # cargo target no se cachea: su frescura es por mtime y da falsos hit.
       RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
     strategy:
       matrix:
         abi: [arm64-v8a]
@@ -65,14 +66,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      # NSH compila el runtime y el app en .nsh/rust (no en ./target);
-      # cachead ese target o cada build recompila todo el motor.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: arpia-android-${{ matrix.abi }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-          workspaces: .nsh/rust -> target
       - uses: actions/cache@v4
         with:
           path: ~/.local/bin/sccache
@@ -96,11 +89,29 @@ jobs:
           chmod +x "$HOME/.local/bin/sccache"
           "$HOME/.local/bin/sccache" --version
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - name: Cache sccache (lab/release)
+        uses: actions/cache@v4
         with:
           path: ~/.cache/sccache
-          key: sccache-${{ hashFiles('Cargo.lock') }}
-          restore-keys: sccache-
+          # Las cachés de main son visibles para todas las ramas; las de una
+          # rama no. La clave depende solo de deps/parche (no del código de la
+          # app) para que main siembre la caché compartida y las ramas la
+          # reutilicen. Separada lab/release porque el perfil cambia los flags.
+          key: ${{ env.SCCACHE_CACHE }}-${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'lab' }}-${{ hashFiles('Cargo.lock', 'patches/nsh-ime.patch') }}
+          restore-keys: |
+            ${{ env.SCCACHE_CACHE }}-${{ startsWith(github.ref, 'refs/tags/') && 'release' || 'lab' }}-
+      - name: Configure lab APK profile (non-tag)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          # El perfil runner de NSH hereda release con LTO fat y 1 CGU: ideal
+          # para el tag, carísimo para iterar en laboratorio. Cargo permite
+          # sobrescribir el perfil por entorno (nsh ya usa esto para STRIP).
+          # Sin LTO + 16 CGUs el enlace deja de dominar y sccache cachea los
+          # crates Android. El tag (release-checks) conserva el perfil original.
+          {
+            echo "CARGO_PROFILE_RUNNER_LTO=false"
+            echo "CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16"
+          } >> "$GITHUB_ENV"
       - name: Install Linux desktop build dependencies
         # Requerido por los build scripts (glib-sys/pkg-config) aunque el
         # target sea Android. Verificado en qrush-ide: sin esto, falla Package APK.
@@ -159,12 +170,33 @@ jobs:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASS }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ "$HAS_KEYSTORE" = "true" ]; then
-            nsh package --target android --abi "${{ matrix.abi }}" \
-              --keystore release.jks --key-alias "$KEY_ALIAS"
+          # versionName: en laboratorio <nsh.json version>-lab.<run>; en tag,
+          # el tag (debe coincidir con nsh.json). versionCode = run number en
+          # ambos: monótono e instalable como update sobre el APK anterior, sin
+          # editar nsh.json en cada iteración.
+          base_version="$(jq -r '.version' nsh.json)"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ "$base_version" != "$tag_version" ]]; then
+              echo "::error::tag v${tag_version} no coincide con nsh.json version ${base_version}" >&2
+              exit 1
+            fi
+            pkg_version="$tag_version"
           else
-            nsh package --target android --abi "${{ matrix.abi }}"
+            pkg_version="${base_version}-lab.${GITHUB_RUN_NUMBER}"
           fi
+          pkg_build="${GITHUB_RUN_NUMBER}"
+          args=(--target android --abi "${{ matrix.abi }}"
+                --app-version "$pkg_version" --build "$pkg_build")
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            args+=(--keystore release.jks --key-alias "$KEY_ALIAS")
+          fi
+          echo "Packageando ${pkg_version} (versionCode ${pkg_build})"
+          nsh package "${args[@]}"
+      - name: sccache stats
+        if: always()
+        run: |
+          "$HOME/.local/bin/sccache" --show-stats || true
       # Inyección de uProot (nativeLibraryDir): Android (targetSdk 29+) solo
       # permite execve() desde el directorio de librerías nativas del APK
       # (W^X). El asset engine/assets/uproot-<abi> existe desde P1-U.2; el
@@ -197,10 +229,23 @@ jobs:
           else
             cp /tmp/app-aligned.apk "$APK"
           fi
+      - name: Write build info
+        run: |
+          APK=$(realpath "$(ls .nsh/out/*.apk | head -1)")
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "run_number=${GITHUB_RUN_NUMBER}"
+            echo "apk=$(basename "$APK")"
+            echo "sha256=$(sha256sum "$APK" | cut -d' ' -f1)"
+          } > .nsh/out/BUILD_INFO.txt
+          cat .nsh/out/BUILD_INFO.txt
       - uses: actions/upload-artifact@v4
         with:
           name: arpia-apk-${{ matrix.abi }}
-          path: .nsh/out/*.apk
+          path: |
+            .nsh/out/*.apk
+            .nsh/out/BUILD_INFO.txt
 
   # Release checks: solo en tags, incluye la suite headless completa y
   # verificación de seguridad/firma del APK.

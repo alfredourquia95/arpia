@@ -5,6 +5,11 @@
 **Nivel:** T1 / T2 / T3 <!-- AGENTS.md "Ritmo adaptativo": T1 docs/metadata/assets,
 T2 código acotado, T3 grande o sensible. Marca el ciclo y la revisión obligatoria. -->
 
+<!-- Fase laboratorio: para ver un cambio NO hace falta abrir PR. Push a la rama
+     → Actions → artifact `arpia-apk-arm64-v8a` (versionName 0.1.0-lab.<run>,
+     versionCode=<run>; BUILD_INFO.txt trae commit + sha256). El PR se abre
+     cuando el APK ya pasó la tablet, para integrar a main. -->
+
 ## Resultados medibles (+N)
 
 <!-- Fila del ledger: metrics/<fase>-<fecha>.jsonl — cmd + verdict.
@@ -13,16 +18,15 @@ T2 código acotado, T3 grande o sensible. Marca el ciclo y la revisión obligato
 ## Checklist
 
 **Común (todo nivel):**
-- [ ] `scripts/validate-fast.sh` verde en local (`scripts/pre-pr.sh` lo corre + rama al día + build)
+- [ ] `scripts/validate-fast.sh` verde en local (`scripts/pre-pr.sh` lo corre + rama al día)
 - [ ] Merge: squash (`gh pr merge <n> --squash --delete-branch`)
 
 **T2 (código acotado) — además:**
 - [ ] Ledger (`metrics/`) y `TRABAJO.md` actualizados
 - [ ] `MAPA.md` actualizado (si el PR mueve/agrega funcionalidad)
-- [ ] CI verde en este PR — artifact `arpia-apk-arm64-v8a` para probar en tablet (si cambia comportamiento)
-- [ ] `nsh.json` → `build` subido si cambió código de app
+- [ ] Check `build (arm64-v8a)` verde en el HEAD (run push que subió el artifact `arpia-apk-arm64-v8a`)
+- [ ] APK de la rama probado en tablet por el socio → "mergeale" (si cambia comportamiento)
 - [ ] Revisión `pr-review-expert` — sin MUST FIX abiertos
-- [ ] Prueba en tablet por el socio (si cambia comportamiento) → "mergeale"
 
 **T3 (grande o sensible) — además:**
 - [ ] `adversarial-reviewer` sin MUST FIX abiertos
