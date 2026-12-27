@@ -3,9 +3,11 @@
 // (`nsh.json` "root").
 import { expect, open, test } from "nsh/test";
 
-test("muestra la pantalla de entorno", async () => {
+test("muestra la bienvenida de Arpía", async () => {
   const app = await open(".");
-  expect(app.texts()).toContain("Arpía — entorno Linux");
-  expect(app.texts()).toContain("Preparar entorno");
-  expect(app.texts()).toContain("Probar contenedor");
+  const texts = app.texts();
+  expect(texts).toContain("Arpía");
+  expect(texts).toContain("Tu entorno de desarrollo Linux, en la tablet");
+  expect(texts).toContain("Terminal real dentro del guest Ubuntu");
+  expect(texts).toContain("Ubuntu Base y nsh, preparados en la tablet");
 });
