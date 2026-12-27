@@ -82,7 +82,8 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    el **merge commit del PR** (no un commit docs de cierre):
    `git tag -a vX.Y.Z <sha> -m "Arpia vX.Y.Z" && git push origin vX.Y.Z`.
    El tag dispara `release-checks` (`nsh test`, RustSec, firma del APK) y
-   publica el release con el manifiesto de update (`nsh update-manifest`). Un
+   publica el release con el APK + su `.sha256`. (`nsh update-manifest` queda
+   para cuando `nsh.json` tenga `"updater"`; sin esa clave falla.) Un
    tag siempre construye aunque el commit etiquetado lleve `[skip ci]`.
 
 ## Ritmo adaptativo por tipo de tarea

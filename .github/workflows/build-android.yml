@@ -274,13 +274,18 @@ jobs:
           fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --print-certs "$APK"
-      - name: Release + update manifest
+      # nsh update-manifest (latest.json) exige "updater" en nsh.json y
+      # archivos <name>-<version>-<platform>.apk; Arpía aún no tiene updater,
+      # así que el release publica el APK con un sha256 al lado.
+      - name: Release APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          nsh update-manifest --base-url \
-            "https://github.com/alfredourquia95/arpia/releases/download/${TAG}" \
-            --out .nsh/out
-          gh release create "$TAG" .nsh/out/*.apk .nsh/out/latest.json \
+          APK=$(ls /tmp/arpia-apk/*.apk | head -1)
+          ASSET="arpia-${TAG}-arm64-v8a.apk"
+          cp "$APK" "/tmp/${ASSET}"
+          (cd /tmp && sha256sum "$ASSET" > "${ASSET}.sha256")
+          gh release create "$TAG" "/tmp/${ASSET}" "/tmp/${ASSET}.sha256" \
             --title "Arpia $TAG" --generate-notes
