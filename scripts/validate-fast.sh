@@ -9,6 +9,11 @@ echo "== mapa =="
 # engaña más que no tener mapa. No compila nada → va primero, falla barato.
 python3 scripts/check-map-paths.py
 
+echo "== nsh version =="
+# Las 5 superficies de NSH se copian a mano en cada bump; el check las cruza
+# (sin red) para que un olvido falle aquí y no en el CI ~10 min después.
+bash scripts/check-nsh-version.sh
+
 echo "== fmt =="
 # -p explícito, no --all: --all desciende a las deps por path de nsh/
 # (checkout upstream de nsh, formateado con nightly rustfmt) y el fmt
@@ -17,20 +22,15 @@ echo "== fmt =="
 cargo fmt -p nsh-app-arpia -p arpia-core -p arpia-engine -p arpia-agent --check
 
 echo "== clippy =="
+# clippy --all-targets ya compila y chequea todo: no repetir cargo check.
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "== check =="
-cargo check --workspace --all-targets
-
-echo "== tests (legos: core + engine) =="
-cargo test -p arpia-core -p arpia-engine
-
-echo "== snapshots =="
+echo "== tests / snapshots =="
 if command -v cargo-insta >/dev/null 2>&1; then
   cargo insta test --workspace
 else
-  echo "(cargo-insta no instalado; usa 'INSTA_UPDATE=no cargo test -p arpia-core')"
-  INSTA_UPDATE=no cargo test -p arpia-core
+  echo "(cargo-insta no instalado; tests legos + snapshots con INSTA_UPDATE=no)"
+  INSTA_UPDATE=no cargo test -p arpia-core -p arpia-engine
 fi
 
 echo "OK: gate rápido superado"

@@ -13,6 +13,27 @@ on:
       - 'metrics/**'
   workflow_dispatch:
 
+# Solo lectura por defecto; release-checks pide write en su propio job para
+# publicar el GitHub Release (el resto de jobs no lo necesita).
+permissions:
+  contents: read
+
+# PR: un push nuevo a la misma rama cancela el run anterior (cada APK cuesta
+# ~11 min). Main, tags y dispatch usan run_id: nunca se pisan entre sí.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Fuente de verdad de la versión: engine/src/infra/toolchain.rs
+  # (NSH_CLI_VERSION). scripts/check-nsh-version.sh verifica esta copia en el gate.
+  NSH_VERSION: "0.11.1"
+  # SHA-256 del tarball fuente del tag (codeload). Si GitHub regenera el
+  # archivo (raro), actualizar aquí — el contenido del tag es inmutable.
+  NSH_SRC_SHA256: "69221278be299dcb42187f294e83dfc64b90120333362d4059ed6b8798a10199"
+  # SHA-256 del release x86_64 (mismo pin que toolchain.rs).
+  NSH_X86_64_SHA256: "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5"
+
 jobs:
   # Sin job de validación: la validación rápida se hace en local
   # (scripts/validate-fast.sh). Este workflow construye el APK firmado
@@ -26,8 +47,10 @@ jobs:
     # docs-only a main llevan ese marker en el asunto y esta condición
     # salta el build (no ~15 min de APK por documentación). En eventos
     # pull_request / workflow_dispatch head_commit es null → la condición
-    # es true → siempre construyen.
-    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    # es true → siempre construyen. Tags: SIEMPRE construyen, aunque el
+    # commit etiquetado lleve [skip ci] (antes un tag de un cierre docs
+    # habría saltado el build y el release).
+    if: "github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     env:
       # La compilación se cachea por contenido (no por target/):
@@ -93,11 +116,18 @@ jobs:
           sdkmanager "ndk;27.3.13750724"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
       - name: Install NSH
-        # Debe coincidir con la versión de las deps nsh-* (0.11.1);
+        # Debe coincidir con la versión de las deps nsh-* (env NSH_VERSION);
         # un mismatch es un problema de build (PLAN.md §1).
         run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.1 sh
-          echo "$HOME/.nsh/bin" >> $GITHUB_PATH
+          # CLI x86_64 del release verificado por SHA-256 (mismo pin que
+          # engine/src/infra/toolchain.rs). Antes: `curl | sh` sin verificar.
+          curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
+            -o /tmp/nsh-linux-x86_64.tar.gz \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-linux-x86_64.tar.gz"
+          echo "${NSH_X86_64_SHA256}  /tmp/nsh-linux-x86_64.tar.gz" | sha256sum -c -
+          tar xzf /tmp/nsh-linux-x86_64.tar.gz -C /tmp
+          test -x /tmp/nsh/bin/nsh
+          echo "/tmp/nsh/bin" >> "$GITHUB_PATH"
       - name: Fetch nsh checkout + apply Arpía patch (P1.5.9)
         # El app depende de los crates nsh-* por path (nsh/). `nsh package`
         # exige que toda dep nsh-* con path esté dentro de un checkout
@@ -107,8 +137,11 @@ jobs:
         # ("sh"→"shSh"); quitar cuando longbridge/nsh publique el arreglo.
         run: |
           curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.1.tar.gz | tar xz
-          mv nsh-0.11.1 nsh
+            -o /tmp/nsh-src.tar.gz \
+            "https://github.com/longbridge/nsh/archive/refs/tags/v${NSH_VERSION}.tar.gz"
+          echo "${NSH_SRC_SHA256}  /tmp/nsh-src.tar.gz" | sha256sum -c -
+          tar xzf /tmp/nsh-src.tar.gz
+          mv "nsh-${NSH_VERSION}" nsh
           patch -p1 -d nsh < patches/nsh-ime.patch
           grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
       - name: Decode release keystore (when secrets are configured)
@@ -175,6 +208,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # gh release create + manifest
+      checks: write     # rustsec/audit-check publica check run
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -196,15 +232,24 @@ jobs:
           sdkmanager "ndk;27.3.13750724"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
       - name: Install NSH
+        # Ver comentario del job build: CLI verificado por SHA-256.
         run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.1 sh
-          echo "$HOME/.nsh/bin" >> $GITHUB_PATH
+          curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
+            -o /tmp/nsh-linux-x86_64.tar.gz \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-linux-x86_64.tar.gz"
+          echo "${NSH_X86_64_SHA256}  /tmp/nsh-linux-x86_64.tar.gz" | sha256sum -c -
+          tar xzf /tmp/nsh-linux-x86_64.tar.gz -C /tmp
+          test -x /tmp/nsh/bin/nsh
+          echo "/tmp/nsh/bin" >> "$GITHUB_PATH"
       - name: Fetch nsh checkout + apply Arpía patch (P1.5.9)
         # nsh test también compila los crates del app (deps nsh-* por path).
         run: |
           curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            https://github.com/longbridge/nsh/archive/refs/tags/v0.11.1.tar.gz | tar xz
-          mv nsh-0.11.1 nsh
+            -o /tmp/nsh-src.tar.gz \
+            "https://github.com/longbridge/nsh/archive/refs/tags/v${NSH_VERSION}.tar.gz"
+          echo "${NSH_SRC_SHA256}  /tmp/nsh-src.tar.gz" | sha256sum -c -
+          tar xzf /tmp/nsh-src.tar.gz
+          mv "nsh-${NSH_VERSION}" nsh
           patch -p1 -d nsh < patches/nsh-ime.patch
           grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
       - name: Full headless test suite (release gate)
