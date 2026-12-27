@@ -2,8 +2,15 @@
   "name": "Arpia",
   "id": "com.alfredourquia95.arpia",
   "version": "1.0.0",
-  "build": 3,
+  "build": 4,
   "rust": ".",
   "root": "App",
-  "theme": "theme.json"
+  "theme": "theme.json",
+  "icon": {
+    "android": {
+      "foreground": "recursos/icon-foreground.png",
+      "background": "#000000",
+      "monochrome": "recursos/icon-monochrome.png"
+    }
+  }
 }
