@@ -195,10 +195,16 @@ graph TD
 - **Smoke headless (`nsh test`) corre solo en tags** (`release-checks`):
   compila la app + el runner headless en el directorio target de Cargo (~7 min +
   ~6 min en frío en el runner de GitHub; `rust-cache` lo cachea, con
-  `cache-on-failure` para no perder ~16 min si falla). `App.test.tsx` se quedó
+  `cache-on-failure` para no perder ~16 min si falla; medido en v0.1.0:
+  `nsh test` 11m08s con caché vs 12m39s en frío). `App.test.tsx` se quedó
   con textos del spike viejo ("Arpía — entorno Linux") cuando la raíz pasó a la
   WelcomeView: al cambiar textos de `src/welcome.rs`, actualizarlo; el fallo
   solo aparece al taggear. `nsh update-manifest` exige `"updater"` en
   `nsh.json` (no existe aún) y archivos `<name>-<version>-<platform>.apk`: el
   release publica el APK + `.sha256`; el manifiesto queda para cuando haya
   updater.
+- **Versión del APK**: `nsh.json` `version` → Android `versionName` y `build`
+  → `versionCode` (`package.rs:3013` y `android.rs:818`). Pre-1.0 la versión
+  visible es `0.x.y` y el tag del Release coincide con ella (`v0.1.0`); tocar
+  `nsh.json` (aunque solo sea `version`) cuenta como cambio de app en
+  `pre-pr.sh` → subir `build` +1.

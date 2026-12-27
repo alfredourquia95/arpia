@@ -8,18 +8,24 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-27): versión del APK corregida a `0.1.0` (build 5)
+## Estado actual (2026-12-27): **proceso simplificado + Release v0.1.0 CERRADOS**
 
+- **Release v0.1.0 publicado**:
+  https://github.com/alfredourquia95/arpia/releases/tag/v0.1.0 — tag `v0.1.0`
+  sobre `e59b5b0` (PR #9, squash): `nsh.json` `version: 0.1.0`, `build: 5`
+  (versionName/versionCode; mismo código del build 4 aceptado en tablet).
+  Assets `arpia-v0.1.0-arm64-v8a.apk` (9,979,577 B) + `.sha256`
+  (`b2af776a…`). Runs: tag `52115051117` ✓ (build 10m56s, release-checks
+  14m45s; `nsh test` 11m08s con caché), main `52115034933` ✓ (9m35s).
 - El socio señaló que `1.0.0` era pronto: se retiraron el Release y el tag
-  `v1.0.0` publicados minutos antes; esta rama pone `nsh.json` en
-  `version: 0.1.0`, `build: 5` (versionName/versionCode; mismo código del
-  build 4 aceptado en tablet).
-- Proceso (PR #7, `36eec52`) y fix del smoke (PR #8, `14c559f`) cerrados;
-  regla pre-1.0 anotada en AGENTS.md.
-- **Siguiente paso concreto:** CI + merge de este PR → tag `v0.1.0` sobre el
-  merge commit → run del tag → verificar Release
-  `arpia-v0.1.0-arm64-v8a.apk` + `.sha256` → cierre docs-only (historial,
-  ledger, TRABAJO).
+  `v1.0.0`; regla pre-1.0 (`0.x.y`, tag = versión de `nsh.json`) en AGENTS.md.
+- Proceso (PR #7 `36eec52`, WIP=1 + checks + release por tag) y fix del smoke
+  (`App.test.tsx`, PR #8 `14c559f`) cerrados. Detalle:
+  [`docs/historial/2026-12-27-proceso-release.md`](docs/historial/2026-12-27-proceso-release.md)
+  y `metrics/proceso-20261227.jsonl`.
+- **Antes (2026-12-26):** icono adaptativo CERRADO (`c31a54f`, build 4
+  aprobado en tablet); nsh 0.11.1 CERRADO (`72b83b2`); metodología
+  colaborativa activa (PR #2 `f55fb3b`).
 
 **Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa que decida el socio — ver `FUTURO.md` y `PLAN.md`. Nada queda colgado de este ciclo.
 

@@ -66,3 +66,19 @@ en `metrics/proceso-20261227.jsonl`.
   en MAPA §5; no se añade a PR CI por coste (~16 min en frío por PR).
 - `nsh test` es la parte cara de `release-checks`: cachearla tras el primer tag
   verde y con `cache-on-failure` evita repetirla en cada intento.
+
+## Corrección de versión: 1.0.0 → 0.1.0 (build 5)
+
+- El socio señaló que `1.0.0` era pronto. Se borraron el Release `v1.0.0`
+  (id 499290366) y el tag `v1.0.0`; todavía no era contrato externo estable.
+- PR #9 (squash `e59b5b0`, T1 metadata): `nsh.json` `version` 1.0.0 → 0.1.0
+  y `build` 4 → 5 (versionName/versionCode; mismo código del build 4 aceptado
+  en tablet). Regla pre-1.0 anotada en AGENTS.md (`0.x.y`, tag = `version`).
+- CI PR ✓ `52113461560` (build 12m36s); run de main ✓ `52115034933` (9m35s).
+- Tag `v0.1.0` sobre `e59b5b0`, run `52115051117` ✓: build 10m56s,
+  release-checks 14m45s (`nsh test` 11m08s con caché vs 12m39s en frío;
+  RustSec 2m08s, Release APK 6s).
+- **Release:** https://github.com/alfredourquia95/arpia/releases/tag/v0.1.0
+  - `arpia-v0.1.0-arm64-v8a.apk` — 9,979,577 bytes
+  - `arpia-v0.1.0-arm64-v8a.apk.sha256` —
+    `b2af776a20fd7c5e9f0d7ed305410b753b74720b68e307863948e64dc2e8a43e`
