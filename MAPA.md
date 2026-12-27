@@ -131,7 +131,7 @@ graph TD
 | uProot / contenedor | `engine/src/infra/container.rs`, `infra/uproot.rs` + assets en `engine/assets/` |
 | Rootfs Ubuntu | `engine/src/infra/distro.rs` (marker) + `infra/fetch.rs` |
 | Toolchain del guest (CLI NSH) | `engine/src/infra/toolchain.rs` (versión + URLs + SHA-256 del release) |
-| Versión de nsh | 5 superficies: `Cargo.toml`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), `nsh.json` build, checkout `nsh/` + `patches/`; `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
+| Versión de nsh | 5 superficies: `Cargo.toml`, `Cargo.lock`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), checkout `nsh/` (con `patches/`); `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
 | Paneles / componentes visuales | `src/panel.rs`, `src/ui/`, `theme.json` — seguir `nsh-design-guides` |
 | Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
 | Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |

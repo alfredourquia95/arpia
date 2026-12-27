@@ -44,16 +44,19 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    cada push a una rama dispara `build (arm64-v8a)` y sube el artifact
    `arpia-apk-arm64-v8a` (versionName `<nsh.json version>-lab.<run>`,
    versionCode=`<run>`, más un archivo de build info con commit+SHA-256). Se
-   side-loadea en
-   tablet, se itera con más pushes y el PR se abre cuando el APK ya pasó la
-   tablet, para integrar a main. Un push nuevo cancela el run anterior de la
-   misma rama.
-3. **Ciclo local**: implementar → `scripts/validate-fast.sh` →
-   `cargo build --workspace` (el build pelado NO recompila los bins del
-   engine) → ledger +1 → gates `commit-craft` (secret_gate + message_linter,
-   asunto < 72 chars) → commit → `scripts/pre-pr.sh` (rama al día, ledger/TRABAJO,
-   validate-fast) → push de la rama (rebase antes si main avanzó) → probar el
-   artifact en tablet e iterar.
+   side-loadea en tablet, se itera con más pushes y el PR se abre cuando el
+   APK ya pasó la tablet, para integrar a main. Un push nuevo cancela el run
+   anterior de la misma rama.
+3. **Ciclo de laboratorio (iterar un cambio en tablet)**: implementar →
+   `scripts/validate-fast.sh` (o al menos `cargo check`) → gates `commit-craft`
+   (`secret_gate` + `message_linter`, asunto < 72 chars) → commit → push de la
+   rama → artifact `arpia-apk-arm64-v8a` → probar en tablet. En estas
+   iteraciones **no** hace falta abrir PR ni actualizar ledger/MAPA/TRABAJO por
+   cada push; un preview en caliente tarda ~3 min. Al integrar (abrir PR):
+   actualizar ledger + MAPA + TRABAJO, `scripts/pre-pr.sh` (rama al día con
+   main, recordatorios, validate-fast), push final, revisión y merge squash.
+   Si main avanzó, `git fetch origin main && git rebase origin/main` antes del
+   push final (gh 2.45 no tiene `pr update-branch`).
 4. **PR a main** con la plantilla cuando corresponda integrar (para T2, tras la
    prueba en tablet). No hay trigger `pull_request`: el run `push` del HEAD es
    el check `build (arm64-v8a)` que exige la protección de main (un solo build
@@ -191,7 +194,7 @@ hacer — se señala el run y se sigue.
 - Re-proponer decisiones rechazadas (kill desde host, un-toque, remoción
   optimista de filas, mirroring de tablet — ver TRABAJO.md y ADRs).
 - Cambiar versiones de nsh por una sola superficie: son 5 (Cargo.toml,
-  toolchain.rs, CI, nsh.json build, checkout local) —
+  Cargo.lock, toolchain.rs, CI, checkout local) —
   `scripts/check-nsh-version.sh` verifica las de versión NSH en
   `validate-fast.sh`; `scripts/pre-pr.sh` ya no vigila el `build` de la app
   (lo fija el run number en CI).

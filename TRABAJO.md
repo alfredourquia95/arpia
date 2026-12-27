@@ -14,7 +14,9 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   `arpia-apk-arm64-v8a` con `versionName 0.1.0-lab.<run_number>` y
   `versionCode=<run_number>` (instala como update; build info con commit+SHA).
   **No hace falta abrir PR para ver un cambio en tablet**: se itera con más
-  pushes y el PR se abre cuando el APK ya pasó la tablet. No hay trigger
+  pushes y el PR se abre cuando el APK ya pasó la tablet. En cada iteración
+  basta commit+push (sin actualizar ledger/MAPA/TRABAJO ni correr pre-pr); eso
+  se hace al abrir el PR de integración. No hay trigger
   `pull_request`: el run push del HEAD es el check requerido de main. Un push
   nuevo cancela el run anterior de la misma rama; `main` no se cancela y
   reconstruye en segundo plano (referencia + siembra la caché por defecto).
