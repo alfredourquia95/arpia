@@ -211,6 +211,7 @@ jobs:
     permissions:
       contents: write   # gh release create + manifest
       checks: write     # rustsec/audit-check publica check run
+      issues: write     # rustsec/audit-check (típicamente pedido por el README)
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

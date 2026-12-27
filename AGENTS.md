@@ -46,9 +46,9 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 3. **Ciclo local**: implementar → `scripts/validate-fast.sh` →
    `cargo build --workspace` (el build pelado NO recompila los bins del
    engine) → ledger +1 → gates `commit-craft` (secret_gate + message_linter,
-   asunto < 72 chars) → push de la rama → `scripts/pre-pr.sh` antes de abrir
-   o actualizar el PR (rama al día, `build` si toca app, ledger/TRABAJO,
-   validate-fast).
+   asunto < 72 chars) → commit → `scripts/pre-pr.sh` (rama al día, `build` si
+   toca app, ledger/TRABAJO, validate-fast) → push de la rama (rebase antes
+   si main avanzó).
 4. **PR a main** con la plantilla (checklist partido por nivel). El CI
    (`pull_request`) construye el APK firmado → el socio lo side-load en
    tablet y prueba **antes** de mergear. `concurrency` cancela runs viejos de
