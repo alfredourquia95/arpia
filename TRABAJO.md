@@ -8,7 +8,11 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **nsh 0.11.1 CERRADO** — mergeado a main como `72b83b2` (PR #3, squash), CI de main ✓ `51975243290` (17m21s, trigger `push`, disparó solo), APK **build 3** (9,859,795 B) **aceptado por el socio en tablet**. Antes: nsh 0.11.0 CERRADO (build 2) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
+## Estado actual (2026-12-26): **icono de la app en curso** — PR #6 (`feat/icono-app`, CI ✓ `52023017360`) con el icono adaptativo, **pendiente de visto bueno del socio**. Antes: nsh 0.11.1 CERRADO (mergeado `72b83b2`, PR #3, APK **build 3** aceptado en tablet) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
+
+**Pendiente ahora:** el socio mira el APK del PR #6 en tablet y dice si mergea. El icono quedó en radio 28% del lienzo (zona segura hasta 30.6%, borde duro 33.3%) tras medir que el pack lo dejaba en 20.7% — "chico al lado de las demás apps".
+
+**Metodología (2026-12-26):** nuevo **ritmo adaptativo por tipo de tarea** en AGENTS.md (T1 docs/assets, T2 código acotado, T3 grande/sensible) + tres reglas de gasto: un número por decisión, no re-derivar conocimiento (se escribe en MAPA.md §5), dos intentos y paro. Motivo: poner el logo costó una sesión entera por re-derivar cómo NSH trata los iconos y por escribir un re-muestreador en Python que no hacía falta. El socio **no descarga el APK**: se encarga él.
 
 **Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa que decida el socio — ver `FUTURO.md` y `PLAN.md`. Nada queda colgado de este ciclo.
 
