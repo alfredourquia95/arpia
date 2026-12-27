@@ -105,9 +105,10 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 
 ## Ritmo adaptativo por tipo de tarea
 
-El coste de una tarea no lo marca el ciclo (rama → gates → CI → PR son coste
-fijo, ~10 min): lo marca cuánta **investigación** se le mete. Se clasifica al
-empezar y el nivel se anota en una línea del PR.
+El coste de una tarea no lo marca el ciclo (~3 min de preview en caliente,
+~11 min el primer build frío que siembra caché): lo marca cuánta
+**investigación** se le mete. Se clasifica al empezar y el nivel se anota en
+una línea del PR.
 
 | Nivel | Qué es | Ciclo | Investigación |
 |---|---|---|---|

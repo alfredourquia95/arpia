@@ -229,7 +229,11 @@ graph TD
   solo dependiente de deps, para que `main` siembre la caché por defecto que
   ven todas las ramas (las cachés de rama no se ven entre sí). Subir
   `SCCACHE_CACHE` invalida la época cuando cambie el perfil: `actions/cache`
-  no re-guarda si la clave primaria ya existe.
+  no re-guarda si la clave primaria ya existe. **Medido (2026-12-27)**: frío
+  `52126646920` 10m50s (job 642s; sccache 0 hits/785 misses Rust; host 2m46s +
+  `libnsh.so` 6m31s) → caliente `52128532126` 2m54s (job 174s; sccache
+  935/942 = 100%, 0 misses; package 122s: host 31s + `libnsh.so` 1m13s + APK
+  7s + restore 5s).
 - **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
   emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
