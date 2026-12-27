@@ -106,8 +106,9 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    El tag dispara `release-checks` (`nsh test`, RustSec, firma del APK) y
    publica el release con el APK + su `.sha256` usando el perfil release (LTO)
    original. (`nsh update-manifest` queda para cuando `nsh.json` tenga
-   `"updater"`; sin esa clave falla.) Un tag siempre construye aunque el commit
-   etiquetado lleve `[skip ci]`.
+   `"updater"`; sin esa clave falla.) **No taggear un commit con `[skip ci]`**:
+   GitHub omite también el run del push del tag; taggear el merge commit del PR
+   (sin skip).
 
 ## Ritmo adaptativo por tipo de tarea
 
