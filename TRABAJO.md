@@ -8,6 +8,27 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
+## En progreso (2026-12-27): acomodar el proceso — rama `chore/proceso-eficiencia`
+
+**Por qué:** tras revisar el flujo (PR #7) se acordó simplificar y asegurar el
+avance: menos coste por ciclo y referencia permanente del APK aceptado.
+
+**Cambios:**
+- WIP=1 + rebase sobre main antes de push; cierre documental único por PR/sesión.
+- Checklist del PR partido por nivel (T1/T2/T3) + smoke T3 canónico
+  (`bash scripts/smoke/run.sh`).
+- `scripts/check-nsh-version.sh` en el gate (cruza las superficies de versión;
+  probado en rojo) y `scripts/pre-pr.sh` (rama al día, bump de build, ledger).
+- `validate-fast.sh` sin redundancias (`cargo check` y `cargo test` duplicado).
+- CI: `concurrency` cancela runs viejos de PR; descargas NSH verificadas por
+  SHA-256 (tarball fuente + CLI x86_64, mismo pin que toolchain.rs); tags
+  siempre construyen; `release-checks` con permisos de release.
+- Al aceptar el APK en tablet: tag del merge commit → release permanente.
+
+**Siguiente paso concreto:** CI del PR + revisión `pr-review-expert` → merge
+squash → run de main → tag `v1.0.0` sobre el merge commit (el build 4 ya
+aceptado; este PR no toca código del app) y verificar `release-checks`/Release.
+
 ## Estado actual (2026-12-26): **icono de la app CERRADO** — mergeado a main como `c31a54f` (PR #6, squash), CI de main ✓ `52039746832` (disparó solo), APK **build 4** **aprobado por el socio en tablet**. Antes: nsh 0.11.1 CERRADO (`72b83b2`, PR #3, build 3) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
 
 **Cómo cerró el icono:** el pack de CloudIcon dejaba la marca en el 20.7% del lienzo ("chico al lado de las demás apps"); se regeneró foreground y monochrome pegando el dibujo centrado en un lienzo 3936×3936 **sin re-muestrear** (el escalado lo hace NSH con Lanczos3) → radio 28.0% de la zona segura (límite 30.6%, borde duro 33.3%) = 1.35×. Verificado dentro del APK: xxxhdpi 432×432, radio 28.4%.

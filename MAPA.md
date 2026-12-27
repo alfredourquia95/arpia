@@ -3,8 +3,8 @@
 Índice de navegación vivo: para ir directo a dónde tocar sin releer el repo
 entero (ahorro de tokens y tiempo de cualquier agente). **Regla: todo PR que
 mueva, agregue o quite funcionalidad actualiza este mapa** (ítem del
-checklist del PR). Última actualización: 2026-12-26 (v1, verificada contra
-los doc-comments `//!` reales de cada módulo).
+checklist del PR). Última actualización: 2026-12-27 (v1.1: gate/pre-PR, release
+por tag y checklist por nivel; verificado contra los doc-comments `//!` reales).
 
 ## 1. Topografía
 
@@ -105,16 +105,18 @@ graph TD
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
 | `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
-| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + fmt con `-p` explícito + clippy `-D warnings` + check + tests core/engine + snapshots |
+| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
 | `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
+| `scripts/check-nsh-version.sh` | Cruza la versión NSH en toolchain.rs, Cargo.toml, Cargo.lock, workflow y checkout local (gate, sin red; rojo = bump a medias) |
+| `scripts/pre-pr.sh` | Gate pre-PR: rama al día con main, `build` > main si toca app, recordatorio ledger/TRABAJO y validate-fast |
 | `scripts/check-ime-patch.sh` | Disparador de la deuda B.1: ¿el parche IME sigue haciendo falta? Sale 0=faalta, 2=upstream movió `nsh/crates/nsh-base/src/term/`, 3=no se pudo decidir. **Fuera del gate** (necesita red) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
-| `scripts/smoke/` | Escenarios de smoke |
+| `scripts/smoke/` | Escenarios de smoke; suite canónica T3 (kill/pipes/framing/contenedor): `bash scripts/smoke/run.sh` |
 | `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |
 | `docs/adr/` | Decisiones irreversibles (ADR-0001 = flujo git) |
 | `BACKLOG.md` | Deuda conocida **con disparador comprobable** (B.1 parche IME, B.2 AAB para Play). Sin disparador no entra |
-| `.github/workflows/build-android.yml` | CI: APK firmado en push a main, **PRs** y tags; `[skip ci]` por condición de job |
-| `.github/pull_request_template.md` | Plantilla de PR con el checklist de la metodología |
+| `.github/workflows/build-android.yml` | CI: APK firmado en push a main, **PRs** y tags; `concurrency` cancela runs viejos de PR; descargas NSH verificadas por SHA-256; `release-checks` + GitHub Release al taggear; `[skip ci]` por condición de job (tags siempre construyen) |
+| `.github/pull_request_template.md` | Checklist del PR partido por nivel (T1/T2/T3) |
 
 ## 3. "Toco X → voy a Y"
 
@@ -129,13 +131,13 @@ graph TD
 | uProot / contenedor | `engine/src/infra/container.rs`, `infra/uproot.rs` + assets en `engine/assets/` |
 | Rootfs Ubuntu | `engine/src/infra/distro.rs` (marker) + `infra/fetch.rs` |
 | Toolchain del guest (CLI NSH) | `engine/src/infra/toolchain.rs` (versión + URLs + SHA-256 del release) |
-| Versión de nsh | 5 superficies: `Cargo.toml`, `toolchain.rs`, `build-android.yml`, `nsh.json` build, checkout `nsh/` + `patches/` |
+| Versión de nsh | 5 superficies: `Cargo.toml`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), `nsh.json` build, checkout `nsh/` + `patches/`; `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
 | Paneles / componentes visuales | `src/panel.rs`, `src/ui/`, `theme.json` — seguir `nsh-design-guides` |
 | Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
 | Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |
-| CI / APK | `.github/workflows/build-android.yml` |
+| CI / APK / release | `.github/workflows/build-android.yml` (tag `vX.Y.Z` → `release-checks` + GitHub Release) |
 | Icono de la app / splash | `nsh.json` (claves `icon`, `launchScreen`) — la mecánica está en §5 "trampas" |
-| Gate local | `scripts/validate-fast.sh` |
+| Gate local / pre-PR | `scripts/validate-fast.sh`, `scripts/pre-pr.sh` |
 
 ## 4. Flujo de datos en runtime
 
@@ -184,3 +186,9 @@ graph TD
   muertes del LMK se infieren, nunca se prueban.
 - El proot anidado de esta VM bloquea el guest con abort SIGPIPE (TRABAJO.md
   P1.4.0): `arpia-inspect` habla con el agente REAL por stdio, sin uProot.
+- Un tag `v*` de un commit con `[skip ci]` saltaba el build (la condición del
+  job no distinguía tags); ahora los tags siempre construyen. El artifact de
+  Actions caduca (~90 días): la referencia permanente del APK aceptado es el
+  GitHub Release del tag, no el artifact.
+- `gh` 2.45 no tiene `pr update-branch`: una rama detrás de main se rebasa a
+  mano antes de push (WIP = 1); si no, CI doble (~13 min).
