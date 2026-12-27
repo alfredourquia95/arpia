@@ -115,7 +115,7 @@ graph TD
 | `metrics/` | Ledgers `.jsonl`: 1 fila = 1 resultado medible |
 | `docs/adr/` | Decisiones irreversibles (ADR-0001 = flujo git) |
 | `BACKLOG.md` | Deuda conocida **con disparador comprobable** (B.1 parche IME, B.2 AAB para Play). Sin disparador no entra |
-| `.github/workflows/build-android.yml` | CI de laboratorio: push a cualquier rama → APK preview (sin PR ni trigger `pull_request`; el run push del HEAD es el check requerido); main reconstruye en segundo plano; tags solo si se reanuda release (`release-checks` + GitHub Release); sccache por contenido (lab sin LTO, release con LTO); NSH verificado por SHA-256; `[skip ci]` por condición de job (tags siempre construyen) |
+| `.github/workflows/build-android.yml` | CI de laboratorio: push a cualquier rama → APK preview (sin PR ni trigger `pull_request`; el run push del HEAD es el check requerido); main reconstruye en segundo plano; tags solo si se reanuda release (`release-checks` + GitHub Release); sccache por contenido (lab sin LTO, release con LTO); NSH verificado por SHA-256; `[skip ci]` lo omite GitHub nativamente (condición job-level redundante; no taggear commits con skip) |
 | `.github/pull_request_template.md` | Checklist del PR partido por nivel (T1/T2/T3) |
 
 ## 3. "Toco X → voy a Y"
@@ -187,10 +187,12 @@ graph TD
   muertes del LMK se infieren, nunca se prueban.
 - El proot anidado de esta VM bloquea el guest con abort SIGPIPE (TRABAJO.md
   P1.4.0): `arpia-inspect` habla con el agente REAL por stdio, sin uProot.
-- Un tag `v*` de un commit con `[skip ci]` saltaba el build (la condición del
-  job no distinguía tags); ahora los tags siempre construyen. El artifact de
-  Actions caduca (~90 días): la referencia permanente del APK aceptado es el
-  GitHub Release del tag, no el artifact.
+- `[skip ci]` en el commit omite el run `push` de GitHub nativamente (verificado
+  2026-12-27: `c7f346b`/`ad5d954` → 0 runs); la condición job-level del
+  workflow es redundante y su comentario quedó desactualizado. **No taggear un
+  commit con `[skip ci]`** (el tag push también es push; taggear el merge
+  commit del PR). El artifact de Actions caduca (~90 días): la referencia
+  permanente del APK aceptado es el GitHub Release del tag, no el artifact.
 - `gh` 2.45 no tiene `pr update-branch`: una rama detrás de main se rebasa a
   mano antes de push (WIP = 1); si no, CI doble (~13 min).
 - **Smoke headless (`nsh test`) corre solo en tags** (`release-checks`):

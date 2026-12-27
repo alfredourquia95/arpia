@@ -36,8 +36,11 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 ## Flujo git (main siempre lista)
 
 1. **`main` nunca recibe push directo.** Excepción: commits docs-only
-   (`*.md`, `metrics/`) con `[skip ci]` en el asunto — el workflow lo respeta
-   con una condición a nivel de job (Actions no lo soporta de forma nativa).
+   (`*.md`, `metrics/`) con `[skip ci]` en el asunto — GitHub omite el run
+   nativo de `push` (verificado 2026-12-27: `c7f346b`/`ad5d954` → 0 runs). El
+   workflow además tiene una condición job-level redundante. **No taggear un
+   commit con `[skip ci]`**: el skip nativo también aplicaría al push del tag;
+   taggear siempre el merge commit (sin skip) del PR de release.
 2. **Una rama por entregable**: `feat/p1.4.3-guest-ram`, `fix/…`, `chore/…`,
    `docs/…`. 1 rama = 1 PR = 1 resultado medible (+1 al ledger). **WIP = 1**.
    **Fase laboratorio (2026-12-27): para ver un cambio no hace falta abrir PR** —
