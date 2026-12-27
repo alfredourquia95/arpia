@@ -220,6 +220,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: arpia-release
+          # Un fallo en nsh test no debe tirar la caché de ~16 min de compilación.
+          cache-on-failure: true
       - name: Install Linux desktop build dependencies
         run: |
           sudo apt-get update

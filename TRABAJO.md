@@ -8,26 +8,20 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-27): acomodar el proceso — rama `chore/proceso-eficiencia`
+## En progreso (2026-12-27): tag `v1.0.0` — `release-checks` destapó smoke obsoleto; rama `fix/smoke-app-test`
 
-**Por qué:** tras revisar el flujo (PR #7) se acordó simplificar y asegurar el
-avance: menos coste por ciclo y referencia permanente del APK aceptado.
-
-**Cambios:**
-- WIP=1 + rebase sobre main antes de push; cierre documental único por PR/sesión.
-- Checklist del PR partido por nivel (T1/T2/T3) + smoke T3 canónico
-  (`bash scripts/smoke/run.sh`).
-- `scripts/check-nsh-version.sh` en el gate (cruza las superficies de versión;
-  probado en rojo) y `scripts/pre-pr.sh` (rama al día, bump de build, ledger).
-- `validate-fast.sh` sin redundancias (`cargo check` y `cargo test` duplicado).
-- CI: `concurrency` cancela runs viejos de PR; descargas NSH verificadas por
-  SHA-256 (tarball fuente + CLI x86_64, mismo pin que toolchain.rs); tags
-  siempre construyen; `release-checks` con permisos de release.
-- Al aceptar el APK en tablet: tag del merge commit → release permanente.
-
-**Siguiente paso concreto:** CI del PR + revisión `pr-review-expert` → merge
-squash → run de main → tag `v1.0.0` sobre el merge commit (el build 4 ya
-aceptado; este PR no toca código del app) y verificar `release-checks`/Release.
+- PR #7 (proceso simplificado) **mergeado**: squash `36eec52`; CI PR ✓
+  `52047221398` (10m03s), run de main ✓ `52053540126`.
+- Tag `v1.0.0` empujado sobre `36eec52`: `build` ✓ pero `release-checks` falló
+  en `nsh test` (run `52064135223`): `App.test.tsx` seguía esperando textos del
+  spike viejo; la raíz es la WelcomeView. `nsh test` tarda ~16 min en frío.
+- Esta rama corrige `App.test.tsx` a los textos actuales, añade
+  `cache-on-failure` a `rust-cache` de `release-checks`, la trampa en MAPA §5
+  y la fila del ledger.
+- **Siguiente paso concreto:** merge squash de este PR → mover el tag `v1.0.0`
+  al merge commit (aún no hay Release publicado: borrar y re-crear el tag) →
+  run del tag (build + `release-checks`, ~25 min en frío) → verificar GitHub
+  Release (`arpia-v1.0.0-arm64-v8a.apk` + `.sha256`) → cierre docs-only.
 
 ## Estado actual (2026-12-26): **icono de la app CERRADO** — mergeado a main como `c31a54f` (PR #6, squash), CI de main ✓ `52039746832` (disparó solo), APK **build 4** **aprobado por el socio en tablet**. Antes: nsh 0.11.1 CERRADO (`72b83b2`, PR #3, build 3) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
 
