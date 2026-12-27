@@ -100,7 +100,7 @@ graph TD
 
 | Archivo/dir | Qué es |
 |---|---|
-| `nsh.json` | Manifiesto del app: id, **`build`** (se sube cuando cambia código del app), `root: App`, theme |
+| `nsh.json` | Manifiesto del app: id, **`build`** (solo builds locales; CI fija el versionCode con el run number), `root: App`, theme |
 | `theme.json` | Tema visual (tokens) |
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
@@ -233,7 +233,11 @@ graph TD
   `52126646920` 10m50s (job 642s; sccache 0 hits/785 misses Rust; host 2m46s +
   `libnsh.so` 6m31s) → caliente `52128532126` 2m54s (job 174s; sccache
   935/942 = 100%, 0 misses; package 122s: host 31s + `libnsh.so` 1m13s + APK
-  7s + restore 5s).
+  7s + restore 5s), repetido en `52129955684` 2m52s. El primer run de `main`
+  tras el merge (`52130626244`, `b98900f`) fue frío como se esperaba: 11m52s
+  (job 704s; host 2m47s + `libnsh.so` 7m40s; 0 hits / 785 misses Rust) y
+  guardó 809 MB en `sccache-v1-lab-74f9f8b…` de `refs/heads/main`; el próximo
+  push de rama debe confirmar el restore cruzado (~3 min).
 - **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
   emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push

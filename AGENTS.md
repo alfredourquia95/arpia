@@ -155,14 +155,16 @@ hacer — se señala el run y se sigue.
   pueda verificar máquina, va al gate (`scripts/check-map-paths.py` verifica
   que `MAPA.md` no apunte a archivos borrados; `scripts/check-nsh-version.sh`
   cruza las superficies de versión de NSH; `scripts/pre-pr.sh` chequea rama
-  al día, bump de build y ledger). Todo check nuevo se prueba en **rojo**
+  al día, recordatorios de ledger/TRABAJO y validate-fast). Todo check nuevo se prueba en **rojo**
   antes de confiarse: inyectar el error y ver que el gate lo pilla.
 - **Cierre documental único por PR/sesión** (no por paso): el ledger es la
   evidencia primaria, `TRABAJO.md` resume y el cuerpo del PR enlaza la fila;
   no repetir la misma fila en tres sitios. Los docs sueltos van en un push
   `[skip ci]` al cerrar, no en goteo por commit.
-- Iteración headless antes que APK: `arpia-inspect` contra el agente real por
-  stdio. **Un APK de aceptación por ciclo, nunca por iteración.**
+- Iteración headless antes que APK cuando el problema sea de lógica
+  (`arpia-inspect` contra el agente real por stdio); para cambios de UI o
+  visuales, el APK preview por push es la vía de iteración en la fase
+  laboratorio.
 - Entorno: `jobs = 4` global en `~/.cargo/config.toml` (NO prefijar
   `CARGO_BUILD_JOBS`); perfil dev `debug = 1`; sccache como `RUSTC_WRAPPER`
   global; los builds comparten RAM con jcode y el LMK de Android puede matar

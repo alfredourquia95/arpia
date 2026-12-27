@@ -27,17 +27,21 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   - Frío `52126646920` ✓ 10m50s (job 642s; `libnsh.so` 6m31s; sccache 0 hits /
     785 misses Rust; guardó `sccache-v1-lab-74f9f8b…`).
   - Caliente `52128532126` ✓ 2m54s (job 174s; sccache 935/942 = 100%,
-    0 misses; package 122s: host 31s + `libnsh.so` 1m13s + APK 7s).
-  - `main` tras el merge: primer run frío (pendiente de cerrar; siembra la
-    caché compartida para las ramas siguientes).
+    0 misses; package 122s: host 31s + `libnsh.so` 1m13s + APK 7s); repetido
+    en HEAD `52129955684` ✓ 2m52s.
+  - `main` tras merge (`b98900f`, run `52130626244`) ✓ 11m52s (job 704s;
+    host 2m47s + `libnsh.so` 7m40s; 0 hits / 785 misses Rust) y guardó
+    809 MB en `sccache-v1-lab-…` de `refs/heads/main`: siembra la caché
+    compartida. El próximo push de rama debe salir caliente (~3 min);
+    verificar el restore cruzado.
 - **Causas raíz corregidas** (detalle en `MAPA.md` §5): `Swatinem/rust-cache`
   con `.nsh/rust` corría antes de que NSH cree el workspace (cache ~1 KB);
   perfil `runner` de NSH heredaba LTO fat/1 CGU (sccache no rendía); el trigger
   `pull_request` duplicaba el build del push; `nsh package` acepta
   `--app-version/--build` y el CI versiona con el run number sin tocar
   `nsh.json`.
-- **PR de este cambio**: `chore/ci-laboratorio` (workflow + AGENTS/MAPA/
-  template/pre-pr/ledger). Historial del día:
+- **PR de este cambio**: #10 mergeado squash (`b98900f`); rama
+  `chore/ci-laboratorio` borrada. Historial del día:
   [`docs/historial/2026-12-27-proceso-release.md`](docs/historial/2026-12-27-proceso-release.md)
   (proceso, v1.0.0 retirado y v0.1.0).
 
