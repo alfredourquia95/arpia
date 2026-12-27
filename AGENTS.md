@@ -39,20 +39,27 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    (`*.md`, `metrics/`) con `[skip ci]` en el asunto — el workflow lo respeta
    con una condición a nivel de job (Actions no lo soporta de forma nativa).
 2. **Una rama por entregable**: `feat/p1.4.3-guest-ram`, `fix/…`, `chore/…`,
-   `docs/…`. 1 rama = 1 PR = 1 resultado medible (+1 al ledger). **WIP = 1**:
-   una rama/PR abierto a la vez; antes de cada push,
-   `git fetch origin main && git rebase origin/main` (una rama detrás de main
-   pagó un CI extra de ~13 min en el PR #6; gh 2.45 no tiene `pr update-branch`).
+   `docs/…`. 1 rama = 1 PR = 1 resultado medible (+1 al ledger). **WIP = 1**.
+   **Fase laboratorio (2026-12-27): para ver un cambio no hace falta abrir PR** —
+   cada push a una rama dispara `build (arm64-v8a)` y sube el artifact
+   `arpia-apk-arm64-v8a` (versionName `<nsh.json version>-lab.<run>`,
+   versionCode=`<run>`, más un archivo de build info con commit+SHA-256). Se
+   side-loadea en
+   tablet, se itera con más pushes y el PR se abre cuando el APK ya pasó la
+   tablet, para integrar a main. Un push nuevo cancela el run anterior de la
+   misma rama.
 3. **Ciclo local**: implementar → `scripts/validate-fast.sh` →
    `cargo build --workspace` (el build pelado NO recompila los bins del
    engine) → ledger +1 → gates `commit-craft` (secret_gate + message_linter,
-   asunto < 72 chars) → commit → `scripts/pre-pr.sh` (rama al día, `build` si
-   toca app, ledger/TRABAJO, validate-fast) → push de la rama (rebase antes
-   si main avanzó).
-4. **PR a main** con la plantilla (checklist partido por nivel). El CI
-   (`pull_request`) construye el APK firmado → el socio lo side-load en
-   tablet y prueba **antes** de mergear. `concurrency` cancela runs viejos de
-   la misma rama PR; las descargas de NSH en CI se verifican por SHA-256.
+   asunto < 72 chars) → commit → `scripts/pre-pr.sh` (rama al día, ledger/TRABAJO,
+   validate-fast) → push de la rama (rebase antes si main avanzó) → probar el
+   artifact en tablet e iterar.
+4. **PR a main** con la plantilla cuando corresponda integrar (para T2, tras la
+   prueba en tablet). No hay trigger `pull_request`: el run `push` del HEAD es
+   el check `build (arm64-v8a)` que exige la protección de main (un solo build
+   por commit). `main` reconstruye en segundo plano como APK de referencia y
+   siembra la caché sccache por defecto que reutilizan las ramas. Las descargas
+   de NSH en CI se verifican por SHA-256.
 5. **Revisión**: `pr-review-expert` sobre el diff en todo PR;
    `adversarial-reviewer` en los grandes (>~300 líneas) o sensibles (kill,
    pipes, framing, contenedor). MUST FIX se resuelven antes del merge.
@@ -63,31 +70,38 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    squash-merge del 2026-12-26 (PR #2) NO disparó el push trigger
    (0 check-suites — anomalía de plataforma en ventana de API inestable) →
    si falta, dispatch manual `gh workflow run build-android.yml --ref main`.
-   Los PRs de código deben mostrar su run `pull_request` automáticamente;
-   si no aparece, mismo remedio y anotar la observación en TRABAJO.md.
+   Los PRs de código deben mostrar el run `push` de su HEAD en verde (mismo
+   SHA que construyó el APK); si no aparece, mismo remedio y anotar la
+   observación en TRABAJO.md.
    **Regla anti-`--admin`:** si mergeamos con `--admin` dos veces por la
    misma causa, eso **no es un workaround, es un bug del flujo** y se arregla
    el flujo. Pasó de verdad: la protección pedía el check `build` y la matrix
    emite `build (arm64-v8a)`; el PR #2 entró con `--admin` y el desajuste
    pasó invisible dos ciclos hasta que el PR #3 quedó `BLOCKED` con el CI en
    verde.
-7. **Number de build**: todo PR que cambie código del app sube `build` en
-   `nsh.json` (+1 sobre main). Si hay dos PRs abiertos con cambio de app, el
-   segundo rebasa main y vuelve a subir el número.
-8. CI verde en main = APK aceptado como referencia. Un APK instalado puede no
-   mostrar el cambio hasta **reinstalar** en la tablet (verificado 2026-12-25).
-9. **Al aceptar el APK en tablet → tag + release.** El artifact del CI caduca
-   (~90 días); la referencia permanente es el GitHub Release. Pre-1.0 la
-   versión visible es `0.x.y` y el tag coincide con `nsh.json` `version`
-   (`v0.1.0`; 1.0.0 se reserva para el MVP usable — decisión del socio
-   2026-12-27). Cambiar `version`/metadata del APK también sube `build` +1.
-   Subir `version` en `nsh.json` (semver) para el próximo release si hace
-   falta, y etiquetar el **merge commit del PR** (no un commit docs de cierre):
+7. **Versión/build del APK**: el CI los fija con `nsh package --app-version/--build`.
+   En ramas, preview `<nsh.json version>-lab.<run_number>` con
+   `versionCode=<run_number>`; en tags, `versionName=<tag sin v>` (debe
+   coincidir con `nsh.json version`) y `versionCode=<run_number>`. `<run_number>`
+   es monótono → el APK instala como update en tablet sin editar `nsh.json`.
+   `nsh.json` `build` queda solo para builds locales y **no se sube por PR**
+   durante la fase laboratorio.
+8. CI verde en main = APK de referencia (reconstruido en segundo plano; no
+   bloquea el merge). Un APK instalado puede no mostrar el cambio hasta
+   **reinstalar** en la tablet (verificado 2026-12-25).
+9. **Release/tag en pausa durante la fase laboratorio (decisión del socio
+   2026-12-27).** Arpía aún no es MVP estable: no taggear ni publicar releases
+   por ahora; los APKs de preview viven en el artifact del run (~90 días).
+   `v0.1.0` queda como primer release de referencia. Cuando el socio declare
+   MVP estable: etiquetar el **merge commit del PR** (no un commit docs de
+   cierre) con `vX.Y.Z` igual a `nsh.json version` (pre-1.0: `0.x.y`; `1.0.0`
+   reservada al MVP usable):
    `git tag -a vX.Y.Z <sha> -m "Arpia vX.Y.Z" && git push origin vX.Y.Z`.
    El tag dispara `release-checks` (`nsh test`, RustSec, firma del APK) y
-   publica el release con el APK + su `.sha256`. (`nsh update-manifest` queda
-   para cuando `nsh.json` tenga `"updater"`; sin esa clave falla.) Un
-   tag siempre construye aunque el commit etiquetado lleve `[skip ci]`.
+   publica el release con el APK + su `.sha256` usando el perfil release (LTO)
+   original. (`nsh update-manifest` queda para cuando `nsh.json` tenga
+   `"updater"`; sin esa clave falla.) Un tag siempre construye aunque el commit
+   etiquetado lleve `[skip ci]`.
 
 ## Ritmo adaptativo por tipo de tarea
 
@@ -171,12 +185,15 @@ hacer — se señala el run y se sigue.
 - **Descargar el APK del CI**: se encarga el socio (regla 2026-12-26). El agente
   señala el run y el artifact `arpia-apk-arm64-v8a` y sigue.
 - Mergear con CI rojo o MUST FIX abiertos.
+- **Taggear o publicar release durante la fase laboratorio** (hasta que el
+  socio declare MVP estable).
 - Re-proponer decisiones rechazadas (kill desde host, un-toque, remoción
   optimista de filas, mirroring de tablet — ver TRABAJO.md y ADRs).
 - Cambiar versiones de nsh por una sola superficie: son 5 (Cargo.toml,
   toolchain.rs, CI, nsh.json build, checkout local) —
   `scripts/check-nsh-version.sh` verifica las de versión NSH en
-  `validate-fast.sh`, y `scripts/pre-pr.sh` vigila el `build` de la app.
+  `validate-fast.sh`; `scripts/pre-pr.sh` ya no vigila el `build` de la app
+  (lo fija el run number en CI).
 
 ## Continuidad de sesión
 
