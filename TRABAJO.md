@@ -8,11 +8,13 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-26): **icono de la app en curso** — PR #6 (`feat/icono-app`, CI ✓ `52023017360`) con el icono adaptativo, **pendiente de visto bueno del socio**. Antes: nsh 0.11.1 CERRADO (mergeado `72b83b2`, PR #3, APK **build 3** aceptado en tablet) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
+## Estado actual (2026-12-26): **icono de la app CERRADO** — mergeado a main como `c31a54f` (PR #6, squash), CI de main ✓ `52039746832` (disparó solo), APK **build 4** **aprobado por el socio en tablet**. Antes: nsh 0.11.1 CERRADO (`72b83b2`, PR #3, build 3) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
 
-**Pendiente ahora:** el socio mira el APK del PR #6 en tablet y dice si mergea. El icono quedó en radio 28% del lienzo (zona segura hasta 30.6%, borde duro 33.3%) tras medir que el pack lo dejaba en 20.7% — "chico al lado de las demás apps".
+**Cómo cerró el icono:** el pack de CloudIcon dejaba la marca en el 20.7% del lienzo ("chico al lado de las demás apps"); se regeneró foreground y monochrome pegando el dibujo centrado en un lienzo 3936×3936 **sin re-muestrear** (el escalado lo hace NSH con Lanczos3) → radio 28.0% de la zona segura (límite 30.6%, borde duro 33.3%) = 1.35×. Verificado dentro del APK: xxxhdpi 432×432, radio 28.4%.
 
 **Metodología (2026-12-26):** nuevo **ritmo adaptativo por tipo de tarea** en AGENTS.md (T1 docs/assets, T2 código acotado, T3 grande/sensible) + tres reglas de gasto: un número por decisión, no re-derivar conocimiento (se escribe en MAPA.md §5), dos intentos y paro. Motivo: poner el logo costó una sesión entera por re-derivar cómo NSH trata los iconos y por escribir un re-muestreador en Python que no hacía falta. El socio **no descarga el APK**: se encarga él.
+
+**Fricción anotada:** la rama del PR #6 quedó detrás de main (los docs de metodología subieron encima) → `gh pr merge` rechazó y gh 2.45 no tiene `pr update-branch`; se resolvió con merge local + push normal, a costa de un segundo ciclo de CI (~13 min). **Ramas cortas o rebase temprano.**
 
 **Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa que decida el socio — ver `FUTURO.md` y `PLAN.md`. Nada queda colgado de este ciclo.
 
