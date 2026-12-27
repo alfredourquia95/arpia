@@ -1,8 +1,8 @@
 {
   "name": "Arpia",
   "id": "com.alfredourquia95.arpia",
-  "version": "1.0.0",
-  "build": 4,
+  "version": "0.1.0",
+  "build": 5,
   "rust": ".",
   "root": "App",
   "theme": "theme.json",
