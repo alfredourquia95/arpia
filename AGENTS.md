@@ -77,9 +77,12 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 8. CI verde en main = APK aceptado como referencia. Un APK instalado puede no
    mostrar el cambio hasta **reinstalar** en la tablet (verificado 2026-12-25).
 9. **Al aceptar el APK en tablet → tag + release.** El artifact del CI caduca
-   (~90 días); la referencia permanente es el GitHub Release. Subir `version`
-   en `nsh.json` (semver) para el próximo release si hace falta, y etiquetar
-   el **merge commit del PR** (no un commit docs de cierre):
+   (~90 días); la referencia permanente es el GitHub Release. Pre-1.0 la
+   versión visible es `0.x.y` y el tag coincide con `nsh.json` `version`
+   (`v0.1.0`; 1.0.0 se reserva para el MVP usable — decisión del socio
+   2026-12-27). Cambiar `version`/metadata del APK también sube `build` +1.
+   Subir `version` en `nsh.json` (semver) para el próximo release si hace
+   falta, y etiquetar el **merge commit del PR** (no un commit docs de cierre):
    `git tag -a vX.Y.Z <sha> -m "Arpia vX.Y.Z" && git push origin vX.Y.Z`.
    El tag dispara `release-checks` (`nsh test`, RustSec, firma del APK) y
    publica el release con el APK + su `.sha256`. (`nsh update-manifest` queda
