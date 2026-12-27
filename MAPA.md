@@ -134,6 +134,7 @@ graph TD
 | Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
 | Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |
 | CI / APK | `.github/workflows/build-android.yml` |
+| Icono de la app / splash | `nsh.json` (claves `icon`, `launchScreen`) — la mecánica está en §5 "trampas" |
 | Gate local | `scripts/validate-fast.sh` |
 
 ## 4. Flujo de datos en runtime
@@ -154,6 +155,23 @@ graph TD
 
 ## 5. trampas verificadas (no re-aprender)
 
+- **Iconos de launcher (NSH)**: la clave `icon` de `nsh.json` se resuelve por
+  plataforma (`macos`, `windows`, `linux`, `ios`, `android`, `web`); lo que no
+  se declara, no recibe icono. En Android hay dos formas: una **imagen simple**
+  (NSH la reduce a un único PNG de 192 px en `mipmap-xxxhdpi`) o un **objeto
+  adaptativo** `{foreground, background, monochrome}`. Del adaptativo NSH
+  fabrica **las 5 densidades él solo** (108/162/216/324/432 px) más
+  `ic_launcher.xml` e `ic_launcher_round.xml`: hace falta **una** fuente, el
+  resto sobra. Lienzo de 108 dp, zona segura 72 dp, arte dentro del círculo
+  central de 66 dp (radio 30.6% del lienzo; el borde geométrico duro es 33.3% —
+  círculo inscrito en los 72 dp). El reescalado **estira sin conservar la
+  proporción**, así que la fuente tiene que ser cuadrada. `foreground` y
+  `monochrome` deben ir **a la misma escala** o el icono temático de Android 13+
+  sale chico mientras el normal va grande.
+- **No volcar un set completo de recursos Android (mipmaps + XML) en el repo
+  junto a la clave `icon`**: produce **dos** definiciones de `ic_launcher` que
+  colisionan en el mismo `aapt2 link`. O se dejan los recursos a NSH
+  (recomendado) o se sirven a mano, nunca ambas.
 - `cargo build` pelado NO recompila los bins del engine: usar `--workspace`.
 - `validate-fast.sh` exige fmt con `-p <pkg>` explícito: `--all` desciende a
   `nsh/` (código upstream formateado con nightly, el fmt estable lo marca).

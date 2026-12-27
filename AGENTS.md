@@ -70,6 +70,36 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
 8. CI verde en main = APK aceptado como referencia. Un APK instalado puede no
    mostrar el cambio hasta **reinstalar** en la tablet (verificado 2026-12-25).
 
+## Ritmo adaptativo por tipo de tarea
+
+El coste de una tarea no lo marca el ciclo (rama → gates → CI → PR son coste
+fijo, ~10 min): lo marca cuánta **investigación** se le mete. Se clasifica al
+empezar y el nivel se anota en una línea del PR.
+
+| Nivel | Qué es | Ciclo | Investigación |
+|---|---|---|---|
+| **T1** | docs, metadata, assets, bumps | rama + PR + CI, cuerpo mínimo, sin revisión extra | ninguna — si hay que averiguar algo, ya es T2 |
+| **T2** | código acotado (<~300 líneas, sin tocar kill/pipes/framing/contenedor) | ciclo completo, **una** revisión | acotada: dos intentos y paro |
+| **T3** | grande (>~300 líneas) o sensible | ciclo completo + `adversarial-reviewer` + ADR si es irreversible | libre, pero los hallazgos se escriben en `MAPA.md` |
+
+**Tres reglas de gasto, válidas en todos los niveles:**
+
+1. **Un número por decisión.** Se mide para decidir, no para documentar. Si la
+   medición no cambia el camino, no vale el tiempo.
+2. **No re-derivar conocimiento.** Lo que se averigüe (de NSH, de Android, de
+   una API) se escribe en `MAPA.md` §5 la misma sesión: la siguiente sesión no
+   debería volver a pagarlo.
+3. **Dos intentos y paro.** Si un enfoque falla dos veces, se reporta el
+   bloqueo en vez de inventar un tercero.
+
+Comprobar capacidades **antes** de implementarlas (`command -v`, importar la
+librería): si falta una herramienta, diseñado alrededor en vez de
+reimplementarla. NSH ya escala, ya rasteriza SVG y ya reparte densidades —
+casi nunca hace falta construirla fuera.
+
+Y una de proceso: **no se espera el CI en bloque** cuando hay otra cosa que
+hacer — se señala el run y se sigue.
+
 ## Medición y pruebas
 
 - **Cada resultado medible suma +1**: fila en `metrics/<fase>-<fecha>.jsonl`
@@ -108,6 +138,8 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
   `patches/nsh-ime.patch` — quitar el parche solo cuando upstream arregle el
   bug IME, marker de verificación: `Rewrite vs reset`).
 - Pushear directo a main (salvo la excepción docs-only `[skip ci]`).
+- **Descargar el APK del CI**: se encarga el socio (regla 2026-12-26). El agente
+  señala el run y el artifact `arpia-apk-arm64-v8a` y sigue.
 - Mergear con CI rojo o MUST FIX abiertos.
 - Re-proponer decisiones rechazadas (kill desde host, un-toque, remoción
   optimista de filas, mirroring de tablet — ver TRABAJO.md y ADRs).

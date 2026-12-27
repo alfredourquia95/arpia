@@ -2,6 +2,9 @@
 
 <!-- Entregable de este PR y por qué. Referenciar la fase (P1.x.y) si aplica. -->
 
+**Nivel:** T1 / T2 / T3 <!-- AGENTS.md "Ritmo adaptativo": T1 docs/metadata/assets,
+T2 código acotado, T3 grande o sensible. Marca el ciclo y la revisión obligatoria. -->
+
 ## Resultados medibles (+N)
 
 <!-- Fila del ledger: metrics/<fase>-<fecha>.jsonl — cmd + verdict.
