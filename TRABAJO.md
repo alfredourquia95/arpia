@@ -8,28 +8,23 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-27): tag `v1.0.0` — `release-checks` destapó smoke obsoleto; rama `fix/smoke-app-test`
+## Estado actual (2026-12-27): **proceso simplificado + Release v1.0.0 CERRADOS**
 
-- PR #7 (proceso simplificado) **mergeado**: squash `36eec52`; CI PR ✓
-  `52047221398` (10m03s), run de main ✓ `52053540126`.
-- Tag `v1.0.0` empujado sobre `36eec52`: `build` ✓ pero `release-checks` falló
-  en `nsh test` (run `52064135223`): `App.test.tsx` seguía esperando textos del
-  spike viejo; la raíz es la WelcomeView. `nsh test` tarda ~16 min en frío.
-- Esta rama corrige `App.test.tsx` a los textos actuales, añade
-  `cache-on-failure` a `rust-cache` de `release-checks`, la trampa en MAPA §5
-  y la fila del ledger.
-- **Siguiente paso concreto:** merge squash de este PR → mover el tag `v1.0.0`
-  al merge commit (aún no hay Release publicado: borrar y re-crear el tag) →
-  run del tag (build + `release-checks`, ~25 min en frío) → verificar GitHub
-  Release (`arpia-v1.0.0-arm64-v8a.apk` + `.sha256`) → cierre docs-only.
-
-## Estado actual (2026-12-26): **icono de la app CERRADO** — mergeado a main como `c31a54f` (PR #6, squash), CI de main ✓ `52039746832` (disparó solo), APK **build 4** **aprobado por el socio en tablet**. Antes: nsh 0.11.1 CERRADO (`72b83b2`, PR #3, build 3) y metodología colaborativa ACTIVA (PR #2 `f55fb3b`).
-
-**Cómo cerró el icono:** el pack de CloudIcon dejaba la marca en el 20.7% del lienzo ("chico al lado de las demás apps"); se regeneró foreground y monochrome pegando el dibujo centrado en un lienzo 3936×3936 **sin re-muestrear** (el escalado lo hace NSH con Lanczos3) → radio 28.0% de la zona segura (límite 30.6%, borde duro 33.3%) = 1.35×. Verificado dentro del APK: xxxhdpi 432×432, radio 28.4%.
-
-**Metodología (2026-12-26):** nuevo **ritmo adaptativo por tipo de tarea** en AGENTS.md (T1 docs/assets, T2 código acotado, T3 grande/sensible) + tres reglas de gasto: un número por decisión, no re-derivar conocimiento (se escribe en MAPA.md §5), dos intentos y paro. Motivo: poner el logo costó una sesión entera por re-derivar cómo NSH trata los iconos y por escribir un re-muestreador en Python que no hacía falta. El socio **no descarga el APK**: se encarga él.
-
-**Fricción anotada:** la rama del PR #6 quedó detrás de main (los docs de metodología subieron encima) → `gh pr merge` rechazó y gh 2.45 no tiene `pr update-branch`; se resolvió con merge local + push normal, a costa de un segundo ciclo de CI (~13 min). **Ramas cortas o rebase temprano.**
+- Proceso (PR #7, `36eec52`): WIP=1 + rebase antes de push, checks
+  `check-nsh-version`/`pre-pr`, CI con cancelación y SHA-256, y **release por
+  tag** del APK aceptado.
+- **Release v1.0.0 publicado**:
+  https://github.com/alfredourquia95/arpia/releases/tag/v1.0.0 — tag `v1.0.0`
+  sobre `14c559f` (PR #8 corrigió el smoke `App.test.tsx` que destapó el primer
+  tag run); assets `arpia-v1.0.0-arm64-v8a.apk` (9,979,577 B) + `.sha256`
+  (`b2f0fa42…`). Runs: tag `52072191933` ✓ (build 12m41s, release-checks
+  16m17s), main `52071919852` ✓ (13m12s).
+- Detalle del ciclo y aprendizajes:
+  [`docs/historial/2026-12-27-proceso-release.md`](docs/historial/2026-12-27-proceso-release.md)
+  y `metrics/proceso-20261227.jsonl`.
+- **Antes (2026-12-26):** icono adaptativo CERRADO (`c31a54f`, build 4
+  aprobado en tablet); nsh 0.11.1 CERRADO (`72b83b2`); metodología
+  colaborativa activa (PR #2 `f55fb3b`).
 
 **Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa que decida el socio — ver `FUTURO.md` y `PLAN.md`. Nada queda colgado de este ciclo.
 

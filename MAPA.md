@@ -193,10 +193,10 @@ graph TD
 - `gh` 2.45 no tiene `pr update-branch`: una rama detrás de main se rebasa a
   mano antes de push (WIP = 1); si no, CI doble (~13 min).
 - **Smoke headless (`nsh test`) corre solo en tags** (`release-checks`):
-  compila la app + el runner headless en el directorio target de Cargo (~7 min
-  + ~6 min en frío en el runner de GitHub; `rust-cache` lo cachea).
-  `App.test.tsx` se quedó con
-  textos del spike viejo ("Arpía — entorno Linux") cuando la raíz pasó a la
+  compila la app + el runner headless en el directorio target de Cargo (~7 min +
+  ~6 min en frío en el runner de GitHub; `rust-cache` lo cachea, con
+  `cache-on-failure` para no perder ~16 min si falla). `App.test.tsx` se quedó
+  con textos del spike viejo ("Arpía — entorno Linux") cuando la raíz pasó a la
   WelcomeView: al cambiar textos de `src/welcome.rs`, actualizarlo; el fallo
   solo aparece al taggear. `nsh update-manifest` exige `"updater"` en
   `nsh.json` (no existe aún) y archivos `<name>-<version>-<platform>.apk`: el
