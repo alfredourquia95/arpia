@@ -246,6 +246,15 @@ graph TD
   **Restore cruzado verificado (2026-12-28)**: push a
   `chore/fix-skip-ci-comment` (`8d15da8`, run `52202525214`) 2m50s (job 163s;
   sccache 935/942 = 100%, 0 misses; restore 8s; package 102s).
+- **Tamaño del APK de laboratorio (diagnóstico 2026-12-28)**: el artifact
+  `arpia-apk-arm64-v8a` pesa ~11.57 MB frente a ~9.96 MB del tag `v0.1.0`
+  (+1.62 MB, +16%). No es código, deps ni uProot (sin diff de app/deps/assets
+  desde `v0.1.0`; uProot ya iba en `v0.1.0`): es el override lab
+  (`CARGO_PROFILE_RUNNER_LTO=false`, `CODEGEN_UNITS=16`), que agranda
+  `libnsh.so` al quitar el LTO fat/1 CGU. Los tags saltan ese paso y conservan
+  el perfil runner original (LTO fat, 1 CGU, `strip=true`): el APK de release
+  no engorda. Si una auditoría exige un APK representativo sin tag, compilar
+  con perfil release (no es el artifact de preview).
 - **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
   emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
