@@ -1,9 +1,9 @@
-//! `status` — los componentes de estado compartidos (DESIGN.md §3 fila
-//! 6 y §4 filas 5/12): el **dot** del entorno (respira mientras prepara)
-//! y la **barra** de progreso del prepare. La WelcomeView y la tira del
-//! panel los reusan: se definen una vez aquí, las pantallas no re-estilan.
+//! `status` — el componente de estado compartido (DESIGN.md §3 fila 6 y
+//! §4 filas 5/12): el **dot** del entorno (respira mientras prepara). El
+//! medidor de progreso vive en [`crate::ui::meter`]; la WelcomeView y la
+//! tira del panel reusan ambos: se definen una vez aquí, las pantallas no
+//! re-estilan.
 
-use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use crate::ui::motion_ms;
@@ -41,33 +41,4 @@ pub fn status_dot(
         }
     };
     when(move || pulsing() && !reduce_motion(), move || dot(true)).otherwise(move || dot(false))
-}
-
-/// La barra de progreso del prepare (DESIGN.md §3 fila 5): determinada,
-/// `scaleX` sobre la track (transform, no width), fill `primary` sobre
-/// `muted`, ease-out `motion-base` entre actualizaciones. Con reduced
-/// motion salta al valor (§1). `percent` es un binding (0–100).
-pub fn progress_bar(percent: impl Fn() -> u8 + 'static) -> impl IntoElement {
-    let fill = view()
-        .w_full()
-        .h_full()
-        .rounded_full()
-        .bg(move || theme().primary)
-        .origin_left()
-        .scale_x(move || (percent() as f32 / 100.0).clamp(0.0, 1.0));
-    // El transition vive en el fill: con reduced motion la barra salta
-    // al valor (la binding sigue cambiándolo, sin animación).
-    let fill = if reduce_motion() {
-        fill
-    } else {
-        fill.transition_transform()
-            .duration(motion_ms("motion-base", 200.0))
-            .ease_out()
-    };
-    view()
-        .w_full()
-        .h(px(4.0))
-        .rounded_full()
-        .bg(move || theme().muted)
-        .child(fill)
 }

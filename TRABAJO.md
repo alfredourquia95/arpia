@@ -8,7 +8,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## Estado actual (2026-12-27): **fase laboratorio — APK de preview por push**
+## Estado actual (2026-12-28): **fase laboratorio — APK de preview por push**
 
 - **Flujo activo**: push a cualquier rama → `build (arm64-v8a)` sube el artifact
   `arpia-apk-arm64-v8a` con `versionName 0.1.0-lab.<run_number>` y
@@ -46,10 +46,51 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   `chore/ci-laboratorio` borrada. Historial del día:
   [`docs/historial/2026-12-27-proceso-release.md`](docs/historial/2026-12-27-proceso-release.md)
   (proceso, v1.0.0 retirado y v0.1.0).
+- **Entregado y aprobado en tablet (2026-12-28)** — rama
+  `feat/recursos-monitor` (PR de integración): sección **Recursos** con el
+  monitor de NSH 0.11.1, **P1.4.3** memoria del guest en Procesos
+  (`GuestMemory`: `MemTotal`/`MemAvailable`), rail adaptativo Regular↔Compact,
+  `ui::meter` (`ring_gauge` + barra con gradiente) y fix del asset embebido
+  del agente (`read_meminfo` faltaba; gate `scripts/check-agent-asset.sh`).
+  APK validado: run `52299183647` (artifact `arpia-apk-arm64-v8a`); ledger
+  `metrics/recursos-20261228.jsonl`. El socio: «cumple lo que promete».
 
-**Siguiente paso del proyecto (sin asignar):** P1.4.3 (guest RAM) u otra cosa
-que decida el socio — ver `FUTURO.md` y `PLAN.md`. Para cualquier cambio de UI:
-rama → push → artifact → tablet → iterar → PR cuando apruebe.
+## Plan aprobado (2026-12-28) — Fase A: «Panel de recursos»
+
+Sustituye las secciones Procesos y Recursos por una sola **Panel de recursos**
+(rail: Terminal · Panel de recursos · Diagnóstico). Diseño «cristal fresco»
+sobre Arpía Midnight: tokens `chart-1..5` (aqua/sky/violeta/menta/coral),
+`glass`/`glass-sub` como translucidez + hairline specular + fondo ambiental
+suave (sin blur de fondo: `BackdropMaterial` es solo iOS); cristal solo en
+resumen y rail, tabla de procesos sobre `card` plana.
+
+- **Datos (una fuente, mismo tick de 500 ms):** `GuestStats` opcional en
+  protocolo (compat `serde(default)`): CPU total + por núcleo desde
+  `/proc/stat` (deltas), load 1/5/15 (`/proc/loadavg`), swap
+  (`/proc/meminfo`), MHz opcional (`/proc/cpuinfo`/cpufreq). Agente →
+  `ProcessTable.stats` → `arpia-inspect`.
+- **Resumen (tarjetas glass):** CPU (anillo + % + núcleos + MHz + load),
+  Memoria guest (anillo + disponible/total + barra apilada), Interfaz
+  (`perf_stats()`: FPS/Hz/descartados/memoria Arpía), Núcleos (barras por
+  core).
+- **Procesos clasificados:** agregado por clase (App/Daemon/uProot/Guest:
+  nº · CPU% · MB), filtro por chips, orden CPU↓/RAM↓/nombre, barras CPU y RAM
+  con degradado por token de clase, mismas reglas de kill (dos toques, solo
+  Guest vivos ≠ pid 1).
+- **Adaptativo/reactivo:** Regular ≥600 pt (rail lateral, resumen 2×2, tabla
+  completa) vs Compact (tab bar, una columna, filas de 2 líneas, chips con
+  scroll, objetivos ≥44 pt); `fontScale()` sin alturas fijas; señales/memos
+  derivadas, filas estables por PID, medidores con `AnimatedValue`/`scale_x`,
+  textos sin animar, pausa de feed/monitor/shader fuera de pantalla y con
+  reduced motion; estado sin conexión con últimos valores atenuados.
+- **Fase B (después):** sparklines 30–60 s, fila expandible (ppid/cmdline),
+  glow shader opcional con fallback estático.
+
+**Siguiente paso del proyecto:** implementar Fase A del Panel de recursos en
+rama nueva `feat/panel-recursos` (tras integrar `feat/recursos-monitor`);
+después push → artifact → tablet → iterar → PR. P1.4.4–P1.4.7 y Files siguen
+en PLAN.md/FUTURO.md. Para cualquier cambio de UI: rama → push → artifact →
+tablet → iterar → PR cuando apruebe.
 
 ### Notas operativas de la fase laboratorio
 

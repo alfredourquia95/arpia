@@ -14,6 +14,12 @@ echo "== nsh version =="
 # (sin red) para que un olvido falle aquí y no en el CI ~10 min después.
 bash scripts/check-nsh-version.sh
 
+echo "== agent asset =="
+# El agente va embebido con include_bytes!: si agent/ o core/ cambian y el
+# asset no se regenera, la tablet corre el agente anterior (P1.4.3: memoria
+# del guest sin lectura). Falla barato y dice el remedio.
+bash scripts/check-agent-asset.sh
+
 echo "== fmt =="
 # -p explícito, no --all: --all desciende a las deps por path de nsh/
 # (checkout upstream de nsh, formateado con nightly rustfmt) y el fmt

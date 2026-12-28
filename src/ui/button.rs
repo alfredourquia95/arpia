@@ -36,7 +36,9 @@ pub enum ButtonVariant {
 /// Los tamaños del Button. `Sm`/`Md`/`Lg` son botones; `Row` es la fila
 /// ancha de rail y listas: objetivo de 48 pt, ancho completo, y en el
 /// press profundiza el fondo en vez de escalar (DESIGN.md §1 "Escalas",
-/// §4 fila 1).
+/// §4 fila 1). `Tab` es el item de la barra inferior adaptativa: icono
+/// sobre label, 56 pt de alto y ancho completo — su press también
+/// profundiza el fondo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ButtonSize {
     Sm,
@@ -44,6 +46,7 @@ pub enum ButtonSize {
     Md,
     Lg,
     Row,
+    Tab,
 }
 
 impl ButtonSize {
@@ -55,13 +58,15 @@ impl ButtonSize {
             ButtonSize::Lg => 52.0,
             // El objetivo de touch mínimo de la app (DESIGN.md §5 "Touch").
             ButtonSize::Row => 48.0,
+            // Icono + label apilados con aire: objetivo de barra inferior.
+            ButtonSize::Tab => 56.0,
         }
     }
 
     /// El tamaño del label en pt (nada bajo 12 — DESIGN.md §5).
     fn text_size(&self) -> f32 {
         match self {
-            ButtonSize::Sm => 12.0,
+            ButtonSize::Sm | ButtonSize::Tab => 12.0,
             ButtonSize::Md | ButtonSize::Row => 14.0,
             ButtonSize::Lg => 16.0,
         }
@@ -72,7 +77,7 @@ impl ButtonSize {
         match self {
             ButtonSize::Sm => 14.0,
             ButtonSize::Md => 16.0,
-            ButtonSize::Lg | ButtonSize::Row => 18.0,
+            ButtonSize::Lg | ButtonSize::Row | ButtonSize::Tab => 18.0,
         }
     }
 }
@@ -105,7 +110,9 @@ fn variant_foreground(variant: ButtonVariant) -> AdaptiveColor {
 /// (DESIGN.md §2). Filas y ghosts lavan con `accent`, la superficie sutil.
 fn hover_wash(variant: ButtonVariant, size: ButtonSize) -> AdaptiveColor {
     match (variant, size) {
-        (_, ButtonSize::Row) | (ButtonVariant::Ghost, _) => theme().accent.opacity(0.6),
+        (_, ButtonSize::Row | ButtonSize::Tab) | (ButtonVariant::Ghost, _) => {
+            theme().accent.opacity(0.6)
+        }
         (ButtonVariant::Primary, _) => theme().primary.opacity(0.88),
         (ButtonVariant::Secondary, _) => theme().secondary.opacity(0.88),
         (ButtonVariant::Destructive, _) => theme().destructive.opacity(0.88),
@@ -233,8 +240,9 @@ impl ButtonBuilder {
             ButtonSize::Sm => b.px_2(),
             ButtonSize::Md | ButtonSize::Row => b.px_3(),
             ButtonSize::Lg => b.px_4(),
+            ButtonSize::Tab => b.px_1(),
         };
-        if size == ButtonSize::Row {
+        if matches!(size, ButtonSize::Row | ButtonSize::Tab) {
             b = b.w_full();
         }
 
@@ -242,7 +250,8 @@ impl ButtonBuilder {
         // los botones rellenos escalan a 0.97. Con reduced motion el
         // escala salta omitido —un atenuado dice el press igual
         // (DESIGN.md §1: todo estado comprensible con el motion apagado).
-        b = if size == ButtonSize::Row || variant == ButtonVariant::Ghost {
+        b = if matches!(size, ButtonSize::Row | ButtonSize::Tab) || variant == ButtonVariant::Ghost
+        {
             b.active(move |s| s.bg(pressed_background()))
         } else if reduce_motion() {
             b.active(|s| s.opacity(0.85))
@@ -261,9 +270,13 @@ impl ButtonBuilder {
             b = b.accessibility_label(accessibility_label);
         }
 
-        // El contenido: icono + label (el icono hereda el text_color del
-        // botón por su `currentColor`).
-        let mut content = view().flex_row().items_center().gap_2();
+        // El contenido: icono + label en fila, o apilados en un `Tab` (el
+        // icono hereda el text_color del botón por su `currentColor`).
+        let mut content = if size == ButtonSize::Tab {
+            view().flex_col().items_center().justify_center().gap_1()
+        } else {
+            view().flex_row().items_center().gap_2()
+        };
         if let Some(icon_name) = icon_name {
             content = content.child(icon(icon_name, size.icon_size()));
         }

@@ -109,16 +109,26 @@ Notas:
   evolución). El cross-fade de la fila 9 es el "forward animates forward".
 - El dot respirante y la barra son **componentes `ui` compartidos** con el
   MainPanel (la tira de estado los reusa): se crean una vez, en el cuerpo del
-  componente, y su animación continua se pausa en reposo.
+  componente, y su animación continua se pausa en reposo. La barra y el
+  anillo (`ring_gauge`) viven en `src/ui/meter.rs`.
 
 ---
 
 ## 4. Motion inventory — `MainPanel` (P1.2.2) y secciones Terminal / Procesos
 
-Panel con rail izquierdo (Terminal, Procesos) + área de trabajo `flex-1`
-(archetype "sidebar workspace"). La tira de estado/acciones del entorno
-(Preparar/Probar + status) vive aquí (tira superior delgada o pie del rail —
-decisión al implementar; sin perder lo probado en P1-T).
+Panel con rail (Terminal, Procesos, Diagnóstico y Recursos) + área de
+trabajo `flex-1` (archetype "sidebar workspace"). La tira de
+estado/acciones del entorno (Preparar/Probar + status) vive aquí (tira
+superior delgada; sin perder lo probado en P1-T).
+
+**Adaptativo (cambio 2026-12-28)**: el layout responde a
+`horizontal_size_class()` (en Android/escritorio, < 600 pt = `Compact`).
+En `Regular` el rail es la columna lateral de 200 pt; en `Compact` es una
+**barra inferior de tabs** (`ButtonSize::Tab`, icono sobre label, 56 pt)
+y el área de trabajo ocupa todo el ancho. El cambio es reflow instantáneo
+al rotar/redimensionar, sin animar layout ni remontar secciones (las
+sesiones del terminal sobreviven). La tabla de Procesos angosta sus
+columnas y gaps en `Compact` (`Est` como cabecera de estado).
 
 | # | Cambio en la pantalla | Motion (herramienta + tokens) | Reduced motion |
 |---|---|---|---|
@@ -130,19 +140,59 @@ decisión al implementar; sin perder lo probado en P1-T).
 | 6 | Estado de los botones Preparar/Probar mientras corren | Botón disabled (sin press feedback); mensaje de resultado = label swap (fila 5). Spinner solo si la capa `ui` lo trae (loading state del Button) | Instantáneo |
 | 7 | Glyph que cambia en un control | **None en v1** — los iconos del rail son estáticos; cuando aparezcan swaps, convención shrink+grow `motion-base` | — |
 | 8 | Superficie que abre/cierra | **None en v1** — sin menús/popovers/dialogs en el panel; cuando lleguen: popup crece desde la esquina de su trigger, `motion-slow` entra / `motion-fast` sale | Instantáneo |
-| 9 | Layout que cambia por acción del usuario | **None** — rail fijo en v1 (dos secciones, sin colapso); cuando el colapso llegue va con `LayoutAnimation` `motion-base` | — |
+| 9 | Layout que cambia por acción del usuario | **None** — el rail no colapsa por acción; el cambio de tamaño de ventana/rotación (Regular ↔ Compact) es reflow instantáneo de los mismos elementos (sin `LayoutAnimation`) | — |
 | 10 | Drag / swipe / throw liberado | **None en v1** | — |
 | 11 | Loading del **Procesos** (primera carga desde `/proc`) | Skeleton que pulsa lento (`motion-slow`, ciclo) y se desvanece mientras las filas reales hacen fade-in sobre él — *loading gives way, it does not pop* | Skeleton quieto; entrega instantánea |
 | 12 | Progreso del prepare en la tira | Mismo dot + barra que WelcomeView (componentes compartidos) | Salta al valor |
 | 13 | Apertura de sesión en **Terminal** | El hub multi-sesión **muda tal cual** (P1-T): su motion interno es existente y verificado; una sesión nueva entra con la oleada/fade del hub ya probado | Sin cambio |
 | 14 | **Refresco periódico de Procesos** (data tick) | **None** — un tick de datos no reproduce nada; la lista se actualiza en su sitio (solo la primera carga olea, fila 11) | — |
 | 15 | Salida del terminal (texto vivo) | **None** — celdas densas que se actualizan a alta frecuencia; el caret es comportamiento existente del emulador | — |
+| 16 | Cambio Regular ↔ Compact (rotar/redimensionar) | Reflow instantáneo: rail lateral ↔ barra inferior de tabs (`ButtonSize::Tab`); las secciones montadas solo se ocultan/estiran, no se remontan | Igual |
 
 Notas:
 - La fila 2 (selección deslizante) y la 3 (cross-fade) son las dos motions que
   definen el panel; el resto es feedback de control y reglas de listas.
 - Terminal (P1.2.3) y Procesos (P1.2.4) heredan este inventario; sus
   chequeos propios (tablet, ExecPort fake) siguen en el PLAN.md.
+
+---
+
+## 4b. Motion inventory — sección Recursos (monitor de NSH)
+
+Sección `Recursos` del `MainPanel`: lecturas reactivas de `perf_stats()` de
+NSH 0.11.1 (FPS, refresco de pantalla, frames descartados y memoria de
+Arpía), refrescadas por la señal de NSH una vez por segundo mientras la
+sección está visible (el monitor de plataforma se enciende al entrar y se apaga
+al salir: `set_fps_enabled(true)`, `FpsMode::Hidden`). Hereda
+el rail y el cambio de sección de §4 (v1: swap por `hidden()`; selección
+deslizante y cross-fade siguen pendientes de la pasada de pulso).
+
+| # | Cambio en la pantalla | Motion (herramienta + tokens) | Reduced motion |
+|---|---|---|---|
+| 1 | Press/hover del item «Recursos» del rail | Hereda §4 fila 1: la fila profundiza el fondo (no escala); hover lavado `motion-instant` solo desktop; press `motion-fast` | Instantáneo |
+| 2 | Cambio de sección (cualquiera ↔ Recursos) | Hereda §4 fila 3: cross-fade entre hermanas; **sin slide** (v1 usa swap `hidden()`, sin transición) | Instantáneo |
+| 3 | Actualización de lecturas cada 1 s (FPS, refresco, %, memoria) | **None** — tick de datos; el número se actualiza en su sitio, sin re-animar (como §4 fila 14) | — |
+| 4 | Medidor de frames descartados | Barra compartida `ui::progress_bar`: determinada, `scaleX` (transform, no width), fill con gradiente de `primary` (`lighten` → `primary` → `darken`) sobre `muted`, ease-out `motion-base` entre lecturas (misma que §3 fila 5, ahora en `ui::meter`) | Salta al valor |
+| 5 | Badge de estado del monitor (midiendo ↔ esperando lectura ↔ no disponible) | Label swap: fade-in subiendo `motion-distance-sm`, `motion-base`; color `motion-instant` | Instantáneo |
+| 6 | Primera lectura / estado vacío | Texto plano + badge «esperando lectura»; sin skeleton (la lectura llega en ≤1 s y no hay forma que cargar) | Igual |
+| 7 | Superficie que abre/cierra | **None** — v1 sin menús, popovers ni diálogos | — |
+| 8 | Layout que cambia por acción del usuario | **None** — layout estático (una card de filas; en Compact las filas se angostan por el rail adaptativo §4 fila 16) | — |
+| 9 | Drag / swipe / throw liberado | **None** | — |
+
+---
+
+## 4c. Motion inventory — memoria del guest (P1.4.3, sección Procesos)
+
+La tira «Memoria del guest» vive bajo el contador de procesos: el agente
+manda `GuestMemory` (`/proc/meminfo`: `MemTotal` y `MemAvailable`) en
+cada snapshot/delta del feed; la UI lo proyecta a una señal y muestra el
+% en uso (`ui::ring_gauge`) con los GB/MB disponibles y totales.
+
+| # | Cambio en la pantalla | Motion (herramienta + tokens) | Reduced motion |
+|---|---|---|---|
+| 1 | Llega una lectura nueva de `/proc/meminfo` (o cambia el % en uso) | El arco del anillo lo anima un `AnimatedValue` (canvas nativo, `timing` ease-out `motion-base` de −π/2 al ángulo final); el número central y las cifras disponibles/total se actualizan en su sitio, sin animar el texto (tick de datos, §4b fila 3). El tono del arco (`primary` → `warning` → `destructive` según presión) se elige en el redraw | El arco salta al valor |
+| 2 | Primera lectura / sin lectura | Texto de estado en su sitio («Esperando al agente…» → «Sin lectura de /proc/meminfo» → cifras); sin skeleton: el estado cuenta la causa | Igual |
+| 3 | Ancho Compact | La tira mantiene el anillo de 64 pt y el texto toma el resto con `flex_1`; padding lateral menor (hereda §4 fila 16) | Igual |
 
 ---
 

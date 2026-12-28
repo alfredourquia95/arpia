@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use arpia_core::agent::ProcessInfo;
+use arpia_core::agent::{GuestMemory, ProcessInfo};
 
 /// USER_HZ de facto en Linux (ver doc del módulo: no hay API std portable
 /// para leerlo y no queremos deps de plataforma para el objetivo musl).
@@ -224,4 +224,36 @@ fn read_vm_rss_kb(proc_dir: &Path, pid: i32) -> Option<u64> {
         }
     }
     None
+}
+
+/// Memoria del guest desde `/proc/meminfo` (P1.4.3): `MemTotal` y
+/// `MemAvailable` en KiB. `None` si el archivo no se puede leer o le falta
+/// alguno de los dos campos (kernel sin `MemAvailable`).
+pub(crate) fn read_meminfo(proc_dir: &Path) -> Option<GuestMemory> {
+    let text = std::fs::read_to_string(proc_dir.join("meminfo")).ok()?;
+    let mut total_kb = None;
+    let mut available_kb = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kb) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key {
+            "MemTotal" => total_kb = Some(kb),
+            "MemAvailable" => available_kb = Some(kb),
+            _ => {}
+        }
+    }
+    let total_kb = total_kb.filter(|&kb| kb > 0)?;
+    let available_kb = available_kb?;
+    Some(GuestMemory {
+        total_kb,
+        available_kb: available_kb.min(total_kb),
+    })
 }

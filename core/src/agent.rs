@@ -69,6 +69,19 @@ pub struct ProcessInfo {
     pub mem_pss_kb: Option<u64>,
 }
 
+/// Memoria del guest leída de `/proc/meminfo` (PLAN.md P1.4.3). En un
+/// guest uProot `/proc` es el del kernel del dispositivo: es la memoria
+/// que el guest puede usar de verdad, criterio «coincide con
+/// `/proc/meminfo`».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestMemory {
+    /// `MemTotal` en KiB.
+    pub total_kb: u64,
+    /// `MemAvailable` en KiB (lo que el kernel estima disponible sin
+    /// paginar).
+    pub available_kb: u64,
+}
+
 /// Mutaciones de filesystem que el daemon puede hacer en nombre de la UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -315,6 +328,11 @@ pub enum ServerMessage {
         ts: u64,
         /// Proceses vivos en la muestra.
         processes: Vec<ProcessInfo>,
+        /// Memoria del guest (`/proc/meminfo`); `None` si el agente no
+        /// pudo leerla (kernel sin `MemTotal`). Opcional para seguir
+        /// hablando con agentes previos a P1.4.3.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<GuestMemory>,
     },
     /// Cambio de la tabla desde el último frame (nace/muere/cambia).
     #[serde(rename = "proc/delta")]
@@ -328,6 +346,10 @@ pub enum ServerMessage {
         upserts: Vec<ProcessInfo>,
         /// Pids que ya no viven.
         removals: Vec<i32>,
+        /// Memoria del guest al momento del delta (`/proc/meminfo`).
+        /// Opcional: los agentes previos a P1.4.3 no lo mandan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory: Option<GuestMemory>,
     },
     /// Progreso normalizado de apt/dpkg (P1.3c).
     #[serde(rename = "apt/progress")]

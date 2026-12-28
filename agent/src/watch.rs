@@ -23,7 +23,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 
 use arpia_core::agent::ServerMessage;
 
-use crate::procfs::Sampler;
+use crate::procfs::{Sampler, read_meminfo};
 use crate::{WriterCmd, now_ms};
 
 /// Órdenes de control del hilo de watch.
@@ -79,6 +79,7 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
                 id: req.id,
                 ts: now_ms(),
                 processes,
+                memory: read_meminfo(proc_dir),
             },
             false,
         ) {
@@ -97,6 +98,7 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
                             ts: now_ms(),
                             upserts: delta.upserts,
                             removals: delta.removals,
+                            memory: read_meminfo(proc_dir),
                         },
                         true,
                     ) {

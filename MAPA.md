@@ -3,8 +3,9 @@
 Índice de navegación vivo: para ir directo a dónde tocar sin releer el repo
 entero (ahorro de tokens y tiempo de cualquier agente). **Regla: todo PR que
 mueva, agregue o quite funcionalidad actualiza este mapa** (ítem del
-checklist del PR). Última actualización: 2026-12-27 (v1.1: gate/pre-PR, release
-por tag y checklist por nivel; verificado contra los doc-comments `//!` reales).
+checklist del PR). Última actualización: 2026-12-28 (P1.4.3: memoria del guest
+en Procesos, rail adaptativo Regular↔Compact y medidores `ring_gauge`/barra con
+gradiente; verificado contra los doc-comments `//!` reales).
 
 ## 1. Topografía
 
@@ -38,22 +39,23 @@ graph TD
 |---|---|
 | `main.rs` | Entrada: plataforma (nsh_platform_linux/macos/windows) y arranque del app |
 | `lib.rs` | `App()` — elemento raíz, composición de paneles |
-| `panel.rs` | `MainPanel`: rail izquierdo (Terminal, Procesos, Diagnóstico) + área de trabajo + tira de estado/acciones |
-| `processes.rs` | Tabla de procesos: filas, ✕ de dos toques (armado→confirmación), feed de kills |
+| `panel.rs` | `MainPanel`: rail (Terminal, Procesos, Diagnóstico, Recursos) + área de trabajo + tira de estado/acciones; **adaptativo** por `horizontal_size_class()`: lateral de 200 pt en Regular, barra inferior de tabs (56 pt) en Compact (< 600 pt) |
+| `processes.rs` | Tabla de procesos: filas, ✕ de dos toques (armado→confirmación), feed de kills; tira «Memoria del guest» (anillo `ring_gauge` + disponibles/total de `/proc/meminfo`, P1.4.3); columnas y gaps adaptativos en Compact |
 | `terminal.rs` | Terminal embebido (sesión PTY vía engine) |
 | `bridge.rs` | Puente UI↔engine (patrón qrush-bridge): hilos en background producen `BridgeEvent`s en canal acotado; la UI los proyecta a señales |
 | `store.rs` | `AppStore`: estado de la UI (struct `Copy` de señales) |
 | `spike.rs` | Cruce UI de los pasos de entorno; toda la lógica vive en `EnvService` |
 | `welcome.rs` | `WelcomeView`: landing (identidad, propuestas de valor, Iniciar) |
 | `diagnostics.rs` | Sección de diagnóstico: 5 checks sobre el store y el wiring del agente |
-| `ui/` | Controles own-style sobre `nsh/base`: badge, button, card, icon, input, status |
+| `resources.rs` | Sección Recursos: monitor de rendimiento de NSH 0.11.1 (`perf_stats()`: FPS, refresco, frames descartados, memoria de Arpía) |
+| `ui/` | Controles own-style sobre `nsh/base`: badge, button (incluye `ButtonSize::Tab`), card, icon, input, meter (`progress_bar` con gradiente + `ring_gauge` canvas animado), status |
 
 ### `core/` — dominio (sin NSH, sin I/O concreta)
 
 | Archivo | Responsabilidad |
 |---|---|
 | `ports.rs` | Puertos (traits): `ExecPort`, `ProjectScaffoldPort`, `PtyPort`, `PtySession` |
-| `agent.rs` | Protocolo `arpia-agent` v1: tipos de mensaje y framing estilo LSP (8 MiB cap) compartidos con el cliente del engine |
+| `agent.rs` | Protocolo `arpia-agent` v1: tipos de mensaje (`GuestMemory` opcional en `ProcSnapshot`/`ProcDelta`, P1.4.3) y framing estilo LSP (8 MiB cap) compartidos con el cliente del engine |
 | `model.rs` | Modelo de dominio (filas de proceso, resúmenes de proyecto…) |
 | `events.rs` | Vocabulario de eventos del dominio: comandos entran por puertos, `DomainEvent`s salen y el bridge NSH los proyecta a señales (snapshots en `tests/`) |
 | `path_resolver.rs` | Rutas lógicas del guest ↔ rutas físicas de Android (PLAN.md §11.1) |
@@ -64,7 +66,7 @@ graph TD
 
 | Zona | Responsabilidad |
 |---|---|
-| `services/proc_feed.rs` | Feed de procesos: `proc_kill` con ack; consume el watch del agente |
+| `services/proc_feed.rs` | Feed de procesos: `proc_kill` con ack; consume el watch del agente (`ProcessTable.memory` = última `GuestMemory`) |
 | `services/terminal.rs` | Sesiones PTY para el terminal de la UI |
 | `services/project.rs` | Proyectos: crear/abrir/scaffold |
 | `services/env.rs` | Ciclo de vida del entorno: bootstrap on-demand y prueba de dispositivo |
@@ -91,7 +93,7 @@ graph TD
 |---|---|
 | `main.rs` / `lib.rs` | Servidor stdio: loop RPC framed (hello_ack, proc/watch, exec, kill) |
 | `identity.rs` | Identidad del rootfs para el `hello_ack`: `rootfs_id` y `compatibility_key` desde `/etc/os-release` |
-| `procfs.rs` | Parseo de `/proc`: `stat` (CPU% — saltar **10** tras el token de estado, fix P1.4.6), `status`/`statm` (RSS) |
+| `procfs.rs` | Parseo de `/proc`: `stat` (CPU% — saltar **10** tras el token de estado, fix P1.4.6), `status`/`statm` (RSS), `meminfo` (`MemTotal`/`MemAvailable` → `GuestMemory`, P1.4.3) |
 | `watch.rs` | `proc/watch`: cola acotada con conflation de deltas (fix P1.5.1) |
 | `kill.rs` | `kill` con escalada SIGTERM→SIGKILL (guard `sig != SIGKILL`, fix P1.4.5) |
 | `exec.rs` | `exec` con timeout que mata el **grupo de procesos** (`process_group` + kill al pgid) |
@@ -105,9 +107,10 @@ graph TD
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
 | `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
-| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
+| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + frescura del asset del agente + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
 | `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
 | `scripts/check-nsh-version.sh` | Cruza la versión NSH en toolchain.rs, Cargo.toml, Cargo.lock, workflow y checkout local (gate, sin red; rojo = bump a medias) |
+| `scripts/check-agent-asset.sh` | Verifica que `engine/assets/arpia-agent-aarch64` esté al día con `agent/` y `core/` (gate, sin red; rojo = asset viejo en el APK) |
 | `scripts/pre-pr.sh` | Gate pre-PR: rama al día con main, recordatorio ledger/TRABAJO y validate-fast |
 | `scripts/check-ime-patch.sh` | Disparador de la deuda B.1: ¿el parche IME sigue haciendo falta? Sale 0=faalta, 2=upstream movió `nsh/crates/nsh-base/src/term/`, 3=no se pudo decidir. **Fuera del gate** (necesita red) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
@@ -125,7 +128,7 @@ graph TD
 | Tabla de procesos / ✕ / métricas | `src/processes.rs` → `engine/src/services/proc_feed.rs` → `core/src/agent.rs` |
 | Señal de kill / escalada | `agent/src/kill.rs` + escenario kill-lab en `engine/src/bin/arpia-inspect.rs` |
 | CPU% medido | `agent/src/procfs.rs` (stat: saltar 10) + cpu-burn en `arpia-inspect` |
-| RAM / memoria | `agent/src/procfs.rs` (status/statm) — **abierto: P1.4.3 telemetría RAM del guest** |
+| RAM / memoria | `agent/src/procfs.rs` (status/statm RSS + meminfo `MemTotal`/`MemAvailable`) → `watch.rs`/`proc_feed.rs` (`GuestMemory`) → `src/processes.rs` (tira Memoria del guest, P1.4.3) |
 | Cola/ancho de banda de frames | `agent/src/watch.rs` (cola acotada) + queue-lab en `arpia-inspect` |
 | Terminal (PTY) | `src/terminal.rs` → `engine/src/services/terminal.rs` → `engine/src/infra/pty.rs` |
 | uProot / contenedor | `engine/src/infra/container.rs`, `infra/uproot.rs` + assets en `engine/assets/` |
@@ -133,6 +136,7 @@ graph TD
 | Toolchain del guest (CLI NSH) | `engine/src/infra/toolchain.rs` (versión + URLs + SHA-256 del release) |
 | Versión de nsh | 5 superficies: `Cargo.toml`, `Cargo.lock`, `toolchain.rs`, `build-android.yml` (env `NSH_VERSION` + hashes), checkout `nsh/` (con `patches/`); `scripts/check-nsh-version.sh` verifica la coherencia (gate) |
 | Paneles / componentes visuales | `src/panel.rs`, `src/ui/`, `theme.json` — seguir `nsh-design-guides` |
+| Medidores / gauges | `src/ui/meter.rs` (`progress_bar` gradiente CSS + `ring_gauge` canvas con `AnimatedValue`); tokens de motion del `theme.json` |
 | Framing RPC host↔guest | `core/src/agent.rs` (read/write_frame, cap 8 MiB) |
 | Eventos de dominio / señales UI | `core/src/events.rs` → `src/bridge.rs` → señales en `src/store.rs` |
 | CI / APK / release | `.github/workflows/build-android.yml` (push a rama → preview APK; `vX.Y.Z` → `release-checks` + GitHub Release, en pausa hasta MVP) |
@@ -288,3 +292,16 @@ graph TD
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
   nuevo a la rama cancela el run anterior; `main` no se cancela y usa su run
   para referencia/sembrar caché. Releases/tags en pausa hasta MVP.
+- **UI adaptativa en NSH**: no hay media queries CSS; se lee
+  `horizontal_size_class()` (reactive; < 600 pt = `Compact`, ≥ 600 =
+  `Regular`) o `window().width`. Para no remontar paneles al rotar (el
+  terminal spawnea sesión al montar), mantener los hijos montados y cambiar
+  solo estilos (`style_when`/`style_with`); `flex_col_reverse` deja el primer
+  hijo (el rail) al fondo en `Compact` sin reordenar el árbol.
+- **Gauges/anillos en NSH**: el canvas dibuja arcos con `Painter`
+  (`arc`, `line_cap(LineCap::Round)`, `stroke_style(CanvasGradient)`) y los
+  números animados se pasan como `&AnimatedValue` (`arc(..., &end)`); el
+  `AnimatedValue` lo mueve un `effect` con `timing` (`motion-base`). El canvas
+  de NSH solo funciona en nativo (Android sí, web no). Para superponer texto
+  al canvas: hijo `.absolute().inset_0()` (el absoluto es relativo al padre
+  sin necesitar `relative()`).
