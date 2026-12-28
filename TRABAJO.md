@@ -61,9 +61,9 @@ rama → push → artifact → tablet → iterar → PR cuando apruebe.
 - Regla de la protección de main: el contexto requerido es exactamente
   `build (arm64-v8a)`; un job con matrix lleva sufijo. Nunca `--admin` dos
   veces por la misma causa.
-- `[skip ci]` omite el run nativo de GitHub (0 runs); no taggear commits con
-  `[skip ci]` (el tag push también es push). El comentario del workflow que
-  dice lo contrario se corrige en el próximo cambio de CI.
+- `[skip ci]` omite nativamente el run de push (ramas y tags; 0 runs); no
+  taggear commits con `[skip ci]`. El comentario del workflow ya refleja ese
+  comportamiento (ver AGENTS.md).
 - Historial de fases anteriores: nsh 0.11.1 / metodología en
   [`docs/historial/2026-12-24-a-2026-12-26.md`](docs/historial/2026-12-24-a-2026-12-26.md)
   y P1.5.x/P1.4.x en
