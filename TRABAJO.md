@@ -32,8 +32,10 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   - `main` tras merge (`b98900f`, run `52130626244`) ✓ 11m52s (job 704s;
     host 2m47s + `libnsh.so` 7m40s; 0 hits / 785 misses Rust) y guardó
     809 MB en `sccache-v1-lab-…` de `refs/heads/main`: siembra la caché
-    compartida. El próximo push de rama debe salir caliente (~3 min);
-    verificar el restore cruzado.
+    compartida.
+  - Cruce `main`→rama (`8d15da8`, run `52202525214`) ✓ 2m50s (job 163s;
+    sccache 935/942 = 100%, 0 misses; restore 8s; package 102s) —
+    `metrics/proceso-20261228.jsonl`.
 - **Causas raíz corregidas** (detalle en `MAPA.md` §5): `Swatinem/rust-cache`
   con `.nsh/rust` corría antes de que NSH cree el workspace (cache ~1 KB);
   perfil `runner` de NSH heredaba LTO fat/1 CGU (sccache no rendía); el trigger
@@ -61,9 +63,9 @@ rama → push → artifact → tablet → iterar → PR cuando apruebe.
 - Regla de la protección de main: el contexto requerido es exactamente
   `build (arm64-v8a)`; un job con matrix lleva sufijo. Nunca `--admin` dos
   veces por la misma causa.
-- `[skip ci]` omite el run nativo de GitHub (0 runs); no taggear commits con
-  `[skip ci]` (el tag push también es push). El comentario del workflow que
-  dice lo contrario se corrige en el próximo cambio de CI.
+- `[skip ci]` omite nativamente el run de push (ramas y tags; 0 runs); no
+  taggear commits con `[skip ci]`. El comentario del workflow ya refleja ese
+  comportamiento (ver AGENTS.md).
 - Historial de fases anteriores: nsh 0.11.1 / metodología en
   [`docs/historial/2026-12-24-a-2026-12-26.md`](docs/historial/2026-12-24-a-2026-12-26.md)
   y P1.5.x/P1.4.x en

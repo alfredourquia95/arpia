@@ -238,8 +238,10 @@ graph TD
   7s + restore 5s), repetido en `52129955684` 2m52s. El primer run de `main`
   tras el merge (`52130626244`, `b98900f`) fue frío como se esperaba: 11m52s
   (job 704s; host 2m47s + `libnsh.so` 7m40s; 0 hits / 785 misses Rust) y
-  guardó 809 MB en `sccache-v1-lab-74f9f8b…` de `refs/heads/main`; el próximo
-  push de rama debe confirmar el restore cruzado (~3 min).
+  guardó 809 MB en `sccache-v1-lab-74f9f8b…` de `refs/heads/main`.
+  **Restore cruzado verificado (2026-12-28)**: push a
+  `chore/fix-skip-ci-comment` (`8d15da8`, run `52202525214`) 2m50s (job 163s;
+  sccache 935/942 = 100%, 0 misses; restore 8s; package 102s).
 - **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
   emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
