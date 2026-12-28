@@ -13,7 +13,11 @@
 //! rows by kind: Arpía's own process always shows (`… · app`, real RSS
 //! injected by the feed with pid 0), daemon/uproot infra rows are dimmed
 //! and drop the ✕ — only live guest rows that are not the guest init
-//! (pid 1) are closable.
+//! (pid 1) are closable. v1.5 (P1.4.3) adds the guest RAM strip: the
+//! daemon's `/proc/meminfo` reading (`GuestMemory`) under the counter,
+//! with the used-percentage ring gauge and the available/total readout.
+//! The table adapts to compact width (horizontal size class): narrower
+//! columns, smaller gaps and the `Est` header.
 //!
 //! The feed starts once per process (the panel stays mounted (hidden)
 //! across section switches) and repairs its connection forever; while it
@@ -22,10 +26,13 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arpia_core::agent::GuestMemory;
 use arpia_engine::services::env::work_dir;
 use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow, RowKind};
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
+
+use crate::ui;
 
 /// The shared feed: one persistent connection, deltas at 500 ms,
 /// respawn with backoff inside the engine.
@@ -54,6 +61,10 @@ pub fn processes_panel() -> impl IntoElement {
     let last_kill = signal(String::new());
     let loaded = signal(false);
     let version = signal(0_u64);
+    // Memoria del guest (`/proc/meminfo` vía el agente, P1.4.3): el
+    // drainer solo la escribe cuando cambia, así el medidor no se
+    // re-ejecuta cada 500 ms con la misma lectura.
+    let memory = signal(None::<GuestMemory>);
     // The pid whose close button is armed for a second tap (two-tap
     // confirm: a dense list makes one-tap kills too easy to fire).
     let confirm = signal(None::<u32>);
@@ -68,8 +79,36 @@ pub fn processes_panel() -> impl IntoElement {
         error.set(table.error);
         last_kill.set(table.last_kill);
         loaded.set(table.loaded);
+        if memory.get_untracked() != table.memory {
+            memory.set(table.memory);
+        }
         version.set(table.version);
     });
+
+    // El % en uso y el tono del anillo leen la señal de memoria (bindings
+    // para el medidor: reaccionan solos cuando llega una lectura nueva).
+    let used_pct = move || {
+        memory.with(|m| {
+            m.map_or(0.0, |m| {
+                if m.total_kb == 0 {
+                    return 0.0;
+                }
+                let used = m.total_kb.saturating_sub(m.available_kb);
+                (used as f64 / m.total_kb as f64 * 100.0) as f32
+            })
+        })
+    };
+    let memory_tone = move || {
+        let pct = used_pct();
+        if pct >= 90.0 {
+            theme().destructive
+        } else if pct >= 70.0 {
+            theme().color("warning").unwrap_or(theme().muted)
+        } else {
+            theme().primary
+        }
+    };
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
 
     view()
         .flex_1()
@@ -79,13 +118,24 @@ pub fn processes_panel() -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap_3()
-                .px_3()
+                .style_with(move |s| {
+                    if compact() {
+                        s.gap_1().px_2()
+                    } else {
+                        s.gap_3().px_3()
+                    }
+                })
                 .py_2()
                 .bg(move || theme().card)
                 .child(
                     text("PID")
-                        .w(px(64.0))
+                        .style_with(move |s| {
+                            if compact() {
+                                s.w(px(40.0))
+                            } else {
+                                s.w(px(64.0))
+                            }
+                        })
                         .text_size(px(12.0))
                         .font_family("monospace")
                         .text_color(move || theme().muted_foreground),
@@ -98,28 +148,58 @@ pub fn processes_panel() -> impl IntoElement {
                 )
                 .child(
                     text("CPU")
-                        .w(px(56.0))
+                        .style_with(move |s| {
+                            if compact() {
+                                s.w(px(40.0))
+                            } else {
+                                s.w(px(56.0))
+                            }
+                        })
                         .text_size(px(12.0))
                         .font_family("monospace")
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
                     text("RAM")
-                        .w(px(64.0))
+                        .style_with(move |s| {
+                            if compact() {
+                                s.w(px(44.0))
+                            } else {
+                                s.w(px(64.0))
+                            }
+                        })
                         .text_size(px(12.0))
                         .font_family("monospace")
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text("Estado")
-                        .w(px(48.0))
-                        .text_size(px(12.0))
-                        .font_family("monospace")
-                        .text_color(move || theme().muted_foreground),
+                    text(move || {
+                        if compact() {
+                            "Est".to_owned()
+                        } else {
+                            "Estado".to_owned()
+                        }
+                    })
+                    .style_with(move |s| {
+                        if compact() {
+                            s.w(px(32.0))
+                        } else {
+                            s.w(px(48.0))
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_family("monospace")
+                    .text_color(move || theme().muted_foreground),
                 )
                 .child(
                     text("")
-                        .w(px(36.0))
+                        .style_with(move |s| {
+                            if compact() {
+                                s.w(px(32.0))
+                            } else {
+                                s.w(px(36.0))
+                            }
+                        })
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 ),
@@ -128,7 +208,7 @@ pub fn processes_panel() -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .px_3()
+                .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                 .py_1()
                 .bg(move || theme().card)
                 .child(
@@ -151,6 +231,8 @@ pub fn processes_panel() -> impl IntoElement {
                     .text_color(move || theme().muted_foreground),
                 ),
         )
+        // P1.4.3: memoria del guest — anillo de % en uso + disponibles/total.
+        .child(guest_memory_strip(memory, loaded, used_pct, memory_tone))
         .child(when(
             move || !last_kill.get().is_empty(),
             move || {
@@ -194,8 +276,13 @@ pub fn processes_panel() -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_3()
-                        .px_3()
+                        .style_with(move |s| {
+                            if compact() {
+                                s.gap_1().px_2()
+                            } else {
+                                s.gap_3().px_3()
+                            }
+                        })
                         .h(px(36.0))
                         .child(
                             text(move || {
@@ -213,7 +300,13 @@ pub fn processes_panel() -> impl IntoElement {
                                 })
                                 .unwrap_or_default()
                             })
-                            .w(px(64.0))
+                            .style_with(move |s| {
+                                if compact() {
+                                    s.w(px(40.0))
+                                } else {
+                                    s.w(px(64.0))
+                                }
+                            })
                             .text_size(px(13.0))
                             .font_family("monospace")
                             .text_color(move || theme().foreground),
@@ -237,6 +330,7 @@ pub fn processes_panel() -> impl IntoElement {
                                 .unwrap_or_default()
                             })
                             .flex_1()
+                            .truncate()
                             .text_size(px(13.0))
                             // Muerto (Z) o infra (daemon/uproot): nombre
                             // atenuado. La app y los guests: normal.
@@ -267,7 +361,13 @@ pub fn processes_panel() -> impl IntoElement {
                                 })
                                 .unwrap_or_else(|| "   –".to_owned())
                             })
-                            .w(px(56.0))
+                            .style_with(move |s| {
+                                if compact() {
+                                    s.w(px(40.0))
+                                } else {
+                                    s.w(px(56.0))
+                                }
+                            })
                             .text_size(px(13.0))
                             .font_family("monospace")
                             .text_color(move || theme().muted_foreground),
@@ -281,7 +381,13 @@ pub fn processes_panel() -> impl IntoElement {
                                 })
                                 .unwrap_or_else(|| "    –".to_owned())
                             })
-                            .w(px(64.0))
+                            .style_with(move |s| {
+                                if compact() {
+                                    s.w(px(44.0))
+                                } else {
+                                    s.w(px(64.0))
+                                }
+                            })
                             .text_size(px(13.0))
                             .font_family("monospace")
                             .text_color(move || theme().muted_foreground),
@@ -291,7 +397,13 @@ pub fn processes_panel() -> impl IntoElement {
                                 row.with(|r| r.as_ref().map(|r| r.state.clone()))
                                     .unwrap_or_default()
                             })
-                            .w(px(48.0))
+                            .style_with(move |s| {
+                                if compact() {
+                                    s.w(px(32.0))
+                                } else {
+                                    s.w(px(48.0))
+                                }
+                            })
                             .text_size(px(13.0))
                             .font_family("monospace")
                             .text_color(move || theme().muted_foreground),
@@ -310,6 +422,73 @@ pub fn processes_panel() -> impl IntoElement {
             )
             .flex_1(),
         )
+}
+
+/// La tira de memoria del guest (P1.4.3): anillo de % en uso + el
+/// disponible y el total de `/proc/meminfo`. Mientras el feed no trae
+/// lectura dice la causa (esperando al agente / sin lectura) en vez de
+/// mostrar un cero engañoso; el anillo y el texto salen de la misma
+/// señal `memory`.
+fn guest_memory_strip(
+    memory: Signal<Option<GuestMemory>>,
+    loaded: Signal<bool>,
+    used_pct: impl Fn() -> f32 + Copy + 'static,
+    tone: impl Fn() -> AdaptiveColor + Copy + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .style_with(move |s| {
+            if horizontal_size_class() == SizeClass::Compact {
+                s.px_2()
+            } else {
+                s.px_3()
+            }
+        })
+        .py_2()
+        .bg(move || theme().card)
+        .border_t_1()
+        .border_color(move || theme().border)
+        .child(ui::ring_gauge(used_pct, tone))
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .gap_1()
+                .child(
+                    text("Memoria del guest")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(move || {
+                        memory.with(|m| match m {
+                            Some(m) => format!(
+                                "{} disponibles de {}",
+                                format_kb(m.available_kb),
+                                format_kb(m.total_kb)
+                            ),
+                            None if loaded.get() => "Sin lectura de /proc/meminfo".to_owned(),
+                            None => "Esperando al agente…".to_owned(),
+                        })
+                    })
+                    .text_size(px(12.0))
+                    .font_family("monospace")
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
+}
+
+/// KiB del guest en MB (1 MB = 1024 KiB, como la columna RAM) o GB si
+/// pasa de 1024 MB.
+fn format_kb(kb: u64) -> String {
+    let mib = kb as f64 / 1024.0;
+    if mib >= 1024.0 {
+        format!("{:.2} GB", mib / 1024.0)
+    } else {
+        format!("{mib:.0} MB")
+    }
 }
 
 /// The row's close button (`proc/kill`, P1.3b). Two taps to confirm:

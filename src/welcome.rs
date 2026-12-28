@@ -72,7 +72,10 @@ pub fn welcome_view(screen: Signal<Screen>, store: AppStore) -> impl IntoElement
             .flex_col()
             .items_center()
             .gap_6()
-            .w(px(460.0))
+            // Responsive: llena el ancho en pantallas estrechas y se
+            // queda en una columna corta en tablet.
+            .w_full()
+            .max_w(px(460.0))
             // Identidad: marca + bajada.
             .child(
                 view()
@@ -135,6 +138,7 @@ pub fn welcome_view(screen: Signal<Screen>, store: AppStore) -> impl IntoElement
                             ))
                             .child(
                                 text(move || status_label(&env.get()))
+                                    .flex_1()
                                     .text_size(px(13.0))
                                     .text_color(move || theme().foreground),
                             ),

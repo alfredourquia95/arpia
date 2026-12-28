@@ -1,7 +1,12 @@
-//! MainPanel (PLAN.md P1.2.2): el rail izquierdo (Terminal, Procesos,
-//! Diagnóstico y Recursos) + el área de trabajo `flex-1`; la tira de
-//! estado/acciones del entorno vive arriba (delgada), conservando lo probado
-//! en P1-T (Preparar / Probar + la última línea de status).
+//! MainPanel (PLAN.md P1.2.2): el rail (Terminal, Procesos, Diagnóstico y
+//! Recursos) + el área de trabajo `flex-1`; la tira de estado/acciones del
+//! entorno vive arriba (delgada), conservando lo probado en P1-T (Preparar /
+//! Probar + la última línea de status). Layout adaptativo por
+//! `horizontal_size_class()`: en Regular (≥ 600 pt) el rail es la columna
+//! lateral de 200 pt; en Compact (< 600 pt) es una barra inferior de tabs
+//! (`ButtonSize::Tab`, icono sobre label) y el área de trabajo ocupa todo el
+//! ancho. Las secciones no se remontan al rotar: solo cambian el estilo y el
+//! tamaño del botón del rail (las sesiones del terminal sobreviven).
 //!
 //! Las secciones quedan montadas y la inactiva se oculta con
 //! `hidden()` (`display:none` — el patrón de tabs de las guías): las
@@ -20,6 +25,7 @@ use crate::spike;
 use crate::store::{AppStore, env_tone};
 use crate::terminal;
 use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
+use nsh_base::ButtonElement;
 
 /// Las secciones del rail (v1: Terminal, Procesos, Diagnóstico y
 /// Recursos — PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo
@@ -42,10 +48,16 @@ pub enum Section {
 /// El panel: tira de estado arriba, rail + área de trabajo abajo.
 pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
     let section = signal(Section::Terminal);
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
     view().flex_1().flex_col().child(env_strip(store)).child(
         view()
             .flex_1()
-            .flex_row()
+            // Compact: columna invertida = paneles arriba y el rail
+            // (primer hijo) al fondo. Regular: fila con el rail a la
+            // izquierda. Las secciones siguen montadas (hidden), no se
+            // intercambian con `when`.
+            .style_when(compact, |s| s.flex_col_reverse())
+            .style_when(move || !compact(), |s| s.flex_row())
             .child(rail(section))
             .child(
                 view()
@@ -84,15 +96,17 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
 /// prepare crece debajo mientras corre.
 fn env_strip(store: AppStore) -> impl IntoElement {
     let env = store.env();
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
     view()
         .flex_col()
         .bg(move || theme().card)
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
-                .px_3()
+                .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                 .py_2()
                 .child(ui::status_dot(
                     move || env_tone(&env.get()),
@@ -101,6 +115,7 @@ fn env_strip(store: AppStore) -> impl IntoElement {
                 .child(
                     text(move || store.status().get())
                         .flex_1()
+                        .min_w(px(120.0))
                         .text_size(px(12.0))
                         .text_color(move || theme().foreground),
                 )
@@ -140,11 +155,19 @@ fn env_strip(store: AppStore) -> impl IntoElement {
 /// queda para la pasada de pulso; v1 marca la selección con el acento de
 /// fondo (la fila ya se profundiza al press — tamaño `Row`).
 fn rail(section: Signal<Section>) -> impl IntoElement {
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
     view()
-        .flex_col()
-        .gap_1()
-        .p_2()
-        .w(px(200.0))
+        .style_with(move |s| {
+            if compact() {
+                s.flex_row().items_center().w_full().gap_1().px_2().py_1()
+            } else {
+                s.flex_col().gap_1().p_2().w(px(200.0))
+            }
+        })
+        // La hairline superior separa la barra inferior del contenido
+        // solo en Compact (en Regular el ancho de borde es 0).
+        .style_with(move |s| if compact() { s.border_t_1() } else { s })
+        .border_color(move || theme().border)
         .bg(move || theme().card)
         .child(rail_item(
             section,
@@ -181,7 +204,28 @@ fn rail_item(
     label: &'static str,
     icon: IconName,
 ) -> impl IntoElement {
-    ui::button(ButtonVariant::Ghost, ButtonSize::Row, label)
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
+    // Tab (icono sobre label, flex_1 para repartir el ancho) en Compact;
+    // Row (fila de 48 pt a ancho completo) en Regular. Solo cambia el
+    // tamaño del botón — el estado `selected` y el press son los mismos.
+    when(compact, move || {
+        view()
+            .flex_1()
+            .child(rail_button(section, target, label, icon, ButtonSize::Tab))
+    })
+    .otherwise(move || rail_button(section, target, label, icon, ButtonSize::Row))
+}
+
+/// El botón del rail con el estado `selected` enlazado a la señal (la
+/// selección y el texto leen la misma señal: un solo dueño).
+fn rail_button(
+    section: Signal<Section>,
+    target: Section,
+    label: &'static str,
+    icon: IconName,
+    size: ButtonSize,
+) -> ButtonElement {
+    ui::button(ButtonVariant::Ghost, size, label)
         .icon(icon)
         .accessibility_label(label)
         .on_press(move || section.set(target))

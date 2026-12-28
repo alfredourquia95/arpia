@@ -168,6 +168,7 @@ fn run_button(run: Signal<DiagRun>) -> impl IntoElement {
 fn store_line(store: Signal<StoreStatus>) -> impl IntoElement {
     view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .child(
@@ -196,7 +197,13 @@ fn store_line(store: Signal<StoreStatus>) -> impl IntoElement {
 /// El cuerpo de resultados según el estado: la invitación en Idle, el
 /// aviso en Running y las cinco filas en Done.
 fn results_body(run: Signal<DiagRun>) -> impl IntoElement {
-    view().flex_col().gap_2().p_3().child(
+    view()
+        .flex_col()
+        .gap_2()
+        .w_full()
+        .max_w(px(760.0))
+        .p_3()
+        .child(
         when(move || run.get() == DiagRun::Idle, || {
             text("Sin ejecutar todavía — pulsa «Ejecutar chequeos» para comprobar el store y el agente del guest.")
                 .text_size(px(13.0))

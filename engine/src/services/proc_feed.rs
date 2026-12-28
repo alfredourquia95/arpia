@@ -39,6 +39,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arpia_core::agent::GuestMemory;
 use arpia_core::path_resolver::WorkDirs;
 
 use crate::infra::agent::{AgentClient, AgentConfig, AgentEvent};
@@ -197,6 +198,9 @@ pub struct ProcessTable {
     pub last_kill: String,
     /// True once the first snapshot landed — ends the loading state.
     pub loaded: bool,
+    /// Última lectura de `/proc/meminfo` del guest (P1.4.3). `None`
+    /// mientras no llegue snapshot o si el agente es previo a P1.4.3.
+    pub memory: Option<GuestMemory>,
 }
 
 /// A running persistent feed. Clone the [`Arc`] returned by
@@ -276,6 +280,7 @@ impl ProcFeed {
                 error: t.error.clone(),
                 last_kill: t.last_kill.clone(),
                 loaded: t.loaded,
+                memory: t.memory,
             })
             .unwrap_or_default()
     }
@@ -404,6 +409,7 @@ fn drain(
         match events.recv_timeout(DRAIN_POLL) {
             Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcSnapshot {
                 processes,
+                memory,
                 ..
             })) => {
                 let mut rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
@@ -412,18 +418,23 @@ fn drain(
                     t.rows = sort_by_pid(rows);
                     t.loaded = true;
                     t.error = String::new();
+                    t.memory = memory;
                     t.version += 1;
                 });
             }
             Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcDelta {
                 upserts,
                 removals,
+                memory,
                 ..
             })) => {
                 let upserts: Vec<ProcessRow> = upserts.into_iter().map(Into::into).collect();
                 apply(table, |t| {
                     apply_delta(t, upserts, &removals);
                     t.loaded = true;
+                    if memory.is_some() {
+                        t.memory = memory;
+                    }
                     t.version += 1;
                 });
             }

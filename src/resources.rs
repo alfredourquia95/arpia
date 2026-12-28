@@ -39,15 +39,23 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
 /// Cabecera: icono + título + badge del monitor (nunca solo color: siempre
 /// con label de texto — DESIGN.md §5).
 fn header() -> impl IntoElement {
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
     view()
         .flex_col()
         .gap_1()
         .bg(move || theme().card)
-        .px_3()
+        .style_with(move |s| {
+            if compact() {
+                s.px_2()
+            } else {
+                s.px_3()
+            }
+        })
         .py_2()
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
@@ -91,6 +99,10 @@ fn body() -> impl IntoElement {
     view()
         .flex_col()
         .gap_3()
+        .w_full()
+        // En tablet el contenido no se estira a lo ancho: columna corta
+        // legible (en estrecho ocupa el 100 % disponible).
+        .max_w(px(760.0))
         .p_3()
         .child(when(move || perf_stats().is_some(), readings).otherwise(empty_state))
         .child(
