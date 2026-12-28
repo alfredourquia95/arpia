@@ -107,9 +107,10 @@ graph TD
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
 | `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
-| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
+| `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + frescura del asset del agente + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
 | `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
 | `scripts/check-nsh-version.sh` | Cruza la versión NSH en toolchain.rs, Cargo.toml, Cargo.lock, workflow y checkout local (gate, sin red; rojo = bump a medias) |
+| `scripts/check-agent-asset.sh` | Verifica que `engine/assets/arpia-agent-aarch64` esté al día con `agent/` y `core/` (gate, sin red; rojo = asset viejo en el APK) |
 | `scripts/pre-pr.sh` | Gate pre-PR: rama al día con main, recordatorio ledger/TRABAJO y validate-fast |
 | `scripts/check-ime-patch.sh` | Disparador de la deuda B.1: ¿el parche IME sigue haciendo falta? Sale 0=faalta, 2=upstream movió `nsh/crates/nsh-base/src/term/`, 3=no se pudo decidir. **Fuera del gate** (necesita red) |
 | `scripts/build-agent-asset.sh` | Construye `engine/assets/arpia-agent-aarch64` |
