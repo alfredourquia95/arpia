@@ -40,7 +40,12 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    nativo de `push` (verificado 2026-12-27: `c7f346b`/`ad5d954` → 0 runs). El
    workflow además tiene una condición job-level redundante. **No taggear un
    commit con `[skip ci]`**: el skip nativo también aplicaría al push del tag;
-   taggear siempre el merge commit (sin skip) del PR de release.
+   taggear siempre el merge commit (sin skip) del PR de release. **Ojo con el
+   squash merge**: copia los mensajes de los commits de la rama al cuerpo del
+   commit de `main`; si alguno lleva `[skip ci]`, GitHub omite el run de `main`
+   (pasó en PR #11, 2026-12-28; remedio:
+   `gh workflow run build-android.yml --ref main`). Ningún commit de rama debe
+   llevar `[skip ci]` si se va a integrar por squash.
 2. **Una rama por entregable**: `feat/p1.4.3-guest-ram`, `fix/…`, `chore/…`,
    `docs/…`. 1 rama = 1 PR = 1 resultado medible (+1 al ledger). **WIP = 1**.
    **Fase laboratorio (2026-12-27): para ver un cambio no hace falta abrir PR** —

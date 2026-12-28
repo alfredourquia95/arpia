@@ -65,7 +65,10 @@ rama → push → artifact → tablet → iterar → PR cuando apruebe.
   veces por la misma causa.
 - `[skip ci]` omite nativamente el run de push (ramas y tags; 0 runs); no
   taggear commits con `[skip ci]`. El comentario del workflow ya refleja ese
-  comportamiento (ver AGENTS.md).
+  comportamiento (ver AGENTS.md). **Squash merge**: copia los mensajes de los
+  commits de la rama al commit de `main`; si alguno contiene `[skip ci]`,
+  GitHub omite el run de `main` (PR #11, 2026-12-28; remedio manual:
+  `gh workflow run build-android.yml --ref main`).
 - Historial de fases anteriores: nsh 0.11.1 / metodología en
   [`docs/historial/2026-12-24-a-2026-12-26.md`](docs/historial/2026-12-24-a-2026-12-26.md)
   y P1.5.x/P1.4.x en

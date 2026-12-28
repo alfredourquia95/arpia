@@ -189,10 +189,14 @@ graph TD
   P1.4.0): `arpia-inspect` habla con el agente REAL por stdio, sin uProot.
 - `[skip ci]` en el commit omite el run `push` de GitHub nativamente (verificado
   2026-12-27: `c7f346b`/`ad5d954` → 0 runs); la condición job-level del
-  workflow es redundante y su comentario quedó desactualizado. **No taggear un
-  commit con `[skip ci]`** (el tag push también es push; taggear el merge
-  commit del PR). El artifact de Actions caduca (~90 días): la referencia
-  permanente del APK aceptado es el GitHub Release del tag, no el artifact.
+  workflow es redundante y su comentario ya refleja el comportamiento real.
+  **No taggear un commit con `[skip ci]`** (el tag push también es push;
+  taggear el merge commit del PR). **Tampoco dejar `[skip ci]` en commits de la
+  rama**: el squash merge copia sus mensajes al cuerpo del commit de `main` y
+  GitHub omite el run de `main` (PR #11, 2026-12-28; remedio:
+  `gh workflow run build-android.yml --ref main`). El artifact de Actions
+  caduca (~90 días): la referencia permanente del APK aceptado es el GitHub
+  Release del tag, no el artifact.
 - `gh` 2.45 no tiene `pr update-branch`: una rama detrás de main se rebasa a
   mano antes de push (WIP = 1); si no, CI doble (~13 min).
 - **Smoke headless (`nsh test`) corre solo en tags** (`release-checks`):
