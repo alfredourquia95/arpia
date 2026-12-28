@@ -39,7 +39,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arpia_core::agent::GuestMemory;
+use arpia_core::agent::{GuestMemory, GuestStats};
 use arpia_core::path_resolver::WorkDirs;
 
 use crate::infra::agent::{AgentClient, AgentConfig, AgentEvent};
@@ -72,7 +72,7 @@ const PREREQ_RETRY: Duration = Duration::from_secs(5);
 /// por `comm` (mismo vocabulario que el `classify` de `arpia-inspect`,
 /// salvo `tool`: el proceso propio se inyecta como [`RowKind::App`]).
 /// Determinista: el mismo nombre siempre da el mismo kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowKind {
     /// Arpía misma (la app, o el proceso que corre el feed): fila
     /// propia con pid centinela 0 y RSS real. Matarla sale la app.
@@ -201,6 +201,10 @@ pub struct ProcessTable {
     /// Última lectura de `/proc/meminfo` del guest (P1.4.3). `None`
     /// mientras no llegue snapshot o si el agente es previo a P1.4.3.
     pub memory: Option<GuestMemory>,
+    /// Últimas métricas globales del guest (panel de recursos, Fase A):
+    /// CPU global/por núcleo, load average y frecuencia. `None` con
+    /// agentes previos.
+    pub stats: Option<GuestStats>,
 }
 
 /// A running persistent feed. Clone the [`Arc`] returned by
@@ -281,6 +285,7 @@ impl ProcFeed {
                 last_kill: t.last_kill.clone(),
                 loaded: t.loaded,
                 memory: t.memory,
+                stats: t.stats.clone(),
             })
             .unwrap_or_default()
     }
@@ -410,6 +415,7 @@ fn drain(
             Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcSnapshot {
                 processes,
                 memory,
+                stats,
                 ..
             })) => {
                 let mut rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
@@ -419,6 +425,7 @@ fn drain(
                     t.loaded = true;
                     t.error = String::new();
                     t.memory = memory;
+                    t.stats = stats;
                     t.version += 1;
                 });
             }
@@ -426,6 +433,7 @@ fn drain(
                 upserts,
                 removals,
                 memory,
+                stats,
                 ..
             })) => {
                 let upserts: Vec<ProcessRow> = upserts.into_iter().map(Into::into).collect();
@@ -434,6 +442,9 @@ fn drain(
                     t.loaded = true;
                     if memory.is_some() {
                         t.memory = memory;
+                    }
+                    if stats.is_some() {
+                        t.stats = stats;
                     }
                     t.version += 1;
                 });

@@ -1,5 +1,5 @@
-//! MainPanel (PLAN.md P1.2.2): el rail (Terminal, Procesos, Diagnóstico y
-//! Recursos) + el área de trabajo `flex-1`; la tira de estado/acciones del
+//! MainPanel (PLAN.md P1.2.2): el rail (Terminal, Recursos y Diagnóstico) +
+//! el área de trabajo `flex-1`; la tira de estado/acciones del
 //! entorno vive arriba (delgada), conservando lo probado en P1-T (Preparar /
 //! Probar + la última línea de status). Layout adaptativo por
 //! `horizontal_size_class()`: en Regular (≥ 600 pt) el rail es la columna
@@ -12,14 +12,14 @@
 //! `hidden()` (`display:none` — el patrón de tabs de las guías): las
 //! sesiones del terminal sobreviven el cambio de sección, porque
 //! `terminal_panel` spawnea su primera sesión al montar y remontarla en
-//! cada switch spawnaría una por visita.
+//! cada switch spawnaría una por visita. El «Panel de recursos» (sección
+//! Recursos) reúne el monitor de NSH y el bloque de procesos.
 
 use arpia_engine::services::env::EnvState;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use crate::diagnostics;
-use crate::processes;
 use crate::resources;
 use crate::spike;
 use crate::store::{AppStore, env_tone};
@@ -27,22 +27,20 @@ use crate::terminal;
 use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
 use nsh_base::ButtonElement;
 
-/// Las secciones del rail (v1: Terminal, Procesos, Diagnóstico y
-/// Recursos — PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo
-/// real que agregar).
+/// Las secciones del rail (v1: Terminal, Recursos y Diagnóstico —
+/// PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo real que
+/// agregar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     /// La terminal multisesión (P1-T): el componente existente, sin
     /// cambios (P1.2.3).
     Terminal,
-    /// Los procesos del guest (P1.2.4).
-    Processes,
+    /// El Panel de recursos: monitor de NSH + CPU/RAM/núcleos del guest +
+    /// procesos en una sola vista (P1.2.4 + P1.4.3 + panel único).
+    Resources,
     /// Los cinco chequeos del plano 1:1 — store + daemon arpia-agent
     /// (P1.3a): la prueba en la app del cableado del agente.
     Diagnostics,
-    /// El monitor de rendimiento de NSH (FPS, refresco, frames
-    /// descartados y memoria de Arpía).
-    Resources,
 }
 
 /// El panel: tira de estado arriba, rail + área de trabajo abajo.
@@ -64,12 +62,6 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
                     .flex_1()
                     .style_when(move || section.get() != Section::Terminal, |s| s.hidden())
                     .child(terminal::terminal_panel(hub.clone())),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .style_when(move || section.get() != Section::Processes, |s| s.hidden())
-                    .child(processes::processes_panel()),
             )
             .child(
                 view()
@@ -173,25 +165,22 @@ fn rail(section: Signal<Section>) -> impl IntoElement {
             section,
             Section::Terminal,
             "Terminal",
+            "Terminal",
             IconName::Terminal,
         ))
         .child(rail_item(
             section,
-            Section::Processes,
-            "Procesos",
-            IconName::Cpu,
+            Section::Resources,
+            "Panel de recursos",
+            "Recursos",
+            IconName::Activity,
         ))
         .child(rail_item(
             section,
             Section::Diagnostics,
             "Diagnóstico",
+            "Diagnóstico",
             IconName::TriangleAlert,
-        ))
-        .child(rail_item(
-            section,
-            Section::Resources,
-            "Recursos",
-            IconName::Activity,
         ))
 }
 
@@ -202,18 +191,26 @@ fn rail_item(
     section: Signal<Section>,
     target: Section,
     label: &'static str,
+    compact_label: &'static str,
     icon: IconName,
 ) -> impl IntoElement {
     let compact = move || horizontal_size_class() == SizeClass::Compact;
     // Tab (icono sobre label, flex_1 para repartir el ancho) en Compact;
     // Row (fila de 48 pt a ancho completo) en Regular. Solo cambia el
     // tamaño del botón — el estado `selected` y el press son los mismos.
+    // En Compact el label puede acortarse para caber en 3 tabs; el
+    // accessibility_label conserva siempre el nombre completo.
     when(compact, move || {
-        view()
-            .flex_1()
-            .child(rail_button(section, target, label, icon, ButtonSize::Tab))
+        view().flex_1().child(rail_button(
+            section,
+            target,
+            compact_label,
+            label,
+            icon,
+            ButtonSize::Tab,
+        ))
     })
-    .otherwise(move || rail_button(section, target, label, icon, ButtonSize::Row))
+    .otherwise(move || rail_button(section, target, label, label, icon, ButtonSize::Row))
 }
 
 /// El botón del rail con el estado `selected` enlazado a la señal (la
@@ -222,12 +219,13 @@ fn rail_button(
     section: Signal<Section>,
     target: Section,
     label: &'static str,
+    accessibility_label: &'static str,
     icon: IconName,
     size: ButtonSize,
 ) -> ButtonElement {
     ui::button(ButtonVariant::Ghost, size, label)
         .icon(icon)
-        .accessibility_label(label)
+        .accessibility_label(accessibility_label)
         .on_press(move || section.set(target))
         .build()
         .selected(move || section.get() == target)

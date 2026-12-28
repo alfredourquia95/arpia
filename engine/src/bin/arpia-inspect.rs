@@ -40,8 +40,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use arpia_core::agent::{
-    ClientMessage, FrameError, GuestMemory, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProcessInfo,
-    ServerMessage, read_server_message, write_client_message, write_frame,
+    ClientMessage, FrameError, GuestMemory, GuestStats, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    ProcessInfo, ServerMessage, read_server_message, write_client_message, write_frame,
 };
 use arpia_core::path_resolver::WorkDirs;
 
@@ -2048,11 +2048,12 @@ fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value,
         let frame = wait_raw_frame(&d, Duration::from_millis(5000), |m| {
             matches!(m, ServerMessage::ProcSnapshot { id: Some(2), .. })
         })?;
-        let (count, top, ts, mut memory) = match frame {
+        let (count, top, ts, mut memory, mut stats) = match frame {
             ServerMessage::ProcSnapshot {
                 ts,
                 processes,
                 memory,
+                stats,
                 ..
             } => {
                 let count = processes.len();
@@ -2071,9 +2072,9 @@ fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value,
                         })
                     })
                     .collect();
-                (count, top, ts, memory)
+                (count, top, ts, memory, stats)
             }
-            _ => (0usize, Vec::new(), 0u64, None),
+            _ => (0usize, Vec::new(), 0u64, None, None),
         };
         let deadline = Instant::now() + Duration::from_millis(watch_ms);
         let mut deltas = 0u64;
@@ -2087,10 +2088,14 @@ fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value,
                     upserts: u,
                     removals: r,
                     memory: m,
+                    stats: s,
                     ..
                 })) => {
                     if m.is_some() {
                         memory = m;
+                    }
+                    if s.is_some() {
+                        stats = s;
                     }
                     deltas += 1;
                     upserts += u.len() as u64;
@@ -2118,6 +2123,7 @@ fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value,
             "snapshot_count": count,
             "top_by_rss": top,
             "guest_memory": memory,
+            "guest_stats": stats,
             "delta_frames": deltas,
             "upsert_events": upserts,
             "removal_events": removals,
@@ -2297,6 +2303,7 @@ fn ensure_tool_manifest(work: &Path) -> Result<(), String> {
 fn render_watch_frame(
     table: &BTreeMap<i32, ProcessInfo>,
     memory: Option<GuestMemory>,
+    stats: Option<&GuestStats>,
     delta_frames: u64,
     upsert_events: u64,
     removal_events: u64,
@@ -2335,6 +2342,39 @@ fn render_watch_frame(
             (1.0 - m.available_kb as f64 / m.total_kb as f64) * 100.0
         )),
         None => s.push_str("RAM guest: sin lectura de /proc/meminfo\n"),
+    }
+    match stats {
+        Some(st) => {
+            let cpu = st
+                .cpu_pct
+                .map(|c| format!("{c:.1} %"))
+                .unwrap_or_else(|| "–".into());
+            let load = st
+                .load_avg
+                .map(|[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"))
+                .unwrap_or_else(|| "–".into());
+            let mhz = st
+                .cpu_mhz
+                .map(|m| format!("{m:.0} MHz"))
+                .unwrap_or_else(|| "–".into());
+            let cores: Vec<String> = st
+                .per_core_pct
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("c{i} {p:.0}%"))
+                .collect();
+            s.push_str(&format!(
+                "CPU guest: {cpu} ({}/{} núcleos @ {mhz}) · load {load}{}\n",
+                st.per_core_pct.len(),
+                st.core_count,
+                if cores.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", cores.join(" "))
+                }
+            ));
+        }
+        None => s.push_str("CPU guest: sin lectura de /proc/stat\n"),
     }
     s.push_str(&format!(
         "{:>7} {:<16} {:<2} {:>6} {:>8} {:<7}\n",
@@ -2868,6 +2908,7 @@ fn payload_watch(work: &Path, wait_ms: u64, interval_ms: u64) -> Result<Value, S
     let tty = std::io::stdout().is_terminal();
     let mut table: BTreeMap<i32, ProcessInfo> = BTreeMap::new();
     let mut guest_memory: Option<GuestMemory> = None;
+    let mut guest_stats: Option<GuestStats> = None;
     let mut snapshot_count = 0usize;
     let mut delta_frames = 0u64;
     let mut upsert_events = 0u64;
@@ -2878,20 +2919,28 @@ fn payload_watch(work: &Path, wait_ms: u64, interval_ms: u64) -> Result<Value, S
     loop {
         match d.recv(Duration::from_millis(60)) {
             Ok(RawIn::Frame(ServerMessage::ProcSnapshot {
-                processes, memory, ..
+                processes,
+                memory,
+                stats,
+                ..
             })) => {
                 table = processes.into_iter().map(|p| (p.pid, p)).collect();
                 guest_memory = memory;
+                guest_stats = stats;
                 snapshot_count = table.len();
             }
             Ok(RawIn::Frame(ServerMessage::ProcDelta {
                 upserts: u,
                 removals: r,
                 memory,
+                stats,
                 ..
             })) => {
                 if memory.is_some() {
                     guest_memory = memory;
+                }
+                if stats.is_some() {
+                    guest_stats = stats;
                 }
                 delta_frames += 1;
                 upsert_events += u.len() as u64;
@@ -2923,6 +2972,7 @@ fn payload_watch(work: &Path, wait_ms: u64, interval_ms: u64) -> Result<Value, S
             render_watch_frame(
                 &table,
                 guest_memory,
+                guest_stats.as_ref(),
                 delta_frames,
                 upsert_events,
                 removal_events,
@@ -2957,6 +3007,7 @@ fn payload_watch(work: &Path, wait_ms: u64, interval_ms: u64) -> Result<Value, S
         "upsert_events": upsert_events,
         "removal_events": removal_events,
         "guest_memory": guest_memory,
+        "guest_stats": guest_stats,
         "window_error": window_error,
         "daemon_stderr_tail": stderr_tail,
     }))
@@ -2986,6 +3037,7 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
     let mut version = 0u64;
     let mut table_changes = 0u64;
     let mut guest_memory: Option<GuestMemory> = None;
+    let mut guest_stats: Option<GuestStats> = None;
     while Instant::now() < deadline {
         if feed.version() != last_version {
             last_version = feed.version();
@@ -2995,6 +3047,7 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
             loaded = table.loaded;
             version = table.version;
             guest_memory = table.memory;
+            guest_stats = table.stats.clone();
             table_changes += 1;
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -3028,6 +3081,7 @@ fn payload_sim(work: &Path, wait_ms: u64) -> Result<Value, String> {
         "total_rss_kb": total_rss_kb,
         "by_class": by_class,
         "guest_memory": guest_memory,
+        "guest_stats": guest_stats,
         "rows": json_rows,
     }))
 }

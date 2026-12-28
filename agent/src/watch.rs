@@ -23,7 +23,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 
 use arpia_core::agent::ServerMessage;
 
-use crate::procfs::{Sampler, read_meminfo};
+use crate::procfs::{Sampler, SystemSampler, read_meminfo};
 use crate::{WriterCmd, now_ms};
 
 /// Órdenes de control del hilo de watch.
@@ -55,6 +55,7 @@ const PROC_DIR: &str = "/proc";
 /// Loop del hilo de watch hasta [`Cmd::Stop`] o la muerte del canal.
 pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
     let mut sampler = Sampler::default();
+    let mut system = SystemSampler::default();
     let proc_dir = Path::new(PROC_DIR);
 
     // Suscripción activa: None = sin watch (solo se bloquea en ctrl).
@@ -73,13 +74,16 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
         // Snapshot inmediato de la (re)suscripción (nunca se pierde:
         // publish bloqueante, ver doc).
         let processes = sampler.snapshot(proc_dir, req.include_cpu, req.include_mem);
+        let memory = read_meminfo(proc_dir);
+        let stats = system.sample(proc_dir);
         if publish(
             &out,
             ServerMessage::ProcSnapshot {
                 id: req.id,
                 ts: now_ms(),
                 processes,
-                memory: read_meminfo(proc_dir),
+                memory,
+                stats: Some(stats),
             },
             false,
         ) {
@@ -91,6 +95,8 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
             match ctrl.recv_timeout(req.interval) {
                 Err(RecvTimeoutError::Timeout) => {
                     let delta = sampler.delta(proc_dir, req.include_cpu, req.include_mem);
+                    let memory = read_meminfo(proc_dir);
+                    let stats = system.sample(proc_dir);
                     if publish(
                         &out,
                         ServerMessage::ProcDelta {
@@ -98,7 +104,8 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
                             ts: now_ms(),
                             upserts: delta.upserts,
                             removals: delta.removals,
-                            memory: read_meminfo(proc_dir),
+                            memory,
+                            stats: Some(stats),
                         },
                         true,
                     ) {
@@ -127,7 +134,7 @@ pub(crate) fn run(ctrl: Receiver<Cmd>, out: SyncSender<WriterCmd>) {
 /// que usa `send` bloqueante (nunca se pierde; si el writer murió, el
 /// `Err` termina el watch).
 fn publish(out: &SyncSender<WriterCmd>, msg: ServerMessage, periodic: bool) -> bool {
-    let cmd = WriterCmd::Msg(msg);
+    let cmd = WriterCmd::Msg(Box::new(msg));
     if !periodic {
         // Snapshot: bloqueante, nunca se pierde.
         return out.send(cmd).is_err();

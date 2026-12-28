@@ -39,11 +39,11 @@
 //! muere entre el `read_dir` y el `open`): se **salta en silencio**, es el
 //! comportamiento normal del pseudo-filesystem.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
-use arpia_core::agent::{GuestMemory, ProcessInfo};
+use arpia_core::agent::{GuestMemory, GuestStats, ProcessInfo};
 
 /// USER_HZ de facto en Linux (ver doc del módulo: no hay API std portable
 /// para leerlo y no queremos deps de plataforma para el objetivo musl).
@@ -226,13 +226,16 @@ fn read_vm_rss_kb(proc_dir: &Path, pid: i32) -> Option<u64> {
     None
 }
 
-/// Memoria del guest desde `/proc/meminfo` (P1.4.3): `MemTotal` y
-/// `MemAvailable` en KiB. `None` si el archivo no se puede leer o le falta
-/// alguno de los dos campos (kernel sin `MemAvailable`).
+/// Memoria del guest desde `/proc/meminfo` (P1.4.3): `MemTotal`,
+/// `MemAvailable`, `SwapTotal` y `SwapFree` en KiB. `None` si el archivo
+/// no se puede leer o le falta `MemTotal`/`MemAvailable` (kernel sin
+/// `MemAvailable`).
 pub(crate) fn read_meminfo(proc_dir: &Path) -> Option<GuestMemory> {
     let text = std::fs::read_to_string(proc_dir.join("meminfo")).ok()?;
     let mut total_kb = None;
     let mut available_kb = None;
+    let mut swap_total_kb = 0u64;
+    let mut swap_free_kb = 0u64;
     for line in text.lines() {
         let Some((key, rest)) = line.split_once(':') else {
             continue;
@@ -247,6 +250,8 @@ pub(crate) fn read_meminfo(proc_dir: &Path) -> Option<GuestMemory> {
         match key {
             "MemTotal" => total_kb = Some(kb),
             "MemAvailable" => available_kb = Some(kb),
+            "SwapTotal" => swap_total_kb = kb,
+            "SwapFree" => swap_free_kb = kb,
             _ => {}
         }
     }
@@ -255,5 +260,200 @@ pub(crate) fn read_meminfo(proc_dir: &Path) -> Option<GuestMemory> {
     Some(GuestMemory {
         total_kb,
         available_kb: available_kb.min(total_kb),
+        swap_total_kb,
+        swap_free_kb: swap_free_kb.min(swap_total_kb),
     })
+}
+
+/// Contadores crudos de CPU de una muestra de `/proc/stat`: `(busy,
+/// total)` en ticks (total = suma de los primeros 8 campos; busy = total
+/// − idle − iowait). El global `cpu` y cada `cpuN` se guardan por
+/// separado.
+#[derive(Debug, Default, PartialEq)]
+struct SystemCounters {
+    total: (u64, u64),
+    cores: BTreeMap<u32, (u64, u64)>,
+}
+
+/// Estado entre muestras de las métricas globales del guest (panel de
+/// recursos, Fase A). El CPU es un delta entre dos lecturas de
+/// `/proc/stat`; el resto (load, frecuencia) se lee fresco en cada
+/// muestra.
+#[derive(Debug, Default)]
+pub(crate) struct SystemSampler {
+    prev: Option<SystemCounters>,
+}
+
+impl SystemSampler {
+    /// Lee `/proc` y devuelve las métricas globales del guest. En la
+    /// primera muestra `cpu_pct`/`per_core_pct` van vacíos (no hay
+    /// baseline); desde la segunda son el % del intervalo.
+    pub(crate) fn sample(&mut self, proc_dir: &Path) -> GuestStats {
+        let now = read_cpu_counters(proc_dir);
+        let (cpu_pct, per_core_pct) = match (&self.prev, &now) {
+            (Some(prev), Some(now)) => delta_pcts(prev, now),
+            _ => (None, Vec::new()),
+        };
+        let core_count = now.as_ref().map_or(0, |c| c.cores.len() as u32);
+        self.prev = now;
+        GuestStats {
+            cpu_pct,
+            per_core_pct,
+            core_count,
+            load_avg: read_loadavg(proc_dir),
+            cpu_mhz: read_cpu_mhz(proc_dir),
+        }
+    }
+}
+
+/// `(busy, total)` del delta entre dos contadores, en % 0–100. `None` si
+/// no hubo avance (contador reiniciado o muestra idéntica).
+fn delta_pct(prev: (u64, u64), now: (u64, u64)) -> Option<f64> {
+    let (prev_busy, prev_total) = prev;
+    let (now_busy, now_total) = now;
+    if now_total <= prev_total || now_busy < prev_busy {
+        return None;
+    }
+    let d_total = (now_total - prev_total) as f64;
+    let d_busy = (now_busy - prev_busy) as f64;
+    if d_total <= 0.0 {
+        return None;
+    }
+    Some((d_busy / d_total * 100.0).clamp(0.0, 100.0))
+}
+
+/// Delta global y por núcleo entre dos muestras de `/proc/stat`. El
+/// vector por núcleo se devuelve vacío si algún núcleo no tiene delta
+/// válido (hotplug): preferimos «sin lectura» a un 0 % engañoso.
+fn delta_pcts(prev: &SystemCounters, now: &SystemCounters) -> (Option<f64>, Vec<f64>) {
+    let cpu_pct = delta_pct(prev.total, now.total);
+    let mut per_core = Vec::with_capacity(now.cores.len());
+    let mut complete = !now.cores.is_empty();
+    for (idx, now_counts) in &now.cores {
+        match prev
+            .cores
+            .get(idx)
+            .and_then(|prev_counts| delta_pct(*prev_counts, *now_counts))
+        {
+            Some(pct) => per_core.push(pct),
+            None => {
+                complete = false;
+                break;
+            }
+        }
+    }
+    if !complete {
+        per_core.clear();
+    }
+    (cpu_pct, per_core)
+}
+
+/// Lee `/proc/stat` y devuelve los contadores global (`cpu`) y por
+/// núcleo (`cpuN`). Los primeros 8 campos (user…steal) suman el total;
+/// idle + iowait es ocioso. `guest`/`guest_nice` se omiten porque el
+/// kernel ya los cuenta en user/nice.
+fn read_cpu_counters(proc_dir: &Path) -> Option<SystemCounters> {
+    let text = std::fs::read_to_string(proc_dir.join("stat")).ok()?;
+    let mut total = None;
+    let mut cores = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(label) = parts.next() else {
+            continue;
+        };
+        let Some(fields) = parts
+            .take(8)
+            .map(|v| v.parse::<u64>().ok())
+            .collect::<Option<Vec<u64>>>()
+        else {
+            continue;
+        };
+        if fields.len() < 4 {
+            continue;
+        }
+        let total_all: u64 = fields.iter().sum();
+        let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+        let busy = total_all.saturating_sub(idle);
+        if label == "cpu" {
+            total = Some((busy, total_all));
+        } else if let Some(idx) = label
+            .strip_prefix("cpu")
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            cores.insert(idx, (busy, total_all));
+        }
+    }
+    Some(SystemCounters {
+        total: total?,
+        cores,
+    })
+}
+
+/// Parsea un número decimal de `/proc` aceptando coma o punto: algunos
+/// kernels/locales imprimen `loadavg`/`cpu MHz` con coma (`6,30`).
+fn parse_decimal(text: &str) -> Option<f64> {
+    let normalized = text.trim().replace(',', ".");
+    let value = normalized.parse::<f64>().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// `[load1, load5, load15]` de `/proc/loadavg`; `None` si no se puede
+/// leer o los tres números no son finitos.
+fn read_loadavg(proc_dir: &Path) -> Option<[f64; 3]> {
+    let text = std::fs::read_to_string(proc_dir.join("loadavg")).ok()?;
+    let mut nums = text
+        .split_whitespace()
+        .take(3)
+        .map(parse_decimal)
+        .collect::<Option<Vec<f64>>>()?;
+    if nums.len() != 3 {
+        return None;
+    }
+    Some([nums.remove(0), nums.remove(0), nums.remove(0)])
+}
+
+/// Frecuencia media actual de los núcleos en MHz: `cpu MHz` de
+/// `/proc/cpuinfo` y, si no está, `cpufreq/scaling_cur_freq` de
+/// `/sys/devices/system/cpu/cpu*/` (kHz → MHz). Best-effort: en Android
+/// el sysfs suele estar denegado y devuelve `None`.
+fn read_cpu_mhz(proc_dir: &Path) -> Option<f64> {
+    let mut values = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(proc_dir.join("cpuinfo")) {
+        for line in text.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            if key.trim() == "cpu MHz"
+                && let Some(mhz) = parse_decimal(rest)
+                && mhz > 0.0
+            {
+                values.push(mhz);
+            }
+        }
+    }
+    if values.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu")
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(suffix) = name.strip_prefix("cpu") else {
+                continue;
+            };
+            if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("cpufreq/scaling_cur_freq"))
+                && let Ok(khz) = text.trim().parse::<f64>()
+                && khz.is_finite()
+                && khz > 0.0
+            {
+                values.push(khz / 1000.0);
+            }
+        }
+    }
+    if values.is_empty() {
+        return None;
+    }
+    Some(values.iter().sum::<f64>() / values.len() as f64)
 }

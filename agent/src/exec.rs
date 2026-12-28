@@ -95,11 +95,11 @@ pub(crate) fn spawn(out: &SyncSender<WriterCmd>, req: Request) {
     if handle.is_err() {
         // El hilo no pudo crearse (agotamiento de recursos del guest):
         // reportar como error de IO en vez de dejar un resultado silencioso.
-        let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+        let _ = out.send(WriterCmd::Msg(Box::new(ServerMessage::Error {
             id: err_id,
             code: error_codes::IO.to_owned(),
             message: "no se pudo crear el hilo de exec".to_owned(),
-        }));
+        })));
     }
 }
 
@@ -128,11 +128,11 @@ fn run(out: &SyncSender<WriterCmd>, req: Request) {
             // Spawn imposible (binario inexistente, permisos…): el contrato
             // pide `ExecResult`, pero sin child no hay stdout/code que
             // reportar; `Error { io }` es la señal honesta para la UI.
-            let _ = out.send(WriterCmd::Msg(ServerMessage::Error {
+            let _ = out.send(WriterCmd::Msg(Box::new(ServerMessage::Error {
                 id: req.id,
                 code: error_codes::IO.to_owned(),
                 message: format!("no se pudo spawn {:?}: {err}", req.cmd),
-            }));
+            })));
             return;
         }
     };
@@ -161,7 +161,7 @@ fn run(out: &SyncSender<WriterCmd>, req: Request) {
     let duration_ms = started.elapsed().as_millis() as u64;
     let code = status.and_then(|status| status.code());
 
-    let _ = out.send(WriterCmd::Msg(ServerMessage::ExecResult {
+    let _ = out.send(WriterCmd::Msg(Box::new(ServerMessage::ExecResult {
         id: req.id,
         code,
         killed,
@@ -171,7 +171,7 @@ fn run(out: &SyncSender<WriterCmd>, req: Request) {
         // P1.5.3: el flag solo viaja cuando hubo truncación (None = no).
         stdout_truncated: stdout_truncated.then_some(true),
         stderr_truncated: stderr_truncated.then_some(true),
-    }));
+    })));
 }
 
 /// Sondeo `try_wait` con suelo de timeout: al vencer, `kill(-pgid,

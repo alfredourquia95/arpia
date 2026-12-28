@@ -72,7 +72,9 @@ pub struct ProcessInfo {
 /// Memoria del guest leída de `/proc/meminfo` (PLAN.md P1.4.3). En un
 /// guest uProot `/proc` es el del kernel del dispositivo: es la memoria
 /// que el guest puede usar de verdad, criterio «coincide con
-/// `/proc/meminfo`».
+/// `/proc/meminfo`». `swap_*` se añadió con el panel de recursos
+/// (Fase A): 0 cuando el guest no tiene swap o un agente previo no lo
+/// mandaba (`serde(default)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMemory {
     /// `MemTotal` en KiB.
@@ -80,6 +82,40 @@ pub struct GuestMemory {
     /// `MemAvailable` en KiB (lo que el kernel estima disponible sin
     /// paginar).
     pub available_kb: u64,
+    /// `SwapTotal` en KiB (`0` si no hay swap).
+    #[serde(default)]
+    pub swap_total_kb: u64,
+    /// `SwapFree` en KiB (`0` si no hay swap).
+    #[serde(default)]
+    pub swap_free_kb: u64,
+}
+
+/// Métricas globales del guest leídas de `/proc` (panel de recursos,
+/// Fase A): CPU total y por núcleo (delta de `/proc/stat`), load average
+/// y frecuencia media (`/proc/cpuinfo`, con `/sys` como fallback).
+/// Opcional en snapshot/delta para seguir hablando con agentes previos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuestStats {
+    /// % de CPU del guest en el intervalo desde la muestra anterior
+    /// (0–100, todos los núcleos); `None` en la primera muestra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<f64>,
+    /// % por núcleo (0–100), mismo orden que `cpu0..cpuN`; vacío hasta
+    /// tener la segunda muestra o si el contador de algún núcleo no da
+    /// un delta válido.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_core_pct: Vec<f64>,
+    /// Número de núcleos que reporta `/proc/stat` (`0` si no se pudo leer).
+    #[serde(default)]
+    pub core_count: u32,
+    /// `[load1, load5, load15]` de `/proc/loadavg`; `None` si no se pudo
+    /// leer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_avg: Option<[f64; 3]>,
+    /// Frecuencia media actual en MHz (`cpuinfo`/cpufreq); `None` si no
+    /// está disponible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_mhz: Option<f64>,
 }
 
 /// Mutaciones de filesystem que el daemon puede hacer en nombre de la UI.
@@ -333,6 +369,10 @@ pub enum ServerMessage {
         /// hablando con agentes previos a P1.4.3.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory: Option<GuestMemory>,
+        /// Métricas globales del guest (`/proc/stat`, `/proc/loadavg`,
+        /// `cpuinfo`); `None` con agentes previos al panel de recursos.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<GuestStats>,
     },
     /// Cambio de la tabla desde el último frame (nace/muere/cambia).
     #[serde(rename = "proc/delta")]
@@ -350,6 +390,10 @@ pub enum ServerMessage {
         /// Opcional: los agentes previos a P1.4.3 no lo mandan.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory: Option<GuestMemory>,
+        /// Métricas globales del guest al momento del delta. Opcional:
+        /// los agentes previos al panel de recursos no lo mandan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<GuestStats>,
     },
     /// Progreso normalizado de apt/dpkg (P1.3c).
     #[serde(rename = "apt/progress")]

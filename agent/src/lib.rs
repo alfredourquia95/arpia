@@ -108,7 +108,7 @@ const CAPABILITIES: [&str; 4] = ["hello", "ping", "proc", "exec"];
 /// del canal para saber que debe flush-ear y morir.
 pub(crate) enum WriterCmd {
     /// Un mensaje de protocolo listo para serializar y framear.
-    Msg(ServerMessage),
+    Msg(Box<ServerMessage>),
     /// Orden de parada: flush final y salida del hilo escritor.
     Stop,
 }
@@ -256,7 +256,7 @@ where
                     // omitirse en silencio (política de capacidades, doc del
                     // módulo). El `id` de la petición se ecoa para que el
                     // cliente correlacione el error con su waiter.
-                    let _ = msg_tx.send(WriterCmd::Msg(not_implemented(&other)));
+                    let _ = msg_tx.send(WriterCmd::Msg(Box::new(not_implemented(&other))));
                 }
                 Err(err) => {
                     match &err {
@@ -305,7 +305,7 @@ where
 /// backpressure honesta para respuestas que no se pueden perder. La
 /// conflation de los deltas periódicos vive en [`watch::publish`].
 fn send(tx: &SyncSender<WriterCmd>, msg: ServerMessage) {
-    let _ = tx.send(WriterCmd::Msg(msg));
+    let _ = tx.send(WriterCmd::Msg(Box::new(msg)));
 }
 
 /// Error `not_implemented` con el milestone que trae cada superficie diferida.

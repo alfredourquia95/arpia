@@ -17,6 +17,8 @@
 mod badge;
 mod button;
 mod card;
+mod format;
+mod glass;
 mod icon;
 mod input;
 mod meter;
@@ -25,9 +27,11 @@ mod status;
 pub use badge::{BadgeTone, badge};
 pub use button::{ButtonBuilder, ButtonSize, ButtonVariant, button};
 pub use card::card;
+pub use format::{format_bytes, format_kb};
+pub use glass::{chart_color, glass_bar, glass_card, surface};
 pub use icon::{IconName, icon};
 pub use input::{InputBuilder, input};
-pub use meter::{progress_bar, ring_gauge};
+pub use meter::{meter_bar, progress_bar, ring_gauge, ring_gauge_sized};
 pub use status::status_dot;
 
 use nsh_base::theme;

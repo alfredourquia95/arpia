@@ -1,59 +1,68 @@
-//! The processes section (PLAN.md P1.2.4, data source upgraded in
-//! P1.3b): the guest's process table fed by the engine's persistent
-//! `proc/watch` subscription ([`ProcFeed`]) — real deltas from the guest
-//! daemon instead of a 3 s `sed` scrape — refreshed by an engine-thread
-//! drainer that projects each new version into the panel's signals.
-//! v1.1 adds the RAM column and per-row close (two-tap confirm, SIGTERM
-//! via `proc/kill`); v1.2 adds the status line (active count + total
-//! RAM) and rewrites the close button as ONE stable button — the
-//! two-branch `when/otherwise` rebuild dropped the second tap. v1.3
-//! (P1.4.4b) treats zombie rows (state `Z`) as dead: out of the active
-//! count, name dimmed, and the ✕ replaced by `–` — a zombie ignores
-//! every signal; only its parent can reap it. v1.4 (P1.4.4c) labels
-//! rows by kind: Arpía's own process always shows (`… · app`, real RSS
-//! injected by the feed with pid 0), daemon/uproot infra rows are dimmed
-//! and drop the ✕ — only live guest rows that are not the guest init
-//! (pid 1) are closable. v1.5 (P1.4.3) adds the guest RAM strip: the
-//! daemon's `/proc/meminfo` reading (`GuestMemory`) under the counter,
-//! with the used-percentage ring gauge and the available/total readout.
-//! The table adapts to compact width (horizontal size class): narrower
-//! columns, smaller gaps and the `Est` header.
+//! El bloque de procesos del Panel de recursos (PLAN.md P1.2.4, data
+//! source P1.3b; integrado al panel único en la Fase A). Conserva todo lo
+//! validado en tablet: feed persistente (`ProcFeed`) con drainer de 500 ms,
+//! clasificación por clase (`RowKind`), contador de activos y RAM,
+//! resultado del último kill, dos toques para matar y la regla única
+//! [`ProcessRow::closable`] (solo guest vivos que no sean el init).
 //!
-//! The feed starts once per process (the panel stays mounted (hidden)
-//! across section switches) and repairs its connection forever; while it
-//! reconnects, the last known rows stay visible under the error line.
+//! Añade lo pedido para el panel:
+//! - **Filtro por clase** (Todos/guest/app/daemon/uproot) y **orden**
+//!   (CPU/RAM/Nombre descendente; empates por pid) con chips visibles y
+//!   reversibles.
+//! - **Barras con degradado** por fila: CPU con el color de la clase y RAM
+//!   con `primary` (el valor numérico va al lado, la barra es apoyo).
+//! - **Agregados por clase**: count, suma de CPU% y RSS, con dot de color.
+//! - Filas **adaptativas**: Regular de una línea (columnas flexibles) y
+//!   Compact de dos líneas con etiquetas CPU/RAM propias.
+//! - La lista usa `ListViewport::Parent`: el scroll es el del panel (sin
+//!   scroll anidado) y el listado virtualiza igual.
 
+use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use arpia_core::agent::GuestMemory;
+use arpia_core::agent::{GuestMemory, GuestStats};
 use arpia_engine::services::env::work_dir;
 use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow, RowKind};
-use nsh_base::{button, theme};
+use nsh_base::{ButtonElement, button, theme};
 use nsh_core::prelude::*;
 
-use crate::ui;
+use crate::ui::{self, ButtonSize, ButtonVariant};
 
-/// The shared feed: one persistent connection, deltas at 500 ms,
-/// respawn with backoff inside the engine.
+/// El feed compartido: una conexión persistente, deltas cada 500 ms,
+/// respawn con backoff dentro del motor.
 static FEED: OnceLock<Arc<ProcFeed>> = OnceLock::new();
 
-/// The feed, started on first call: the engine thread owns the daemon
-/// connection until the app exits. Before the environment is ready the
-/// feed reports the missing prerequisite (the boot-run prepare fixes it)
-/// and the panel shows the message.
 fn feed() -> Arc<ProcFeed> {
     FEED.get_or_init(|| ProcFeed::start(&work_dir())).clone()
 }
 
-/// The processes screen: a header with the lanes (PID | name | CPU% |
-/// state), the error line when the feed isn't healthy, and the
-/// virtualized list. The feed pushes deltas itself — v1 has no manual
-/// refresh (a button that only repeats what the subscription already
-/// does would be a handler that does nothing, DESIGN.md §2). Fixed lanes
-/// keep the numbers aligned (DESIGN.md §5 "Spacing"); the PID column is
-/// monospace (tabular numbers).
-pub fn processes_panel() -> impl IntoElement {
+/// El estado proyectado del feed en señales NSH: lo crea
+/// [`start_feed`] una vez (el panel queda montado aunque esté oculto) y
+/// lo consumen tanto el panel (CPU/RAM/stats) como el bloque de procesos.
+#[derive(Clone, Copy)]
+pub struct FeedState {
+    /// Filas del guest + la fila propia de Arpía (pid 0), ordenadas por
+    /// pid en el feed (el orden visible lo aplica el panel).
+    pub rows: Signal<Vec<ProcessRow>>,
+    /// Último error de conexión/suscripción (vacío = sano).
+    pub error: Signal<String>,
+    /// Resultado del último kill (visible hasta el siguiente).
+    pub last_kill: Signal<String>,
+    /// `true` cuando llegó el primer snapshot.
+    pub loaded: Signal<bool>,
+    /// Última lectura de `/proc/meminfo` del guest.
+    pub memory: Signal<Option<GuestMemory>>,
+    /// Últimas métricas globales del guest (`/proc/stat`, `/proc/loadavg`,
+    /// frecuencia).
+    pub stats: Signal<Option<GuestStats>>,
+}
+
+/// Arranca el drainer del feed (500 ms) y devuelve las señales que
+/// proyecta. Cada tabla nueva se copia una sola vez; `memory` y `stats`
+/// solo se escriben cuando cambian (los medidores no se re-ejecutan con
+/// la misma lectura).
+pub fn start_feed() -> FeedState {
     let feed = feed();
     let feed_drainer = Arc::clone(&feed);
     let rows = signal(Vec::<ProcessRow>::new());
@@ -61,15 +70,9 @@ pub fn processes_panel() -> impl IntoElement {
     let last_kill = signal(String::new());
     let loaded = signal(false);
     let version = signal(0_u64);
-    // Memoria del guest (`/proc/meminfo` vía el agente, P1.4.3): el
-    // drainer solo la escribe cuando cambia, así el medidor no se
-    // re-ejecuta cada 500 ms con la misma lectura.
     let memory = signal(None::<GuestMemory>);
-    // The pid whose close button is armed for a second tap (two-tap
-    // confirm: a dense list makes one-tap kills too easy to fire).
-    let confirm = signal(None::<u32>);
+    let stats = signal(None::<GuestStats>);
 
-    // Engine-thread drainer: 500 ms, one signal write per feed version.
     set_interval(Duration::from_millis(500), move || {
         if feed_drainer.version() == version.get_untracked() {
             return;
@@ -82,436 +85,605 @@ pub fn processes_panel() -> impl IntoElement {
         if memory.get_untracked() != table.memory {
             memory.set(table.memory);
         }
+        if stats.get_untracked() != table.stats {
+            stats.set(table.stats);
+        }
         version.set(table.version);
     });
 
-    // El % en uso y el tono del anillo leen la señal de memoria (bindings
-    // para el medidor: reaccionan solos cuando llega una lectura nueva).
-    let used_pct = move || {
-        memory.with(|m| {
-            m.map_or(0.0, |m| {
-                if m.total_kb == 0 {
-                    return 0.0;
-                }
-                let used = m.total_kb.saturating_sub(m.available_kb);
-                (used as f64 / m.total_kb as f64 * 100.0) as f32
-            })
-        })
-    };
-    let memory_tone = move || {
-        let pct = used_pct();
-        if pct >= 90.0 {
-            theme().destructive
-        } else if pct >= 70.0 {
-            theme().color("warning").unwrap_or(theme().muted)
-        } else {
-            theme().primary
+    FeedState {
+        rows,
+        error,
+        last_kill,
+        loaded,
+        memory,
+        stats,
+    }
+}
+
+/// El criterio de orden visible (todos descendentes salvo Nombre).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKey {
+    Cpu,
+    Ram,
+    Name,
+}
+
+/// Agregado de una clase para la tira de clasificación.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ClassAgg {
+    count: u32,
+    cpu_pct: f64,
+    rss_kb: u64,
+}
+
+fn kind_index(kind: RowKind) -> usize {
+    match kind {
+        RowKind::Guest => 0,
+        RowKind::App => 1,
+        RowKind::Daemon => 2,
+        RowKind::Uproot => 3,
+    }
+}
+
+/// El color de serie de cada clase (tokens `chart-1..4`): guest aqua,
+/// app cielo, daemon violeta, uproot menta. Con el dot + el texto de la
+/// clase, el color nunca es la única señal (DESIGN.md §5).
+pub(crate) fn kind_color(kind: RowKind) -> AdaptiveColor {
+    match kind {
+        RowKind::Guest => ui::chart_color(1),
+        RowKind::App => ui::chart_color(2),
+        RowKind::Daemon => ui::chart_color(3),
+        RowKind::Uproot => ui::chart_color(4),
+    }
+}
+
+fn class_aggs(rows: &[ProcessRow]) -> [ClassAgg; 4] {
+    let mut aggs = [ClassAgg::default(); 4];
+    for row in rows {
+        if row.is_dead() {
+            continue;
         }
-    };
+        let agg = &mut aggs[kind_index(row.kind)];
+        agg.count += 1;
+        agg.cpu_pct += row.cpu_pct.unwrap_or(0.0);
+        agg.rss_kb += row.mem_rss_kb.unwrap_or(0);
+    }
+    aggs
+}
+
+fn cmp_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
+    let av = a.unwrap_or(-1.0);
+    let bv = b.unwrap_or(-1.0);
+    bv.total_cmp(&av)
+}
+
+fn visible_rows(rows: &[ProcessRow], filter: Option<RowKind>, sort: SortKey) -> Vec<ProcessRow> {
+    let mut out: Vec<ProcessRow> = rows
+        .iter()
+        .filter(|row| filter.is_none_or(|kind| row.kind == kind))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let primary = match sort {
+            SortKey::Cpu => cmp_f64_desc(a.cpu_pct, b.cpu_pct),
+            SortKey::Ram => b.mem_rss_kb.unwrap_or(0).cmp(&a.mem_rss_kb.unwrap_or(0)),
+            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        };
+        primary.then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
+}
+
+/// El bloque de procesos dentro del Panel de recursos: cabecera con
+/// contador y controles (clase/orden), líneas de error/kill, tira de
+/// agregados por clase, cabecera de columnas (Regular) y lista
+/// virtualizada.
+pub fn processes_block(state: FeedState) -> impl IntoElement {
+    let FeedState {
+        rows,
+        error,
+        last_kill,
+        loaded,
+        memory,
+        stats: _,
+    } = state;
+    let feed = feed();
+    let confirm = signal(None::<u32>);
+    let filter = signal(None::<RowKind>);
+    let sort = signal(SortKey::Cpu);
     let compact = move || horizontal_size_class() == SizeClass::Compact;
 
-    view()
-        .flex_1()
-        .flex_col()
-        .bg(move || theme().background)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .style_with(move |s| {
-                    if compact() {
-                        s.gap_1().px_2()
-                    } else {
-                        s.gap_3().px_3()
-                    }
-                })
-                .py_2()
-                .bg(move || theme().card)
-                .child(
-                    text("PID")
-                        .style_with(move |s| {
-                            if compact() {
-                                s.w(px(40.0))
-                            } else {
-                                s.w(px(64.0))
-                            }
-                        })
+    let visible = computed(move || {
+        let filter = filter.get();
+        let sort = sort.get();
+        rows.with(|r| visible_rows(r, filter, sort))
+    });
+    let aggregates = computed(move || rows.with(|r| class_aggs(r)));
+    let summary = move || {
+        rows.with(|r| {
+            let active = r.iter().filter(|p| !p.is_dead()).count();
+            let kb: u64 = r.iter().filter_map(|p| p.mem_rss_kb).sum();
+            format!("{active} procesos activos · {} en RAM", ui::format_kb(kb))
+        })
+    };
+
+    ui::surface(
+        view()
+            .flex_col()
+            .w_full()
+            .child(
+                view()
+                    .flex_col()
+                    .gap_2()
+                    .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
+                    .py_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text("Procesos")
+                                    .text_size(px(16.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(summary)
+                                    .flex_1()
+                                    .min_w(px(170.0))
+                                    .text_size(px(12.0))
+                                    .font_family("monospace")
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(controls_label("Clase"))
+                            .child(filter_chip("Todos", filter, None))
+                            .child(filter_chip("guest", filter, Some(RowKind::Guest)))
+                            .child(filter_chip("app", filter, Some(RowKind::App)))
+                            .child(filter_chip("daemon", filter, Some(RowKind::Daemon)))
+                            .child(filter_chip("uproot", filter, Some(RowKind::Uproot))),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(controls_label("Orden"))
+                            .child(sort_chip("CPU", sort, SortKey::Cpu))
+                            .child(sort_chip("RAM", sort, SortKey::Ram))
+                            .child(sort_chip("Nombre", sort, SortKey::Name)),
+                    ),
+            )
+            .child(when(
+                move || !last_kill.get().is_empty(),
+                move || {
+                    text(move || last_kill.get())
                         .text_size(px(12.0))
                         .font_family("monospace")
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text("Nombre")
-                        .flex_1()
+                        .px_3()
+                        .py_1()
+                        .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(when(
+                move || !error.get().is_empty(),
+                move || {
+                    text(move || error.get())
                         .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text("CPU")
-                        .style_with(move |s| {
-                            if compact() {
-                                s.w(px(40.0))
-                            } else {
-                                s.w(px(56.0))
-                            }
-                        })
-                        .text_size(px(12.0))
-                        .font_family("monospace")
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text("RAM")
-                        .style_with(move |s| {
-                            if compact() {
-                                s.w(px(44.0))
-                            } else {
-                                s.w(px(64.0))
-                            }
-                        })
-                        .text_size(px(12.0))
-                        .font_family("monospace")
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(move || {
-                        if compact() {
-                            "Est".to_owned()
-                        } else {
-                            "Estado".to_owned()
-                        }
-                    })
-                    .style_with(move |s| {
-                        if compact() {
-                            s.w(px(32.0))
-                        } else {
-                            s.w(px(48.0))
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_family("monospace")
-                    .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text("")
-                        .style_with(move |s| {
-                            if compact() {
-                                s.w(px(32.0))
-                            } else {
-                                s.w(px(36.0))
-                            }
-                        })
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
-                .py_1()
-                .bg(move || theme().card)
-                .child(
-                    // Contador vivo (pedido del usuario): cuántos procesos
-                    // hay activos y la RAM total que consumen — al matar un
-                    // proceso la fila desaparece Y este total baja, la forma
-                    // de verificar que el kill quedó aplicado. Los zombies
-                    // (estado `Z`, P1.4.4b) no cuentan como activos: ya no
-                    // consumen nada, esperan a que su padre los reapiente.
-                    text(move || {
-                        let (count, ram_mb) = rows.with(|r| {
-                            let kb: u64 = r.iter().filter_map(|p| p.mem_rss_kb).sum();
-                            let active = r.iter().filter(|p| !p.is_dead()).count();
-                            (active, kb / 1024)
-                        });
-                        format!("{count} procesos activos · {ram_mb} MB en RAM")
-                    })
-                    .text_size(px(12.0))
-                    .font_family("monospace")
-                    .text_color(move || theme().muted_foreground),
-                ),
-        )
-        // P1.4.3: memoria del guest — anillo de % en uso + disponibles/total.
-        .child(guest_memory_strip(memory, loaded, used_pct, memory_tone))
-        .child(when(
-            move || !last_kill.get().is_empty(),
-            move || {
-                // P1.4.4e: resultado del último kill siempre visible —
-                // instrumentación para diagnosticar sin logs: estado
-                // del ack (gone/killed/zombie/alive), error o latencia.
-                text(move || last_kill.get())
-                    .text_size(px(12.0))
-                    .font_family("monospace")
-                    .px_3()
-                    .py_1()
-                    .text_color(move || theme().muted_foreground)
-            },
-        ))
-        .child(when(
-            move || !error.get().is_empty(),
-            move || {
-                text(move || error.get())
-                    .text_size(px(12.0))
+                        .px_3()
+                        .py_2()
+                        .text_color(move || theme().destructive)
+                },
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
+                    .py_2()
+                    .bg(move || theme().muted.opacity(0.3))
+                    .child(legend_item(RowKind::Guest, aggregates))
+                    .child(legend_item(RowKind::App, aggregates))
+                    .child(legend_item(RowKind::Daemon, aggregates))
+                    .child(legend_item(RowKind::Uproot, aggregates)),
+            )
+            .child(
+                view()
+                    .style_when(compact, |s| s.hidden())
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .px_3()
                     .py_2()
-                    .text_color(move || theme().destructive)
-            },
-        ))
-        .child(when(
-            move || !loaded.get() && error.get().is_empty(),
-            || {
-                text("Cargando procesos…")
-                    .text_size(px(13.0))
-                    .p_3()
-                    .text_color(move || theme().muted_foreground)
-            },
-        ))
-        .child(
-            list(
-                move || rows.with(Vec::len),
-                move |at| {
-                    // The row's process, memoized so the bindings below
-                    // run only when it changes.
-                    let row = computed(move || rows.with(|r| r.get(at.index()).cloned()));
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .style_with(move |s| {
-                            if compact() {
-                                s.gap_1().px_2()
-                            } else {
-                                s.gap_3().px_3()
-                            }
-                        })
-                        .h(px(36.0))
-                        .child(
-                            text(move || {
-                                row.with(|r| {
-                                    r.as_ref().map(|r| {
-                                        // pid 0 = fila propia inyectada
-                                        // por el feed (P1.4.4c): no es un
-                                        // pid de /proc, se marca con `–`.
-                                        if r.pid == 0 {
-                                            "–".to_owned()
-                                        } else {
-                                            r.pid.to_string()
-                                        }
-                                    })
-                                })
-                                .unwrap_or_default()
-                            })
-                            .style_with(move |s| {
-                                if compact() {
-                                    s.w(px(40.0))
-                                } else {
-                                    s.w(px(64.0))
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_family("monospace")
-                            .text_color(move || theme().foreground),
-                        )
-                        .child(
-                            text(move || {
-                                row.with(|r| {
-                                    r.as_ref().map(|r| {
-                                        // P1.4.4c: la propia Arpía se
-                                        // etiqueta "· app" para
-                                        // identificarse de un vistazo
-                                        // (pedido del usuario: "un
-                                        // proceso que diga arpia").
-                                        if r.kind == RowKind::App {
-                                            format!("{} · app", r.name)
-                                        } else {
-                                            r.name.clone()
-                                        }
-                                    })
-                                })
-                                .unwrap_or_default()
-                            })
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(13.0))
-                            // Muerto (Z) o infra (daemon/uproot): nombre
-                            // atenuado. La app y los guests: normal.
-                            .text_color(move || {
-                                let muted = row.with(|r| {
-                                    r.as_ref().is_some_and(|r| {
-                                        r.is_dead()
-                                            || r.kind == RowKind::Daemon
-                                            || r.kind == RowKind::Uproot
-                                    })
-                                });
-                                if muted {
-                                    theme().muted_foreground
-                                } else {
-                                    theme().foreground
-                                }
-                            }),
-                        )
-                        .child(
-                            text(move || {
-                                row.with(|r| {
-                                    r.as_ref().and_then(|r| r.cpu_pct).map(|cpu| {
-                                        // One decimal, capped display: 100.0
-                                        // is one core (the daemon measures
-                                        // relative to one core).
-                                        format!("{:>4.1}%", cpu.min(999.9))
-                                    })
-                                })
-                                .unwrap_or_else(|| "   –".to_owned())
-                            })
-                            .style_with(move |s| {
-                                if compact() {
-                                    s.w(px(40.0))
-                                } else {
-                                    s.w(px(56.0))
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_family("monospace")
-                            .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                row.with(|r| {
-                                    r.as_ref()
-                                        .and_then(|r| r.mem_rss_kb)
-                                        .map(|kb| format!("{:>5.0}M", (kb / 1024).min(999_999)))
-                                })
-                                .unwrap_or_else(|| "    –".to_owned())
-                            })
-                            .style_with(move |s| {
-                                if compact() {
-                                    s.w(px(44.0))
-                                } else {
-                                    s.w(px(64.0))
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_family("monospace")
-                            .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                row.with(|r| r.as_ref().map(|r| r.state.clone()))
-                                    .unwrap_or_default()
-                            })
-                            .style_with(move |s| {
-                                if compact() {
-                                    s.w(px(32.0))
-                                } else {
-                                    s.w(px(48.0))
-                                }
-                            })
-                            .text_size(px(13.0))
-                            .font_family("monospace")
-                            .text_color(move || theme().muted_foreground),
-                        )
-                        .child(close_button(Arc::clone(&feed), confirm, row))
-                },
+                    .border_t_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().muted.opacity(0.22))
+                    .child(header_label("PID").w(px(44.0)))
+                    .child(header_label("Nombre").flex_1())
+                    .child(header_label("CPU").flex_1())
+                    .child(header_label("RAM").flex_1())
+                    .child(header_label("Est").w(px(24.0)))
+                    .child(header_label("").w(px(36.0))),
             )
-            .keys(move || rows.with(|r| r.iter().map(|row| row.pid).collect::<Vec<_>>()))
-            .estimated_item_size(px(36.0))
-            .separator(|| view().h(px(1.0)).bg(move || theme().border))
-            .empty(
-                text("Sin procesos que listar")
+            .child(
+                list(
+                    move || visible.with(Vec::len),
+                    move |at| {
+                        let row = computed(move || visible.with(|v| v.get(at.index()).cloned()));
+                        process_row(Arc::clone(&feed), confirm, memory, row)
+                    },
+                )
+                .keys(move || visible.with(|v| v.iter().map(|row| row.pid).collect::<Vec<_>>()))
+                .estimated_item_size(move || if compact() { px(64.0) } else { px(48.0) })
+                .viewport(ListViewport::Parent)
+                .separator(|| view().h(px(1.0)).bg(move || theme().border))
+                .empty(
+                    text(move || {
+                        if loaded.get() {
+                            "Sin procesos en esta vista"
+                        } else {
+                            "Cargando procesos…"
+                        }
+                    })
                     .text_size(px(13.0))
                     .p_3()
                     .text_color(move || theme().muted_foreground),
-            )
-            .flex_1(),
+                ),
+            ),
+    )
+}
+
+fn controls_label(label: &'static str) -> Text {
+    text(label)
+        .text_size(px(12.0))
+        .font_family("monospace")
+        .text_color(move || theme().muted_foreground)
+}
+
+fn header_label(label: &'static str) -> Text {
+    text(label)
+        .text_size(px(12.0))
+        .font_family("monospace")
+        .text_color(move || theme().muted_foreground)
+}
+
+/// Un chip de filtro/orden: `ButtonSize::Sm` (36 pt) con `hit_slop` de
+/// 4 pt (objetivo táctil efectivo de 44 pt), estado `selected` visible
+/// con el acento y texto que cambia con la señal. Un solo eje de
+/// selección por fila.
+fn filter_chip(
+    label: &'static str,
+    filter: Signal<Option<RowKind>>,
+    target: Option<RowKind>,
+) -> ButtonElement {
+    let selected = move || filter.get() == target;
+    chip(label, selected, move || filter.set(target))
+}
+
+fn sort_chip(label: &'static str, sort: Signal<SortKey>, target: SortKey) -> ButtonElement {
+    let selected = move || sort.get() == target;
+    chip(label, selected, move || sort.set(target))
+}
+
+fn chip(
+    label: &'static str,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    ui::button(ButtonVariant::Ghost, ButtonSize::Sm, label)
+        .on_press(on_press)
+        .build()
+        .selected(selected)
+        .selected_style(|s| s.bg(move || theme().primary.opacity(0.2)))
+        .text_color(move || {
+            if selected() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        })
+        .hit_slop(EdgeInsets::all(px(4.0)))
+}
+
+fn legend_item(kind: RowKind, aggregates: Memo<[ClassAgg; 4]>) -> impl IntoElement {
+    let idx = kind_index(kind);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(
+            view()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .flex_none()
+                .bg(move || kind_color(kind)),
+        )
+        .child(
+            text(move || {
+                let agg = aggregates.with(|a| a[idx]);
+                format!(
+                    "{} {} · {:.0}% · {}",
+                    kind.as_str(),
+                    agg.count,
+                    agg.cpu_pct,
+                    ui::format_kb(agg.rss_kb)
+                )
+            })
+            .text_size(px(12.0))
+            .font_family("monospace")
+            .text_color(move || theme().muted_foreground),
         )
 }
 
-/// La tira de memoria del guest (P1.4.3): anillo de % en uso + el
-/// disponible y el total de `/proc/meminfo`. Mientras el feed no trae
-/// lectura dice la causa (esperando al agente / sin lectura) en vez de
-/// mostrar un cero engañoso; el anillo y el texto salen de la misma
-/// señal `memory`.
-fn guest_memory_strip(
+/// Una fila de proceso: Regular de una línea o Compact de dos líneas
+/// según el size class horizontal. El `when` solo cambia el layout
+/// (orientación), nunca el estado del botón de cierre: el armado de dos
+/// toques vive en `confirm` y en `close_button`, que es estable.
+fn process_row(
+    feed: Arc<ProcFeed>,
+    confirm: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
-    loaded: Signal<bool>,
-    used_pct: impl Fn() -> f32 + Copy + 'static,
-    tone: impl Fn() -> AdaptiveColor + Copy + 'static,
+    row: Memo<Option<ProcessRow>>,
+) -> impl IntoElement {
+    let compact = move || horizontal_size_class() == SizeClass::Compact;
+    let feed_compact = Arc::clone(&feed);
+    let feed_regular = Arc::clone(&feed);
+    when(compact, move || {
+        compact_row(Arc::clone(&feed_compact), confirm, memory, row)
+    })
+    .otherwise(move || regular_row(Arc::clone(&feed_regular), confirm, memory, row))
+}
+
+fn regular_row(
+    feed: Arc<ProcFeed>,
+    confirm: Signal<Option<u32>>,
+    memory: Signal<Option<GuestMemory>>,
+    row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap_3()
-        .style_with(move |s| {
-            if horizontal_size_class() == SizeClass::Compact {
-                s.px_2()
-            } else {
-                s.px_3()
-            }
-        })
-        .py_2()
-        .bg(move || theme().card)
-        .border_t_1()
-        .border_color(move || theme().border)
-        .child(ui::ring_gauge(used_pct, tone))
+        .gap_2()
+        .px_3()
+        .h(px(48.0))
+        .child(pid_text(row, 44.0))
         .child(
             view()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .flex_1()
-                .flex_col()
-                .gap_1()
-                .child(
-                    text("Memoria del guest")
-                        .text_size(px(13.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(move || {
-                        memory.with(|m| match m {
-                            Some(m) => format!(
-                                "{} disponibles de {}",
-                                format_kb(m.available_kb),
-                                format_kb(m.total_kb)
-                            ),
-                            None if loaded.get() => "Sin lectura de /proc/meminfo".to_owned(),
-                            None => "Esperando al agente…".to_owned(),
-                        })
-                    })
-                    .text_size(px(12.0))
-                    .font_family("monospace")
-                    .text_color(move || theme().muted_foreground),
-                ),
+                .child(row_dot(row))
+                .child(name_text(row)),
+        )
+        .child(cpu_cell(row))
+        .child(ram_cell(row, memory))
+        .child(state_text(row))
+        .child(close_button(feed, confirm, row))
+}
+
+fn compact_row(
+    feed: Arc<ProcFeed>,
+    confirm: Signal<Option<u32>>,
+    memory: Signal<Option<GuestMemory>>,
+    row: Memo<Option<ProcessRow>>,
+) -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(pid_text(row, 38.0))
+                .child(row_dot(row))
+                .child(name_text(row))
+                .child(state_text(row))
+                .child(close_button(feed, confirm, row)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(compact_metric("CPU", cpu_bar(row), cpu_value(row)))
+                .child(compact_metric("RAM", ram_bar(row, memory), ram_value(row))),
         )
 }
 
-/// KiB del guest en MB (1 MB = 1024 KiB, como la columna RAM) o GB si
-/// pasa de 1024 MB.
-fn format_kb(kb: u64) -> String {
-    let mib = kb as f64 / 1024.0;
-    if mib >= 1024.0 {
-        format!("{:.2} GB", mib / 1024.0)
-    } else {
-        format!("{mib:.0} MB")
-    }
+fn pid_text(row: Memo<Option<ProcessRow>>, width: f32) -> impl IntoElement {
+    text(move || {
+        row.with(|r| match r.as_ref() {
+            // pid 0 = fila propia inyectada por el feed (la app).
+            Some(r) if r.pid == 0 => "–".to_owned(),
+            Some(r) => r.pid.to_string(),
+            None => String::new(),
+        })
+    })
+    .w(px(width))
+    .text_size(px(13.0))
+    .font_family("monospace")
+    .text_color(move || theme().foreground)
 }
 
-/// The row's close button (`proc/kill`, P1.3b). Two taps to confirm:
-/// the first arms the row (destructive "?"), the second sends SIGTERM
-/// through the feed; arming another row disarms this one. The daemon
-/// refuses init and itself, and lost races (the process died first)
-/// surface on the feed's error line.
+fn row_dot(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    view()
+        .w(px(8.0))
+        .h(px(8.0))
+        .rounded_full()
+        .flex_none()
+        .bg(move || row.with(|r| r.as_ref().map_or(theme().muted, |r| kind_color(r.kind))))
+}
+
+fn name_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    text(move || {
+        row.with(|r| {
+            r.as_ref()
+                .map(|r| format!("{} · {}", r.name, r.kind.as_str()))
+        })
+        .unwrap_or_default()
+    })
+    .flex_1()
+    .truncate()
+    .text_size(px(13.0))
+    .text_color(move || {
+        let muted = row.with(|r| {
+            r.as_ref()
+                .is_some_and(|r| r.is_dead() || matches!(r.kind, RowKind::Daemon | RowKind::Uproot))
+        });
+        if muted {
+            theme().muted_foreground
+        } else {
+            theme().foreground
+        }
+    })
+}
+
+fn state_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    text(move || {
+        row.with(|r| r.as_ref().map(|r| r.state.clone()))
+            .unwrap_or_default()
+    })
+    .w(px(24.0))
+    .text_size(px(13.0))
+    .font_family("monospace")
+    .text_color(move || theme().muted_foreground)
+}
+
+fn cpu_bar(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    ui::meter_bar(
+        move || {
+            row.with(|r| {
+                r.as_ref()
+                    .and_then(|r| r.cpu_pct)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 100.0) as f32
+            })
+        },
+        move || row.with(|r| r.as_ref().map_or(theme().primary, |r| kind_color(r.kind))),
+        6.0,
+    )
+}
+
+fn ram_bar(row: Memo<Option<ProcessRow>>, memory: Signal<Option<GuestMemory>>) -> impl IntoElement {
+    ui::meter_bar(
+        move || {
+            let rss = row.with(|r| r.as_ref().and_then(|r| r.mem_rss_kb).unwrap_or(0)) as f64;
+            memory.with(|m| {
+                m.map_or(0.0, |m| {
+                    if m.total_kb == 0 {
+                        0.0
+                    } else {
+                        (rss / m.total_kb as f64 * 100.0) as f32
+                    }
+                })
+            })
+        },
+        move || row.with(|r| r.as_ref().map_or(theme().primary, |r| kind_color(r.kind))),
+        6.0,
+    )
+}
+
+fn cpu_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    text(move || {
+        row.with(|r| {
+            r.as_ref()
+                .and_then(|r| r.cpu_pct)
+                .map(|cpu| format!("{:.1}%", cpu.min(999.9)))
+                .unwrap_or_else(|| "–".to_owned())
+        })
+    })
+    .w(px(52.0))
+    .text_right()
+    .text_size(px(13.0))
+    .font_family("monospace")
+    .text_color(move || theme().muted_foreground)
+}
+
+fn ram_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    text(move || {
+        row.with(|r| {
+            r.as_ref()
+                .and_then(|r| r.mem_rss_kb)
+                .map(ui::format_kb)
+                .unwrap_or_else(|| "–".to_owned())
+        })
+    })
+    .w(px(64.0))
+    .text_right()
+    .text_size(px(13.0))
+    .font_family("monospace")
+    .text_color(move || theme().muted_foreground)
+}
+
+fn cpu_cell(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .child(view().flex_1().child(cpu_bar(row)))
+        .child(cpu_value(row))
+}
+
+fn ram_cell(
+    row: Memo<Option<ProcessRow>>,
+    memory: Signal<Option<GuestMemory>>,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .child(view().flex_1().child(ram_bar(row, memory)))
+        .child(ram_value(row))
+}
+
+fn compact_metric(
+    label: &'static str,
+    bar: impl IntoElement,
+    value: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_family("monospace")
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(view().flex_1().child(bar))
+        .child(value)
+}
+
+/// El botón de cierre de la fila (`proc/kill`, P1.3b). Dos toques para
+/// confirmar: el primero arma la fila (`?` destructivo), el segundo manda
+/// SIGTERM; armar otra fila desarma esta. `ProcessRow::closable` es la
+/// regla única (compartida por glifo, color y handler): zombie, app,
+/// daemon, uproot e init del guest muestran `–` y no hacen nada.
 ///
-/// Zombie rows (state `Z`, P1.4.4b), non-guest rows — Arpía itself
-/// (`app`), the agent (`daemon`), uProot supervisors (`uproot`)
-/// (P1.4.4c) — and the guest init (pid 1, P1.4.4d: el agente rechaza
-/// matarlo, la "sesión de terminal") show `–` and do nothing: a zombie
-/// ignores every signal (only its parent reaps it) and killing infra or
-/// init would drop the app, the feed, or the session.
-/// [`ProcessRow::closable`] is the single rule shared by glyph, color
-/// and handler.
-///
-/// ONE stable button, never a `when/otherwise` pair: the two-branch
-/// version rebuilt the element on every arm and the second tap did not
-/// reach its handler (tablet evidence: the row stayed armed and alive).
-/// Here the element is built once per row; only its look (color, glyph)
-/// and the handler's behavior read `confirm` — the handler decides at
-/// press time whether this tap arms or kills, so no rebuild can eat it.
+/// Un solo botón estable, nunca un `when/otherwise` según `armed`: el
+/// estado solo cambia el look y la decisión del handler en el press; el
+/// segundo toque no se pierde al reconstruirse el elemento (regresión
+/// válida en tablet).
 fn close_button(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
@@ -521,9 +693,10 @@ fn close_button(
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
     let armed = move || closable() && pid_of().is_some_and(|pid| confirm.get() == Some(pid));
     button()
-        .h(px(28.0))
-        .w(px(32.0))
+        .h(px(36.0))
+        .w(px(36.0))
         .rounded_md()
+        .hit_slop(EdgeInsets::all(px(4.0)))
         .bg(move || {
             if armed() {
                 theme().destructive
@@ -535,9 +708,6 @@ fn close_button(
             // Clone por press: el handler es Fn, el Arc se clona dentro.
             let feed = Arc::clone(&feed);
             move || {
-                // Zombie, infra o la propia app: el botón ya muestra
-                // `–`; el guard es la verdad double-check (la fila
-                // puede cambiar entre el arm y el segundo tap).
                 if !closable() {
                     return;
                 }
