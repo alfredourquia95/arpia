@@ -44,13 +44,11 @@ jobs:
   # (2026-12-20) hasta que lo necesite; el flujo quedó en el historial de
   # este archivo (commit 54e2d1b) para re-agregarlo.
   build:
-    # GitHub Actions no soporta [skip ci] de forma nativa: los commits
-    # docs-only a main llevan ese marker en el asunto y esta condición
-    # salta el build (no un APK por documentación). En eventos
-    # workflow_dispatch head_commit es null → la condición es true → siempre
-    # construye. Tags: SIEMPRE construyen, aunque el commit etiquetado lleve
-    # [skip ci] (antes un tag de un cierre docs habría saltado el build y el
-    # release).
+    # GitHub omite nativamente el run de push (ramas y tags) cuando el asunto
+    # lleva [skip ci] (verificado 2026-12-27; ver AGENTS.md). La condición de
+    # abajo es redundante para pushes y deja pasar workflow_dispatch
+    # (head_commit es null). No taggear un commit con [skip ci]: el push del
+    # tag también se omite.
     if: "github.event_name != 'push' || startsWith(github.ref, 'refs/tags/') || !contains(github.event.head_commit.message, '[skip ci]')"
     runs-on: ubuntu-latest
     env:
