@@ -255,6 +255,34 @@ graph TD
   el perfil runner original (LTO fat, 1 CGU, `strip=true`): el APK de release
   no engorda. Si una auditoría exige un APK representativo sin tag, compilar
   con perfil release (no es el artifact de preview).
+- **Perfiles y features de compilación NSH (investigación 2026-12-28)**:
+  `nsh.json` no tiene perfiles de Cargo; NSH genera su workspace raíz en
+  `.nsh/rust` con perfiles fijos: `runner` (hereda release: `lto="fat"`,
+  `codegen-units=1`, `strip=true`; lo usa `nsh package` para la lib Android),
+  `describe` (opt-level 0, CGU 256, sin LTO/debug, para describir la app) y
+  `dev` (app opt-level 0 + debug; deps opt-level 3 line-tables-only; lo usan
+  `nsh run`/`nsh test`; `nsh run --target android` compila debug sin LTO). El
+  `[profile.*]` de la app no aplica: NSH solo copia `[patch]`. `nsh package` no
+  tiene flag de perfil Cargo (`--profile` es provisioning iOS/macOS); los
+  knobs reales son env de Cargo (`CARGO_PROFILE_RUNNER_*`, `CARGO_BUILD_JOBS`,
+  `RUSTC_WRAPPER`), que NSH hereda (por eso el preview usa `LTO=false`/`CGU=16`
+  y el tag conserva `runner`). `nsh build --release` es minify/bytecode de TSX,
+  no un perfil Cargo.
+  **Features nativas (palanca sin usar)**: `nsh.json` `"features"` solo
+  conserva features extra (no quita). En apps Rust, si la app no declara
+  `nsh-platform-android`, NSH pone `RUST_APP_PLATFORM` completo (`shader`,
+  `editor`, `emoji-picker`, `highlight`, `math`, `plot`, `rich-editor`, `term`,
+  `websocket`, `updater`, `svg`); y `nsh-base` conserva sus defaults si la app
+  no pide `default-features=false` (`editor`, `highlight`, `plot`,
+  `rich-editor`, `term`). Arpía declara `nsh-base` con defaults ON y no declara
+  `nsh-platform-android`, así que compila features que no usa (solo necesita
+  `term` por `src/terminal.rs` y `svg` por los iconos inline). NSH documenta el
+  recorte en `nsh/docs/dev/features.md`: declarar en `Cargo.toml`
+  `nsh-base = { ..., default-features = false, features = ["term"] }` y, para
+  Android, `nsh-platform-android = { ..., default-features = false, features =
+  ["svg", "term"] }`; al aplicarlo actualizar `Cargo.lock` /
+  `scripts/check-nsh-version.sh` y subir la época `SCCACHE_CACHE` si el lock no
+  cambia. Pendiente medirlo en rama antes de adoptar.
 - **No duplicar builds**: no hay trigger `pull_request`; el run `push` del HEAD
   emite el check requerido `build (arm64-v8a)` (protección de main: `strict`
   + ese contexto exacto) y el mismo artifact que se prueba en tablet. Un push
