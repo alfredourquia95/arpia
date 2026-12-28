@@ -46,6 +46,7 @@ graph TD
 | `spike.rs` | Cruce UI de los pasos de entorno; toda la lógica vive en `EnvService` |
 | `welcome.rs` | `WelcomeView`: landing (identidad, propuestas de valor, Iniciar) |
 | `diagnostics.rs` | Sección de diagnóstico: 5 checks sobre el store y el wiring del agente |
+| `resources.rs` | Sección Recursos: monitor de rendimiento de NSH 0.11.1 (`perf_stats()`: FPS, refresco, frames descartados, memoria de Arpía) |
 | `ui/` | Controles own-style sobre `nsh/base`: badge, button, card, icon, input, status |
 
 ### `core/` — dominio (sin NSH, sin I/O concreta)

@@ -146,6 +146,30 @@ Notas:
 
 ---
 
+## 4b. Motion inventory — sección Recursos (monitor de NSH)
+
+Sección `Recursos` del `MainPanel`: lecturas reactivas de `perf_stats()` de
+NSH 0.11.1 (FPS, refresco de pantalla, frames descartados y memoria de
+Arpía), refrescadas por la señal de NSH una vez por segundo mientras la
+sección está visible (el monitor de plataforma se enciende al entrar y se apaga
+al salir: `set_fps_enabled(true)`, `FpsMode::Hidden`). Hereda
+el rail y el cambio de sección de §4 (v1: swap por `hidden()`; selección
+deslizante y cross-fade siguen pendientes de la pasada de pulso).
+
+| # | Cambio en la pantalla | Motion (herramienta + tokens) | Reduced motion |
+|---|---|---|---|
+| 1 | Press/hover del item «Recursos» del rail | Hereda §4 fila 1: la fila profundiza el fondo (no escala); hover lavado `motion-instant` solo desktop; press `motion-fast` | Instantáneo |
+| 2 | Cambio de sección (cualquiera ↔ Recursos) | Hereda §4 fila 3: cross-fade entre hermanas; **sin slide** (v1 usa swap `hidden()`, sin transición) | Instantáneo |
+| 3 | Actualización de lecturas cada 1 s (FPS, refresco, %, memoria) | **None** — tick de datos; el número se actualiza en su sitio, sin re-animar (como §4 fila 14) | — |
+| 4 | Medidor de frames descartados | Barra compartida `ui::progress_bar`: determinada, `scaleX` (transform, no width), fill `primary` sobre `muted`, ease-out `motion-base` entre lecturas (misma que §3 fila 5) | Salta al valor |
+| 5 | Badge de estado del monitor (midiendo ↔ esperando lectura ↔ no disponible) | Label swap: fade-in subiendo `motion-distance-sm`, `motion-base`; color `motion-instant` | Instantáneo |
+| 6 | Primera lectura / estado vacío | Texto plano + badge «esperando lectura»; sin skeleton (la lectura llega en ≤1 s y no hay forma que cargar) | Igual |
+| 7 | Superficie que abre/cierra | **None** — v1 sin menús, popovers ni diálogos | — |
+| 8 | Layout que cambia por acción del usuario | **None** — layout estático (una card de filas) | — |
+| 9 | Drag / swipe / throw liberado | **None** | — |
+
+---
+
 ## 5. Checklist de acabado (Finishing checklist, adaptado)
 
 Se corre **en la app corriendo**, en light y dark, sobre cada pantalla que el

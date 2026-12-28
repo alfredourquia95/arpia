@@ -21,6 +21,7 @@ use nsh_core::prelude::*;
 mod diagnostics;
 mod panel;
 mod processes;
+mod resources;
 mod spike;
 pub mod terminal;
 /// The app's UI layer (PLAN.md P1.0.2): the only controls feature code
@@ -40,7 +41,8 @@ pub mod store;
 pub enum Screen {
     /// La landing: identidad + estado del entorno + Iniciar.
     Welcome,
-    /// El panel: rail (Terminal, Procesos, Diagnóstico) + tira de estado.
+    /// El panel: rail (Terminal, Procesos, Diagnóstico, Recursos) + tira
+    /// de estado.
     Panel,
 }
 

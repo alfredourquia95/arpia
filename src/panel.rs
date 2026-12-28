@@ -1,7 +1,7 @@
 //! MainPanel (PLAN.md P1.2.2): el rail izquierdo (Terminal, Procesos,
-//! Diagnóstico) + el área de trabajo `flex-1`; la tira de estado/acciones
-//! del entorno vive arriba (delgada), conservando lo probado en P1-T
-//! (Preparar / Probar + la última línea de status).
+//! Diagnóstico y Recursos) + el área de trabajo `flex-1`; la tira de
+//! estado/acciones del entorno vive arriba (delgada), conservando lo probado
+//! en P1-T (Preparar / Probar + la última línea de status).
 //!
 //! Las secciones quedan montadas y la inactiva se oculta con
 //! `hidden()` (`display:none` — el patrón de tabs de las guías): las
@@ -15,14 +15,15 @@ use nsh_core::prelude::*;
 
 use crate::diagnostics;
 use crate::processes;
+use crate::resources;
 use crate::spike;
 use crate::store::{AppStore, env_tone};
 use crate::terminal;
 use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
 
-/// Las secciones del rail (v1: Terminal, Procesos y Diagnóstico —
-/// PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo real
-/// que agregar).
+/// Las secciones del rail (v1: Terminal, Procesos, Diagnóstico y
+/// Recursos — PLAN.md P1.2/P1.3a; los agregados llegan cuando exista algo
+/// real que agregar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     /// La terminal multisesión (P1-T): el componente existente, sin
@@ -33,6 +34,9 @@ pub enum Section {
     /// Los cinco chequeos del plano 1:1 — store + daemon arpia-agent
     /// (P1.3a): la prueba en la app del cableado del agente.
     Diagnostics,
+    /// El monitor de rendimiento de NSH (FPS, refresco, frames
+    /// descartados y memoria de Arpía).
+    Resources,
 }
 
 /// El panel: tira de estado arriba, rail + área de trabajo abajo.
@@ -63,6 +67,14 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
                         |s| s.hidden(),
                     )
                     .child(diagnostics::diagnostics_panel()),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .style_when(move || section.get() != Section::Resources, |s| s.hidden())
+                    .child(resources::resources_panel(move || {
+                        section.get() == Section::Resources
+                    })),
             ),
     )
 }
@@ -151,6 +163,12 @@ fn rail(section: Signal<Section>) -> impl IntoElement {
             Section::Diagnostics,
             "Diagnóstico",
             IconName::TriangleAlert,
+        ))
+        .child(rail_item(
+            section,
+            Section::Resources,
+            "Recursos",
+            IconName::Activity,
         ))
 }
 
