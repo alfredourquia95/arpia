@@ -488,12 +488,38 @@ fn wait_frame(
     }
 }
 
+fn nested_proot() -> bool {
+    std::env::var_os("PROOT_TMP_DIR").is_some()
+        || std::env::var_os("PROOT_LOADER").is_some()
+        || std::fs::read_to_string("/proc/self/maps")
+            .is_ok_and(|maps| maps.lines().any(|line| line.contains("libproot")))
+}
+
+fn guest_error(session: &arpia_engine::infra::pipe::PipeSession, error: String) -> String {
+    let tail = session.stderr_tail();
+    if tail.is_empty() {
+        error
+    } else {
+        format!("{error}; stderr: {}", tail.join(" | "))
+    }
+}
+
 fn payload_guest(work: &Path, kill_pid: Option<i32>) -> Result<Value, String> {
     use arpia_engine::infra::agent_asset::{self, AGENT_GUEST_PATH};
     use arpia_engine::infra::container::{UprootExecPort, logical_binds};
     use arpia_engine::infra::distro::{UbuntuArch, ensure_ubuntu_rootfs};
     use arpia_engine::infra::pipe::{PipeIn, PipeSession};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    if nested_proot() {
+        return Err(
+            "guest bloqueado: `arpia-inspect` ya corre bajo proot (libproot-loader / PROOT_*); \
+             uProot anidado no puede ejecutar el guest (abort SIGPIPE del runtime Rust, P1.4.0). \
+             Medir en la tablet fuera de proot, o usar `arpia-inspect daemon` o \
+             `host-cpu --guest` (transporte host-direct, mismos frames)"
+                .to_string(),
+        );
+    }
 
     std::fs::create_dir_all(work.join("projects")).map_err(|e| format!("projects dir: {e}"))?;
     std::fs::create_dir_all(work.join("store")).map_err(|e| format!("store dir: {e}"))?;
@@ -540,7 +566,8 @@ fn payload_guest(work: &Path, kill_pid: Option<i32>) -> Result<Value, String> {
         |m: &ServerMessage| matches!(m, ServerMessage::HelloAck { .. }),
         Duration::from_secs(30),
         "hello_ack",
-    )?;
+    )
+    .map_err(|e| guest_error(&session, e))?;
     let hello_val = serde_json::to_value(&hello).map_err(|e| e.to_string())?;
     let daemon_pid = hello_val["pid"].as_i64().unwrap_or(-1) as i32;
 
@@ -557,7 +584,8 @@ fn payload_guest(work: &Path, kill_pid: Option<i32>) -> Result<Value, String> {
         |m: &ServerMessage| matches!(m, ServerMessage::ProcSnapshot { .. }),
         Duration::from_secs(15),
         "proc/snapshot",
-    )?;
+    )
+    .map_err(|e| guest_error(&session, e))?;
     let ServerMessage::ProcSnapshot { processes, .. } = snapshot else {
         return Err("unreachable: snapshot variant".to_string());
     };
@@ -706,6 +734,7 @@ fn payload_guest(work: &Path, kill_pid: Option<i32>) -> Result<Value, String> {
             "host_special": host_special,
         },
         "kill": kill_result,
+        "daemon_stderr_tail": session.stderr_tail(),
     }))
 }
 

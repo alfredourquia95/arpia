@@ -25,6 +25,7 @@
 //! guest to the LMK, the latter adds SCHED_BATCH/nice latency unfit for an
 //! RPC daemon).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -90,6 +91,9 @@ pub struct PipeSession {
     reaped: AtomicBool,
     /// The inbound channel, taken by the consumer ([`PipeSession::take_receiver`]).
     rx: Option<Receiver<PipeIn>>,
+    /// Last stderr lines from the supervisor/guest (bounded, diagnostics only).
+    /// The protocol lives on stdout, but a guest failure must not vanish.
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl PipeSession {
@@ -148,8 +152,10 @@ impl PipeSession {
             return Err(err);
         }
         // The guest stderr is not part of the protocol; drain it so a chatty
-        // daemon cannot fill the pipe and block. Diagnostics only.
-        spawn_stderr_drain(stderr);
+        // daemon cannot fill the pipe and block. Keep a bounded tail for
+        // diagnostics (the P1.4.0 nested-proot abort was only visible there).
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        spawn_stderr_drain(stderr, Arc::clone(&stderr_tail));
 
         Ok(Self {
             stdin: Mutex::new(stdin),
@@ -158,6 +164,7 @@ impl PipeSession {
             alive,
             reaped: AtomicBool::new(false),
             rx: Some(rx),
+            stderr_tail,
         })
     }
 
@@ -203,6 +210,16 @@ impl PipeSession {
     /// The pid of the uProot supervisor child (not the guest daemon).
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Last stderr lines from the supervisor/guest (up to 40), for diagnosing
+    /// why a daemon failed before speaking the protocol.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        let tail = match self.stderr_tail.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        tail.iter().cloned().collect()
     }
 
     /// Ordered shutdown: SIGTERM to the supervisor (which forwards it to the
@@ -325,19 +342,34 @@ fn spawn_reader(
         .map_err(|e| CoreError::Io(format!("pipe reader thread: {e}")))
 }
 
-/// Drains the guest stderr until EOF, discarding it: the protocol lives on
-/// stdout, and an undrained stderr pipe would eventually block the daemon.
-fn spawn_stderr_drain(stderr: ChildStderr) {
+/// Drains the guest stderr until EOF, keeping a bounded tail: the protocol
+/// lives on stdout, and an undrained stderr pipe would eventually block the
+/// daemon. The tail is diagnostic, never protocol state.
+fn spawn_stderr_drain(stderr: ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
     std::thread::Builder::new()
         .name("arpia-pipe-stderr".into())
         .spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
-            while let Ok(n) = reader.read_line(&mut line) {
-                if n == 0 {
-                    break;
-                }
+            loop {
                 line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = line.trim_end().to_string();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let mut q = match tail.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        if q.len() >= 40 {
+                            q.pop_front();
+                        }
+                        q.push_back(line);
+                    }
+                }
             }
         })
         .ok();
