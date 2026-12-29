@@ -14,7 +14,8 @@
 //! (the shell emits ANSI; the fake emits a colored banner), and every color
 //! in the chrome is a theme token.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use arpia_core::ports::PtyPort;
@@ -76,7 +77,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
             let Some(id) = active.get_untracked() else {
                 return;
             };
-            let mut state = drain.lock().expect("drain state");
+            let mut state = lock_drain(&drain);
             if state.last != Some(id) {
                 api.reset();
                 state.last = Some(id);
@@ -217,4 +218,16 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
 struct DrainState {
     last: Option<SessionId>,
     consumed: u64,
+}
+
+/// Takes the drainer state without panicking if an earlier panic poisoned the
+/// mutex. `DrainState` is two plain fields and remains valid on recovery.
+fn lock_drain(drain: &Mutex<DrainState>) -> MutexGuard<'_, DrainState> {
+    drain.lock().unwrap_or_else(|poisoned| {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log::error!("terminal: drain state envenenado por un pánico previo; recuperando");
+        }
+        poisoned.into_inner()
+    })
 }

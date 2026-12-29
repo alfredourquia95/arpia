@@ -15,7 +15,7 @@
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 
 use arpia_engine::services::env::EnvState;
@@ -48,16 +48,43 @@ static EVENTS: RwLock<Option<SyncSender<BridgeEvent>>> = RwLock::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Where background threads publish events; `None` before [`start`].
+///
+/// Un pánico previo con el lock tomado lo deja envenenado; el `Option` que
+/// guarda es trivial y se recupera con su interior en vez de perder el canal.
 pub fn event_sender() -> Option<SyncSender<BridgeEvent>> {
-    EVENTS.read().ok().and_then(|guard| guard.clone())
+    match EVENTS.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => {
+            warn_poison_once();
+            let guard = poisoned.into_inner();
+            (*guard).clone()
+        }
+    }
 }
 
-/// Emits one event: a full channel or no bridge drops it (the env state
-/// coalesces to the latest; nothing here needs backpressure — the PTY is
-/// not on this channel).
+fn warn_poison_once() {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log::error!("bridge: RwLock EVENTS envenenado por un pánico previo; recuperando el canal");
+    }
+}
+
+/// Emits one event. A full or disconnected channel, or a bridge not yet
+/// started, drops it with a warning: the env state coalesces to the latest
+/// and the PTY is not on this channel, so producers never block.
 pub fn emit(event: BridgeEvent) {
-    if let Some(tx) = event_sender() {
-        let _ = tx.try_send(event);
+    let Some(tx) = event_sender() else {
+        log::warn!("bridge: evento descartado: el bridge no está iniciado");
+        return;
+    };
+    match tx.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            log::warn!("bridge: canal lleno; evento descartado");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            log::warn!("bridge: canal desconectado; evento descartado");
+        }
     }
 }
 
@@ -71,8 +98,12 @@ pub fn start(store: &AppStore) {
         return;
     }
     let (tx, rx) = sync_channel::<BridgeEvent>(256);
-    if let Ok(mut guard) = EVENTS.write() {
-        *guard = Some(tx);
+    match EVENTS.write() {
+        Ok(mut guard) => *guard = Some(tx),
+        Err(poisoned) => {
+            warn_poison_once();
+            *poisoned.into_inner() = Some(tx);
+        }
     }
     let store = *store;
     set_interval(Duration::from_millis(150), move || {

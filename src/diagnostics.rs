@@ -18,7 +18,7 @@
 //! the results as context for interpreting the `Fail` rows.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use arpia_engine::services::diagnostics::{CheckResult, CheckState, Diagnostics};
@@ -58,6 +58,18 @@ struct SharedState {
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
+/// Toma el estado compartido sin paniquear si un pánico previo envenenó el
+/// mutex; `SharedState` son dos campos triviales y se recupera con su interior.
+fn lock_state(state: &Mutex<SharedState>) -> MutexGuard<'_, SharedState> {
+    state.lock().unwrap_or_else(|poisoned| {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log::error!("diagnostics: estado envenenado por un pánico previo; recuperando");
+        }
+        poisoned.into_inner()
+    })
+}
+
 /// El estado compartido, iniciado en la primera llamada.
 fn shared() -> Arc<Shared> {
     SHARED
@@ -83,7 +95,7 @@ fn spawn_run() {
         // `run_checks` nunca panica ni propaga errores (docs del
         // servicio): cada check degrada a `Fail` con su mensaje.
         let results = Diagnostics::new(work_dir()).run_checks();
-        let mut state = bg.state.lock().expect("diagnostics state");
+        let mut state = lock_state(&bg.state);
         state.run = DiagRun::Done(results);
         state.version += 1;
         bg.running.store(false, Ordering::SeqCst);
@@ -106,7 +118,7 @@ pub fn diagnostics_panel() -> impl IntoElement {
     // proyectan cuando cambia la versión de un run terminado.
     set_interval(Duration::from_millis(250), move || {
         store.set(EnvService::new(work.clone()).store_status());
-        let state = shared.state.lock().expect("diagnostics state");
+        let state = lock_state(&shared.state);
         if state.version == version.get_untracked() {
             return;
         }

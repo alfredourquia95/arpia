@@ -2032,6 +2032,7 @@ dependencies = [
  "arpia-core",
  "arpia-engine",
  "env_logger",
+ "log",
  "nsh-base",
  "nsh-core",
  "nsh-engine",

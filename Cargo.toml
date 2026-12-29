@@ -30,6 +30,7 @@ arpia-core = { path = "core" }
 nsh-core = { version = "0.11.1", path = "nsh/crates/nsh-core" }
 nsh-base = { version = "0.11.1", path = "nsh/crates/nsh-base" }
 env_logger = "0.11"
+log = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-linux" }
