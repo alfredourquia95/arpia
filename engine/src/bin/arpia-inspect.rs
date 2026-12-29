@@ -16,6 +16,8 @@
 //!         #   snapshot & deltas, the same frames the tablet UI receives
 //! arpia-inspect host-cpu [--sample-ms N] [--guest] [--json] [--save F]  # CPU por núcleo del host (panel):
 //!         #   /proc/stat directo o fallback GuestStats vía uProot (--guest)
+//! arpia-inspect host-sysinfo [--sample-ms N] [--json] [--save F]       # sonda sysinfo (feature lab-sysinfo):
+//!         #   tiempos, RSS y superficies CPU/mem/components/red/discos/procesos
 //! arpia-inspect kill-lab [plain|stopped|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
 //!         #   against the real daemon: signal delivery, death/zombie states,
 //!         #   stopped-target SIGKILL escalation, kill under uProot supervision, all recorded in the ledger
@@ -80,6 +82,9 @@ commands:
   host-cpu         CPU por núcleo del host como la card del panel:
                    /proc/stat directo y, con --guest, el mismo cálculo
                    desde GuestStats del agente real (fallback uProot)
+  host-sysinfo     sonda sysinfo (requiere build con --features lab-sysinfo;
+                   solo laboratorio): tiempos, RSS y superficies CPU/mem/
+                   components/red/discos/procesos para decidir qué vale la pena
   cpu-burn         regression P1.4.6: the agent must report real CPU% for
                    a user-mode burner (`yes`); before the procfs fix it
                    read stime+cutime and the burner showed ~0 %
@@ -1055,6 +1060,51 @@ fn render_human(cmd: &str, payload: &Value) -> String {
             if payload["guest_fallback"].is_object() {
                 out.push_str(&block("HOST-CPU fallback", &payload["guest_fallback"]));
             }
+        }
+        "host-sysinfo" => {
+            out.push_str(&format!(
+                "SYSINFO system_init={}ms cpu_refresh={}ms rounds={} rss_total={}kB\n",
+                payload["system"]["init_ms"],
+                payload["system"]["cpu"]["refresh_ms"],
+                payload["system"]["cpu"]["rounds"],
+                payload["rss_delta_kb"],
+            ));
+            out.push_str(&format!(
+                "  mem total={} avail={} cgroup={}\n",
+                payload["system"]["mem_total"],
+                payload["system"]["mem_available"],
+                payload["system"]["cgroup"],
+            ));
+            out.push_str(&format!(
+                "  cpu sysinfo={}% host_probe={}% cores={}\n",
+                payload["system"]["cpu"]["global_pct"],
+                payload["system"]["cpu"]["host_probe_avg_pct"],
+                payload["system"]["cpu"]["core_count"],
+            ));
+            out.push_str(&format!(
+                "  components={} init={}ms refresh={}ms\n",
+                payload["components"]["count"],
+                payload["components"]["init_ms"],
+                payload["components"]["refresh_ms"],
+            ));
+            out.push_str(&format!(
+                "  networks={} init={}ms refresh={}ms\n",
+                payload["networks"]["count"],
+                payload["networks"]["init_ms"],
+                payload["networks"]["refresh_ms"],
+            ));
+            out.push_str(&format!(
+                "  disks={} init={}ms refresh={}ms\n",
+                payload["disks"]["mount_count"],
+                payload["disks"]["init_ms"],
+                payload["disks"]["refresh_ms"],
+            ));
+            out.push_str(&format!(
+                "  processes={} refresh={}ms rss_delta={}kB\n",
+                payload["processes"]["count"],
+                payload["processes"]["refresh_ms"],
+                payload["processes"]["rss_delta_kb"],
+            ));
         }
         "cpu-burn" => {
             out.push_str(&format!(
@@ -2326,6 +2376,249 @@ fn payload_host_cpu(work: &Path, sample_ms: u64, use_guest: bool) -> Result<Valu
         "direct": cpu_snapshot_json(&direct),
         "guest_fallback": guest_fallback,
     }))
+}
+
+#[cfg(feature = "lab-sysinfo")]
+fn payload_host_sysinfo(sample_ms: u64) -> Result<Value, String> {
+    use sysinfo::{
+        Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessesToUpdate,
+        RefreshKind, System,
+    };
+
+    let interval = sample_ms.clamp(200, 5000);
+    let pid = std::process::id();
+    let rss_kb = || proc_rss_kb(pid).unwrap_or(0);
+    let round_ms = |d: Duration| (d.as_secs_f64() * 100_000.0).round() / 100.0;
+    let round1 = |v: f32| (f64::from(v) * 10.0).round() / 10.0;
+
+    let rss_before = rss_kb();
+    let t = Instant::now();
+    let mut sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_memory(MemoryRefreshKind::everything())
+            .with_cpu(CpuRefreshKind::nothing().with_usage()),
+    )
+    .map_err(|e| format!("sysinfo System: {e}"))?;
+    let system_init_ms = round_ms(t.elapsed());
+    let rss_after_system = rss_kb();
+
+    // Paridad de CPU: sysinfo y HostCpuSampler al mismo ritmo, con los
+    // reintentos del panel porque /proc/stat puede mover contadores a saltos.
+    let mut host_sampler = HostCpuSampler::new();
+    let _ = host_sampler.sample(None);
+    let mut host_snapshot = HostCpuSnapshot::default();
+    let mut cpu_refresh_ms = 0.0;
+    let mut cpu_rounds = 0u32;
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(interval));
+        let t = Instant::now();
+        sys.refresh_cpu_usage();
+        cpu_refresh_ms = round_ms(t.elapsed());
+        host_snapshot = host_sampler.sample(None);
+        cpu_rounds += 1;
+        let sysinfo_seen =
+            sys.global_cpu_usage() > 0.0 || sys.cpus().iter().any(|cpu| cpu.usage() > 0.0);
+        let host_seen = host_snapshot.cores.iter().any(|core| core.pct.is_some());
+        if sysinfo_seen && host_seen {
+            break;
+        }
+    }
+    let host_pcts: Vec<f32> = host_snapshot
+        .cores
+        .iter()
+        .filter_map(|core| core.pct)
+        .collect();
+    let host_probe_avg_pct = (!host_pcts.is_empty()).then(|| {
+        let mean = host_pcts.iter().sum::<f32>() / host_pcts.len() as f32;
+        round1(mean)
+    });
+    let first_cpu = sys.cpus().first();
+    let cpu = json!({
+        "refresh_ms": cpu_refresh_ms,
+        "rounds": cpu_rounds,
+        "global_pct": round1(sys.global_cpu_usage()),
+        "host_probe_avg_pct": host_probe_avg_pct,
+        "host_probe_cores": host_pcts.iter().copied().map(round1).collect::<Vec<_>>(),
+        "core_count": sys.cpus().len(),
+        "brand": first_cpu.map(|cpu| cpu.brand().to_owned()),
+        "vendor": first_cpu.map(|cpu| cpu.vendor_id().to_owned()),
+        "max_freq_mhz": sys.cpus().iter().map(|cpu| cpu.frequency()).max().unwrap_or(0),
+        "cores": sys
+            .cpus()
+            .iter()
+            .enumerate()
+            .map(|(id, cpu)| json!({
+                "id": id,
+                "pct": round1(cpu.usage()),
+                "freq_mhz": cpu.frequency(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let cgroup = sys.cgroup_limits().map(|limits| {
+        json!({
+            "total_memory": limits.total_memory,
+            "free_memory": limits.free_memory,
+            "free_swap": limits.free_swap,
+            "rss": limits.rss,
+        })
+    });
+    let load_avg = System::load_average()
+        .map(|load| json!({ "one": load.one, "five": load.five, "fifteen": load.fifteen }))
+        .ok();
+    let system = json!({
+        "init_ms": system_init_ms,
+        "rss_delta_kb": rss_after_system.saturating_sub(rss_before),
+        "mem_total": sys.total_memory(),
+        "mem_available": sys.available_memory(),
+        "mem_used": sys.used_memory(),
+        "swap_total": sys.total_swap(),
+        "swap_used": sys.used_swap(),
+        "cgroup": cgroup,
+        "load_avg": load_avg,
+        "uptime_s": System::uptime().ok(),
+        "name": System::name().ok(),
+        "os_version": System::os_version().ok(),
+        "kernel_version": System::kernel_version().ok(),
+        "long_os_version": System::long_os_version().ok(),
+        "host_name": System::host_name().ok(),
+        "physical_cores": System::physical_core_count().ok(),
+        "cpu": cpu,
+    });
+
+    let rss_components = rss_kb();
+    let t = Instant::now();
+    let mut components =
+        Components::new_with_refreshed_list().map_err(|e| format!("sysinfo Components: {e}"))?;
+    let components_init_ms = round_ms(t.elapsed());
+    let t = Instant::now();
+    components.refresh(true);
+    let components_refresh_ms = round_ms(t.elapsed());
+    let component_items: Vec<Value> = components
+        .iter()
+        .map(|c| {
+            json!({
+                "label": c.label(),
+                "temp_c": c.temperature().map(f64::from),
+                "max_c": c.max().map(f64::from),
+                "critical_c": c.critical().map(f64::from),
+            })
+        })
+        .collect();
+    let components_json = json!({
+        "init_ms": components_init_ms,
+        "refresh_ms": components_refresh_ms,
+        "count": component_items.len(),
+        "rss_delta_kb": rss_kb().saturating_sub(rss_components),
+        "items": component_items,
+    });
+
+    let rss_disks = rss_kb();
+    let t = Instant::now();
+    let mut disks = Disks::new_with_refreshed_list().map_err(|e| format!("sysinfo Disks: {e}"))?;
+    let disks_init_ms = round_ms(t.elapsed());
+    let t = Instant::now();
+    disks.refresh(true);
+    let disks_refresh_ms = round_ms(t.elapsed());
+    let disk_items: Vec<Value> = disks
+        .iter()
+        .filter(|d| d.total_space() > 0)
+        .take(16)
+        .map(|d| {
+            json!({
+                "mount": d.mount_point().display().to_string(),
+                "name": d.name().to_string_lossy(),
+                "fs": d.file_system().to_string_lossy(),
+                "total": d.total_space(),
+                "available": d.available_space(),
+                "removable": d.is_removable(),
+                "read_only": d.is_read_only(),
+            })
+        })
+        .collect();
+    let disks_json = json!({
+        "init_ms": disks_init_ms,
+        "refresh_ms": disks_refresh_ms,
+        "mount_count": disks.len(),
+        "rss_delta_kb": rss_kb().saturating_sub(rss_disks),
+        "items": disk_items,
+    });
+
+    let rss_networks = rss_kb();
+    let t = Instant::now();
+    let mut networks =
+        Networks::new_with_refreshed_list().map_err(|e| format!("sysinfo Networks: {e}"))?;
+    let networks_init_ms = round_ms(t.elapsed());
+    std::thread::sleep(Duration::from_millis(interval));
+    let t = Instant::now();
+    networks.refresh(true);
+    let networks_refresh_ms = round_ms(t.elapsed());
+    let network_items: Vec<Value> = networks
+        .iter()
+        .map(|(name, net)| {
+            json!({
+                "name": name.to_string_lossy(),
+                "rx_delta": net.received(),
+                "tx_delta": net.transmitted(),
+                "rx_total": net.total_received(),
+                "tx_total": net.total_transmitted(),
+                "link_speed_bps": net.transmit_link_speed(),
+                "state": format!("{:?}", net.operational_state()),
+                "ips": net.ip_networks().len(),
+                "mac": net.mac_address().to_string(),
+            })
+        })
+        .collect();
+    let networks_json = json!({
+        "init_ms": networks_init_ms,
+        "refresh_ms": networks_refresh_ms,
+        "count": network_items.len(),
+        "rss_delta_kb": rss_kb().saturating_sub(rss_networks),
+        "items": network_items,
+    });
+
+    let rss_processes = rss_kb();
+    let t = Instant::now();
+    let process_count = sys.refresh_processes(ProcessesToUpdate::All, true);
+    let processes_refresh_ms = round_ms(t.elapsed());
+    let mut top: Vec<_> = sys.processes().values().collect();
+    top.sort_by_key(|p| std::cmp::Reverse(p.memory()));
+    let process_items: Vec<Value> = top
+        .iter()
+        .take(3)
+        .map(|p| {
+            json!({
+                "pid": p.pid().as_u32(),
+                "name": p.name().to_string_lossy(),
+                "mem_kb": p.memory() / 1024,
+                "cpu_pct": round1(p.cpu_usage()),
+            })
+        })
+        .collect();
+    let processes_json = json!({
+        "refresh_ms": processes_refresh_ms,
+        "count": process_count,
+        "rss_delta_kb": rss_kb().saturating_sub(rss_processes),
+        "top": process_items,
+    });
+
+    let rss_end = rss_kb();
+    Ok(json!({
+        "mode": "host-sysinfo",
+        "sample_ms": interval,
+        "rss_before_kb": rss_before,
+        "rss_end_kb": rss_end,
+        "rss_delta_kb": rss_end.saturating_sub(rss_before),
+        "system": system,
+        "components": components_json,
+        "networks": networks_json,
+        "disks": disks_json,
+        "processes": processes_json,
+    }))
+}
+
+#[cfg(not(feature = "lab-sysinfo"))]
+fn payload_host_sysinfo(_sample_ms: u64) -> Result<Value, String> {
+    Err("host-sysinfo requiere build con --features lab-sysinfo (solo laboratorio)".to_string())
 }
 
 fn payload_kill_lab(
@@ -3755,6 +4048,7 @@ fn main() {
         "sim" => payload_sim(&work_dir, wait_ms),
         "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
         "host-cpu" => payload_host_cpu(&work_dir, sample_ms, use_guest),
+        "host-sysinfo" => payload_host_sysinfo(sample_ms),
         "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
         "exec-lab" => payload_exec_lab(&work_dir),
         "proto-lab" => payload_proto_lab(&work_dir),

@@ -84,7 +84,7 @@ graph TD
 | `infra/fake.rs` | Fakes in-memory: la referencia de contrato contra la que se mide cada adaptador real (PLAN.md §5) |
 | `infra/layout.rs` | Archivos que garantiza el scaffold; compartido por fake, adaptador uProot y suites de contrato |
 | `infra/store_layout.rs` | Mecánica host del store: layout, `manifest.json`, perfil del guest (§11.4) |
-| `bin/arpia-inspect.rs` | **Oráculo headless / GUI sin GUI**: reemplaza a la interfaz para medir datos reales (kill-lab, queue-lab, cpu-burn, watch, host-cpu, daemon raw por stdio) |
+| `bin/arpia-inspect.rs` | **Oráculo headless / GUI sin GUI**: reemplaza a la interfaz para medir datos reales (kill-lab, queue-lab, cpu-burn, watch, host-cpu, host-sysinfo lab, daemon raw por stdio) |
 | `bin/arpia-dev.rs` | Ayudante de desarrollo en la máquina dev |
 
 ### `agent/` — daemon dentro del guest (binario `arpia-agent`, asset aarch64)
@@ -328,3 +328,18 @@ graph TD
   uProot no las virtualiza: sus `/sys/class/{thermal,power_supply}` solo tienen
   el directorio si hay passthrough). En Android real, si `/proc/stat` directo
   falla, la card muestra fuente `uProot` y una nota; no se inventan lecturas.
+- **`sysinfo` 0.40.5 como sensor del panel (evaluado 2026-12-29, NO adoptado)**:
+  oráculo `arpia-inspect host-sysinfo` tras feature `lab-sysinfo` (solo
+  laboratorio; el APK no la enlaza). CPU: paridad exacta cuando `/proc/stat` se
+  mueve (`19.6%` sysinfo vs `19.6%` host-cpu) pero devuelve `0.00` en ventanas
+  sin delta y, si Android bloquea `/proc/stat`, cae a `/proc/cpuinfo` con 0%
+  fijo y sin fallback al guest: no sustituye `HostCpuSampler`. Medido en este
+  entorno: System 7.8 ms/RSS 0; Components 1.9 ms (0 ítems: `/sys/class`
+  denegado, solo hwmon/thermal, sin batería); Networks 8.9/11.8 ms (0
+  interfaces: solo `/sys/class/net`, sin fallback a `/proc/net/dev`); Disks
+  1.26 s init / 1.05 s refresh (127 montajes; inviable en el loop, un `statvfs`
+  puntual basta); Processes 399–403 ms y +1.5 MB RSS (incluye hilos duplicados;
+  el feed del agente ya es mejor). En esta sesión `load_avg=0`/`uptime=0` por
+  `/proc` particular y `cgroup=None`. No añadir `sysinfo` a `arpia-engine`/APK;
+  usarlo solo como oráculo de comparación y copiar técnicas puntuales (p. ej.
+  `__system_property_get` directo para props Android).

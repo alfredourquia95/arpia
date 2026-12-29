@@ -9,6 +9,11 @@ publish = false
 name = "arpia-dev"
 path = "src/bin/arpia-dev.rs"
 
+[features]
+# Sonda sysinfo SOLO para `arpia-inspect host-sysinfo` (laboratorio). El APK
+# no activa esta feature: sysinfo no entra en la app.
+lab-sysinfo = ["dep:sysinfo"]
+
 [dependencies]
 arpia-core = { path = "../core" }
 async-trait = "0.1"
@@ -23,6 +28,8 @@ flate2 = "1"
 sha2 = "0.10"
 tar = "0.4"
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# Solo con feature `lab-sysinfo` (oráculo de laboratorio, nunca en el APK).
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "component", "disk", "network"], optional = true }
 
 # Real PTY sessions for the terminal (P1-T). Android is excluded: bionic has
 # no openpty, so portable-pty does not compile there; on Android the engine
