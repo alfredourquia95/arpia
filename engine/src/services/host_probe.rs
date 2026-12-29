@@ -349,35 +349,10 @@ impl HostCpuSampler {
         // El host bloqueó /proc/stat (SELinux en Android): no arrastramos
         // baseline directo para el próximo intento.
         self.prev.clear();
-        if let Some(stats) = guest {
-            let ids: Vec<usize> = if stats.per_core_pct.is_empty() {
-                (0..stats.core_count as usize).collect()
-            } else {
-                (0..stats.per_core_pct.len()).collect()
-            };
-            let clusters = self.clusters_for_ids(&ids);
-            let cores: Vec<CpuCore> = ids
-                .iter()
-                .enumerate()
-                .map(|(idx, id)| CpuCore {
-                    id: *id,
-                    pct: stats
-                        .per_core_pct
-                        .get(*id)
-                        .map(|pct| pct.clamp(0.0, 100.0) as f32),
-                    cluster: clusters.get(idx).copied().unwrap_or(CpuCluster::Unknown),
-                })
-                .collect();
-            if !cores.is_empty() {
-                return HostCpuSnapshot {
-                    cores,
-                    source: HostCpuSource::UprootGuest,
-                    note: Some(
-                        "SELinux bloquea /proc/stat directo; leído vía uProot (puede limitar núcleos virtuales)."
-                            .to_owned(),
-                    ),
-                };
-            }
+        if let Some(stats) = guest
+            && let Some(snapshot) = self.sample_guest(stats)
+        {
+            return snapshot;
         }
 
         HostCpuSnapshot {
@@ -387,6 +362,43 @@ impl HostCpuSampler {
                 "SELinux bloqueó /proc/stat del host; esperando al agente vía uProot.".to_owned(),
             ),
         }
+    }
+
+    /// Muestra de CPU a partir del `GuestStats` del agente (ruta de respaldo
+    /// cuando SELinux bloquea `/proc/stat` directo; el agente lee el
+    /// `/proc/stat` virtualizado por uProot). `None` si aún no hay núcleos.
+    #[must_use]
+    pub fn sample_guest(&mut self, stats: &GuestStats) -> Option<HostCpuSnapshot> {
+        self.prev.clear();
+        let ids: Vec<usize> = if stats.per_core_pct.is_empty() {
+            (0..(stats.core_count as usize).min(256)).collect()
+        } else {
+            (0..stats.per_core_pct.len()).collect()
+        };
+        let clusters = self.clusters_for_ids(&ids);
+        let cores: Vec<CpuCore> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| CpuCore {
+                id: *id,
+                pct: stats
+                    .per_core_pct
+                    .get(*id)
+                    .map(|pct| pct.clamp(0.0, 100.0) as f32),
+                cluster: clusters.get(idx).copied().unwrap_or(CpuCluster::Unknown),
+            })
+            .collect();
+        if cores.is_empty() {
+            return None;
+        }
+        Some(HostCpuSnapshot {
+            cores,
+            source: HostCpuSource::UprootGuest,
+            note: Some(
+                "SELinux bloquea /proc/stat directo; leído vía uProot (puede limitar núcleos virtuales)."
+                    .to_owned(),
+            ),
+        })
     }
 
     fn clusters_for_ids(&mut self, ids: &[usize]) -> Vec<CpuCluster> {

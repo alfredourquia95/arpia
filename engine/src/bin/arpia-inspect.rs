@@ -14,6 +14,8 @@
 //! arpia-inspect daemon [--wait-ms N] [--json] [--save F]               # host-direct daemon: the
 //!         #   protocol over stdio (no uProot) — hello_ack + proc/watch with
 //!         #   snapshot & deltas, the same frames the tablet UI receives
+//! arpia-inspect host-cpu [--sample-ms N] [--guest] [--json] [--save F]  # CPU por núcleo del host (panel):
+//!         #   /proc/stat directo o fallback GuestStats vía uProot (--guest)
 //! arpia-inspect kill-lab [plain|stopped|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
 //!         #   against the real daemon: signal delivery, death/zombie states,
 //!         #   stopped-target SIGKILL escalation, kill under uProot supervision, all recorded in the ledger
@@ -44,6 +46,7 @@ use arpia_core::agent::{
     ProcessInfo, ServerMessage, read_server_message, write_client_message, write_frame,
 };
 use arpia_core::path_resolver::WorkDirs;
+use arpia_engine::services::host_probe::{HostCpuSampler, HostCpuSnapshot};
 
 const USAGE: &str = "\
 arpia-inspect <command> [flags]
@@ -74,6 +77,9 @@ commands:
                    a live process removed after feed.kill (gone →
                    remove_row), a zombie counted dead (Z, is_dead) and
                    out of the active count — engine logic the panel runs
+  host-cpu         CPU por núcleo del host como la card del panel:
+                   /proc/stat directo y, con --guest, el mismo cálculo
+                   desde GuestStats del agente real (fallback uProot)
   cpu-burn         regression P1.4.6: the agent must report real CPU% for
                    a user-mode burner (`yes`); before the procfs fix it
                    read stime+cutime and the burner showed ~0 %
@@ -111,6 +117,8 @@ flags:
                    concluyente — el pipeline absorbe ~900 frames).
                    daemon/watch use --wait-ms instead
   --work DIR       guest work dir (default $ARPIA_WORK_DIR or /tmp/arpia-inspect-guest)
+  --guest          host-cpu: mide también vía GuestStats del agente real
+                   (la ruta de respaldo cuando SELinux bloquea /proc/stat)
 
 env:
   ARPIA_AGENT      use this agent binary instead of the embedded asset for
@@ -984,6 +992,39 @@ fn render_human(cmd: &str, payload: &Value) -> String {
             push_class_line(&mut out, payload);
             if payload["window_error"].as_str().is_some() {
                 out.push_str(&format!("ERROR: {}\n", payload["window_error"]));
+            }
+        }
+        "host-cpu" => {
+            let block = |name: &str, data: &Value| -> String {
+                let mut s = format!(
+                    "{name}: fuente={} ({}) núcleos={} avg={}%\n",
+                    data["source"].as_str().unwrap_or("?"),
+                    data["source_label"].as_str().unwrap_or("?"),
+                    data["core_count"],
+                    data["avg_pct"]
+                        .as_f64()
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "-".into()),
+                );
+                if let Some(note) = data["note"].as_str() {
+                    s.push_str(&format!("  nota: {note}\n"));
+                }
+                for core in data["cores"].as_array().into_iter().flatten() {
+                    s.push_str(&format!(
+                        "  cpu{}={} ({})\n",
+                        core["id"],
+                        core["pct"]
+                            .as_f64()
+                            .map(|v| format!("{v:.1}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        core["cluster"].as_str().unwrap_or("?"),
+                    ));
+                }
+                s
+            };
+            out.push_str(&block("HOST-CPU directo", &payload["direct"]));
+            if payload["guest_fallback"].is_object() {
+                out.push_str(&block("HOST-CPU fallback", &payload["guest_fallback"]));
             }
         }
         "cpu-burn" => {
@@ -2139,6 +2180,122 @@ fn payload_daemon(work: &Path, watch_ms: u64, interval_ms: u64) -> Result<Value,
         "hello": hello,
         "watch": watch,
         "daemon_stderr_tail": stderr_tail,
+    }))
+}
+
+/// Snapshot de CPU del host como JSON (mismo contrato que
+/// `PanelReport.host.cpu`: fuente, nota, clústeres y pct por núcleo).
+fn cpu_snapshot_json(snapshot: &HostCpuSnapshot) -> Value {
+    let mut big = 0usize;
+    let mut mid = 0usize;
+    let mut little = 0usize;
+    let mut unknown = 0usize;
+    for core in &snapshot.cores {
+        match core.cluster {
+            arpia_engine::services::host_probe::CpuCluster::Big => big += 1,
+            arpia_engine::services::host_probe::CpuCluster::Mid => mid += 1,
+            arpia_engine::services::host_probe::CpuCluster::Little => little += 1,
+            arpia_engine::services::host_probe::CpuCluster::Unknown => unknown += 1,
+        }
+    }
+    let pcts: Vec<f32> = snapshot.cores.iter().filter_map(|c| c.pct).collect();
+    let round1 = |value: f32| (f64::from(value) * 10.0).round() / 10.0;
+    let avg = (!pcts.is_empty()).then(|| {
+        let mean = pcts.iter().sum::<f32>() / pcts.len() as f32;
+        round1(mean)
+    });
+    json!({
+        "source": snapshot.source.as_str(),
+        "source_label": snapshot.source.label(),
+        "note": snapshot.note,
+        "core_count": snapshot.cores.len(),
+        "avg_pct": avg,
+        "clusters": {
+            "big": big,
+            "mid": mid,
+            "little": little,
+            "unknown": unknown,
+        },
+        "cores": snapshot
+            .cores
+            .iter()
+            .map(|core| json!({
+                "id": core.id,
+                "pct": core.pct.map(round1),
+                "cluster": core.cluster.as_str(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Pide un `GuestStats` fresco al agente real (host-direct, sin uProot) para
+/// probar el fallback de CPU del host sin depender de la tablet.
+fn daemon_guest_stats(work: &Path, interval_ms: u64) -> Result<GuestStats, String> {
+    let dirs = WorkDirs::new(work.to_path_buf());
+    let agent = lab_agent(&dirs)?;
+    let mut d = RawDaemon::spawn(&agent)?;
+    let _ = daemon_hello(&mut d)?;
+    d.send(&ClientMessage::ProcWatch {
+        id: Some(77),
+        interval_ms,
+        include_cpu: true,
+        include_mem: false,
+    })?;
+    // El primer snapshot puede no traer `per_core_pct` (aún no hay delta);
+    // esperamos hasta un delta con porcentajes por núcleo, como el feed real.
+    let deadline = Instant::now() + Duration::from_millis(5000);
+    let mut latest: Option<GuestStats> = None;
+    while Instant::now() < deadline {
+        match d.recv(Duration::from_millis(100)) {
+            Ok(RawIn::Frame(ServerMessage::ProcSnapshot {
+                stats: Some(stats), ..
+            }))
+            | Ok(RawIn::Frame(ServerMessage::ProcDelta {
+                stats: Some(stats), ..
+            })) => {
+                if !stats.per_core_pct.is_empty() {
+                    d.shutdown();
+                    return Ok(stats);
+                }
+                latest = Some(stats);
+            }
+            Ok(RawIn::Eof) | Ok(RawIn::Io(_)) => break,
+            Ok(RawIn::Frame(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    d.shutdown();
+    latest.ok_or_else(|| "el agente no envió GuestStats con per_core_pct".to_string())
+}
+
+fn payload_host_cpu(work: &Path, sample_ms: u64, use_guest: bool) -> Result<Value, String> {
+    let interval = sample_ms.clamp(200, 5000);
+    let mut sampler = HostCpuSampler::new();
+    let _ = sampler.sample(None);
+    // `/proc/stat` puede tardar en mover los contadores (VM/contenedor):
+    // reintenta el delta hasta tres ventanas, igual que el monitor del panel.
+    let mut direct = HostCpuSnapshot::default();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(interval));
+        direct = sampler.sample(None);
+        if direct.cores.iter().any(|core| core.pct.is_some()) {
+            break;
+        }
+    }
+    let guest_fallback = if use_guest {
+        let stats = daemon_guest_stats(work, interval)?;
+        let mut guest_sampler = HostCpuSampler::new();
+        guest_sampler
+            .sample_guest(&stats)
+            .map(|snapshot| cpu_snapshot_json(&snapshot))
+    } else {
+        None
+    };
+    Ok(json!({
+        "mode": "host-cpu",
+        "sample_ms": interval,
+        "direct": cpu_snapshot_json(&direct),
+        "guest_fallback": guest_fallback,
     }))
 }
 
@@ -3471,12 +3628,14 @@ fn main() {
     let mut kill_pid: Option<i32> = None;
     let mut positional_pid: Option<i32> = None;
     let mut scenario: Option<String> = None;
+    let mut use_guest = false;
     let mut positional_paths: Vec<String> = Vec::new();
 
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json_mode = true,
+            "--guest" => use_guest = true,
             "--save" => match iter.next() {
                 Some(v) => save = Some(PathBuf::from(v)),
                 None => {
@@ -3566,6 +3725,7 @@ fn main() {
         "watch" => payload_watch(&work_dir, wait_ms, sample_ms),
         "sim" => payload_sim(&work_dir, wait_ms),
         "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
+        "host-cpu" => payload_host_cpu(&work_dir, sample_ms, use_guest),
         "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
         "exec-lab" => payload_exec_lab(&work_dir),
         "proto-lab" => payload_proto_lab(&work_dir),
