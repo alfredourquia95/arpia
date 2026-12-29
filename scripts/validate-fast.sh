@@ -14,6 +14,11 @@ echo "== nsh version =="
 # (sin red) para que un olvido falle aquí y no en el CI ~10 min después.
 bash scripts/check-nsh-version.sh
 
+if [[ ! -f nsh/crates/nsh-base/src/term/mod.rs ]]; then
+  echo "validate-fast: falta el checkout nsh/ — corre: bash scripts/fetch-nsh.sh" >&2
+  exit 2
+fi
+
 echo "== agent asset =="
 # El agente va embebido con include_bytes!: si agent/ o core/ cambian y el
 # asset no se regenera, la tablet corre el agente anterior (P1.4.3: memoria

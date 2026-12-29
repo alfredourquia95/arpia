@@ -141,18 +141,10 @@ jobs:
         # El app depende de los crates nsh-* por path (nsh/). `nsh package`
         # exige que toda dep nsh-* con path esté dentro de un checkout
         # (nsh-cli crates.rs: checkout_of busca crates/nsh-core/Cargo.toml
-        # en los ancestros). v0.11.1 = la revisión que compila el CLI
-        # (9b9260c). El parche IME arregla nsh-base term/mod.rs commit()
-        # ("sh"→"shSh"); quitar cuando longbridge/nsh publique el arreglo.
-        run: |
-          curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            -o /tmp/nsh-src.tar.gz \
-            "https://github.com/longbridge/nsh/archive/refs/tags/v${NSH_VERSION}.tar.gz"
-          echo "${NSH_SRC_SHA256}  /tmp/nsh-src.tar.gz" | sha256sum -c -
-          tar xzf /tmp/nsh-src.tar.gz
-          mv "nsh-${NSH_VERSION}" nsh
-          patch -p1 -d nsh < patches/nsh-ime.patch
-          grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
+        # en los ancestros). Mismo script que en local: SHA-256 verificado,
+        # parche IME aplicado y marker comprobado. Quitar cuando
+        # longbridge/nsh publique el arreglo.
+        run: bash scripts/fetch-nsh.sh
       - name: Decode release keystore (when secrets are configured)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -289,15 +281,7 @@ jobs:
           echo "/tmp/nsh/bin" >> "$GITHUB_PATH"
       - name: Fetch nsh checkout + apply Arpía patch (P1.5.9)
         # nsh test también compila los crates del app (deps nsh-* por path).
-        run: |
-          curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
-            -o /tmp/nsh-src.tar.gz \
-            "https://github.com/longbridge/nsh/archive/refs/tags/v${NSH_VERSION}.tar.gz"
-          echo "${NSH_SRC_SHA256}  /tmp/nsh-src.tar.gz" | sha256sum -c -
-          tar xzf /tmp/nsh-src.tar.gz
-          mv "nsh-${NSH_VERSION}" nsh
-          patch -p1 -d nsh < patches/nsh-ime.patch
-          grep -q "Rewrite vs reset" nsh/crates/nsh-base/src/term/mod.rs
+        run: bash scripts/fetch-nsh.sh
       - name: Full headless test suite (release gate)
         run: nsh test
       - name: Security audit (RustSec)

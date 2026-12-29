@@ -106,7 +106,8 @@ graph TD
 | `theme.json` | Tema visual (tokens) |
 | `Cargo.toml` | Workspace: raíz (`nsh-app-arpia`) + members `core`, `engine`, `agent`; `nsh/` excluido |
 | `patches/nsh-ime.patch` | Fix IME del nsh vendor (marker: `Rewrite vs reset`); quitar cuando upstream arregle |
-| `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored, el CI lo reconstruye** |
+| `nsh/` | Checkout longbridge/nsh v0.11.1 (`9b9260c`) + parche — **gitignored; `bash scripts/fetch-nsh.sh` lo reconstruye** (mismo tarball + SHA-256 que el CI) |
+| `scripts/fetch-nsh.sh` | Materializa `nsh/` reproducible: tarball del tag + SHA-256 de `NSH_SRC_SHA256` + `patches/nsh-ime.patch` + marker; idempotente y usado por el CI |
 | `scripts/validate-fast.sh` | Gate local: rutas de MAPA+AGENTS + coherencia versión NSH + frescura del asset del agente + fmt con `-p` explícito + clippy `-D warnings` + tests/snapshots (sin `cargo check` redundante) |
 | `scripts/check-map-paths.py` | Verifica que las rutas citadas en `MAPA.md` y `AGENTS.md` existan (lo llama validate-fast; rojo = doc obsoleto) |
 | `scripts/check-nsh-version.sh` | Cruza la versión NSH en toolchain.rs, Cargo.toml, Cargo.lock, workflow y checkout local (gate, sin red; rojo = bump a medias) |
@@ -190,7 +191,17 @@ graph TD
   global + `debug=1` achatan picos; `dmesg` es ilegible desde el guest, las
   muertes del LMK se infieren, nunca se prueban.
 - El proot anidado de esta VM bloquea el guest con abort SIGPIPE (TRABAJO.md
-  P1.4.0): `arpia-inspect` habla con el agente REAL por stdio, sin uProot.
+  P1.4.0): `arpia-inspect guest` lo detecta (`PROOT_TMP_DIR`/`PROOT_LOADER` o
+  `libproot-loader` en `/proc/self/maps`) y falla rápido con el remedio;
+  `PipeSession` conserva las últimas 40 líneas de stderr del guest y las
+  incluye en el error y en `daemon_stderr_tail`. Para medir sin uProot:
+  `daemon`, `sim` y `host-cpu --guest` hablan con el agente real host-direct
+  (mismos frames).
+- NSH 0.11.1 está en crates.io y `nsh package` acepta deps de registry o git
+  (`Nsh::Registry`/`Nsh::Git`, crates.rs), pero el parche IME obliga a una
+  fuente parcheada: hoy path al vendor `nsh/` (fetch determinista); para un
+  entorno limpio sin checkout local haría falta un fork de NSH con el parche
+  pineado por `rev` (decisión externa pendiente).
 - `[skip ci]` en el commit omite el run `push` de GitHub nativamente (verificado
   2026-12-27: `c7f346b`/`ad5d954` → 0 runs); la condición job-level del
   workflow es redundante y su comentario ya refleja el comportamiento real.
