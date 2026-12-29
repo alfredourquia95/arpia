@@ -35,7 +35,7 @@
 //! Solo las filas [`RowKind::Guest`] son closable ([`ProcessRow::closable`]).
 
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -275,6 +275,16 @@ pub struct ProcFeed {
 enum FeedCmd {
     /// Ask the daemon to signal a guest process (`proc/kill`).
     Kill { pid: i32 },
+    /// Skip the current wait/backoff and reconnect now (botón Reintentar).
+    Retry,
+}
+
+/// Por qué terminó [`drain`].
+enum DrainExit {
+    /// Se cayó la conexión o el canal de eventos.
+    Died,
+    /// El usuario pidió reintentar: reconectar sin backoff.
+    Retry,
 }
 
 impl ProcFeed {
@@ -380,6 +390,34 @@ impl ProcFeed {
         // del feed murió (la app se está yendo — irrelevante).
         let _ = self.cmd_tx.send(FeedCmd::Kill { pid });
     }
+
+    /// Pide al hilo del feed que reintente ya: interrumpe el backoff o la
+    /// espera de prerequisitos y vuelve a conectar sin esperar. Nunca
+    /// bloquea; si el hilo ya está conectado, fuerza una reconexión.
+    pub fn retry(&self) {
+        let _ = self.cmd_tx.send(FeedCmd::Retry);
+    }
+}
+
+/// Espera `duration` pero despierta antes si llega [`FeedCmd::Retry`].
+/// Devuelve `true` si el usuario pidió reintentar. Los `Kill` que lleguen
+/// durante la espera se descartan: no hay conexión para servirlos.
+fn wait_or_retry(duration: Duration, cmd_rx: &Receiver<FeedCmd>) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(FeedCmd::Retry) => return true,
+                Ok(FeedCmd::Kill { .. }) => {}
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
 }
 
 /// Feed loop: keep the subscription alive forever, repairing on death.
@@ -397,7 +435,7 @@ fn run<S: DaemonSpawn>(
         // boot-run fixes them without user action).
         let Some(config) = prereq_config(&dirs) else {
             set_feed_error(&table, &prereq_error(&dirs));
-            std::thread::sleep(PREREQ_RETRY);
+            wait_or_retry(PREREQ_RETRY, &cmd_rx);
             continue;
         };
         // uProot binds existing host paths; best-effort like Diagnostics.
@@ -409,8 +447,11 @@ fn run<S: DaemonSpawn>(
             Ok(client) => client,
             Err(error) => {
                 set_feed_error(&table, &format!("agente: {error} — reintentando…"));
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(BACKOFF_CAP);
+                if wait_or_retry(backoff, &cmd_rx) {
+                    backoff = BACKOFF_START;
+                } else {
+                    backoff = (backoff * 2).min(BACKOFF_CAP);
+                }
                 continue;
             }
         };
@@ -424,20 +465,33 @@ fn run<S: DaemonSpawn>(
             bump_reconnect(&table);
             set_feed_error(&table, &format!("proc/watch: {error} — reintentando…"));
             client.shutdown();
-            std::thread::sleep(backoff);
-            backoff = (backoff * 2).min(BACKOFF_CAP);
+            if wait_or_retry(backoff, &cmd_rx) {
+                backoff = BACKOFF_START;
+            } else {
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+            }
             continue;
         }
         let Some(events) = client.events() else {
             bump_reconnect(&table);
             set_feed_error(&table, "canal de eventos del agente indisponible");
             client.shutdown();
-            std::thread::sleep(backoff);
-            backoff = (backoff * 2).min(BACKOFF_CAP);
+            if wait_or_retry(backoff, &cmd_rx) {
+                backoff = BACKOFF_START;
+            } else {
+                backoff = (backoff * 2).min(BACKOFF_CAP);
+            }
             continue;
         };
 
-        drain(&client, events, &cmd_rx, &table);
+        match drain(&client, events, &cmd_rx, &table) {
+            DrainExit::Retry => {
+                client.shutdown();
+                backoff = BACKOFF_START;
+                continue;
+            }
+            DrainExit::Died => {}
+        }
         // Stream died (or the channel disconnected): the rows stay
         // visible, the error says we are reconnecting. Backoff applies
         // on the next connect.
@@ -459,42 +513,14 @@ fn drain(
     events: Receiver<AgentEvent>,
     cmd_rx: &Receiver<FeedCmd>,
     table: &Arc<Mutex<ProcessTable>>,
-) {
+) -> DrainExit {
     loop {
-        while let Ok(FeedCmd::Kill { pid }) = cmd_rx.try_recv() {
-            // P1.4.4e: todo resultado queda en `last_kill` (línea
-            // visible de la UI) — instrumentación para distinguir
-            // entrega de señal (gone/killed), señal que no llegó
-            // (alive), rechazo (error) o un /proc virtualizado que
-            // miente, sin logs ni tablet intermedia.
-            let started = Instant::now();
-            match client.proc_kill(pid, None) {
-                Ok(outcome) if outcome.ok => {
-                    set_last_kill(
-                        table,
-                        &format!(
-                            "kill {pid}: {} en {} ms",
-                            outcome.state.as_deref().unwrap_or("sin verificar"),
-                            started.elapsed().as_millis()
-                        ),
-                    );
-                    match outcome.state.as_deref() {
-                        Some("gone") | Some("killed") => remove_row(table, pid),
-                        Some("zombie") => mark_row_dead(table, pid),
-                        // `None` (unverified) or `alive`: the next delta
-                        // tells the truth; nothing to resolve here.
-                        _ => {}
-                    }
-                }
-                Ok(outcome) => {
-                    let detail = outcome.error.as_deref().unwrap_or("sin detalle");
-                    set_last_kill(table, &format!("kill {pid}: {detail}"));
-                    set_runtime_error(table, &format!("matar {pid}: {detail}"));
-                }
-                Err(error) => {
-                    set_last_kill(table, &format!("kill {pid}: {error}"));
-                    set_runtime_error(table, &format!("matar {pid}: {error}"));
-                }
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(FeedCmd::Kill { pid }) => handle_kill(client, table, pid),
+                Ok(FeedCmd::Retry) => return DrainExit::Retry,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return DrainExit::Died,
             }
         }
         match events.recv_timeout(DRAIN_POLL) {
@@ -553,14 +579,54 @@ fn drain(
             // Other pushes (session/event, apt/progress…): P1.3b has no
             // consumer for them yet; the bounded channel drops when full.
             Ok(AgentEvent::Push(_)) => {}
-            Ok(AgentEvent::Died(_)) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(AgentEvent::Died(_)) | Err(RecvTimeoutError::Disconnected) => {
+                return DrainExit::Died;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 // The client died outside the channel (should not happen:
                 // the dispatcher always emits Died); cheap safety net.
                 if !client.is_alive() {
-                    return;
+                    return DrainExit::Died;
                 }
             }
+        }
+    }
+}
+
+/// Servicio de un `FeedCmd::Kill` dentro del drain: ejecuta el RPC y
+/// resuelve la fila con el estado observado.
+fn handle_kill(client: &AgentClient, table: &Arc<Mutex<ProcessTable>>, pid: i32) {
+    // P1.4.4e: todo resultado queda en `last_kill` (línea visible de la
+    // UI) — instrumentación para distinguir entrega de señal
+    // (gone/killed), señal que no llegó (alive), rechazo (error) o un
+    // /proc virtualizado que miente, sin logs ni tablet intermedia.
+    let started = Instant::now();
+    match client.proc_kill(pid, None) {
+        Ok(outcome) if outcome.ok => {
+            set_last_kill(
+                table,
+                &format!(
+                    "kill {pid}: {} en {} ms",
+                    outcome.state.as_deref().unwrap_or("sin verificar"),
+                    started.elapsed().as_millis()
+                ),
+            );
+            match outcome.state.as_deref() {
+                Some("gone") | Some("killed") => remove_row(table, pid),
+                Some("zombie") => mark_row_dead(table, pid),
+                // `None` (unverified) or `alive`: the next delta
+                // tells the truth; nothing to resolve here.
+                _ => {}
+            }
+        }
+        Ok(outcome) => {
+            let detail = outcome.error.as_deref().unwrap_or("sin detalle");
+            set_last_kill(table, &format!("kill {pid}: {detail}"));
+            set_runtime_error(table, &format!("matar {pid}: {detail}"));
+        }
+        Err(error) => {
+            set_last_kill(table, &format!("kill {pid}: {error}"));
+            set_runtime_error(table, &format!("matar {pid}: {error}"));
         }
     }
 }

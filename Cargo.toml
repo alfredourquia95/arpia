@@ -40,6 +40,13 @@ nsh-platform-macos = { version = "0.11.1", default-features = false, features = 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["svg", "net"], path = "nsh/crates/nsh-platform-windows" }
 
+[dev-dependencies]
+# Solo para las pruebas headless del panel (selección de sección, filtro y
+# orden, actualización de señales). default-features=false evita el stack
+# `live`/ureq de nsh-testing; el driver headless no lo necesita.
+nsh-testing = { version = "0.11.1", default-features = false, path = "nsh/crates/nsh-testing" }
+nsh-engine = { version = "0.11.1", default-features = false, features = ["net"], path = "nsh/crates/nsh-engine" }
+
 # Dev profile: line-tables-only debug info. Full DWARF pushed target/ past
 # 40 GB on the tablet (scarce storage); line tables keep panic backtraces
 # useful at a fraction of the size. The release profile (CI APK) is untouched.

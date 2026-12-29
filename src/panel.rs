@@ -238,3 +238,41 @@ fn rail_button(
             }
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    use super::*;
+
+    /// El rail real conectado a una señal `Section`, con un texto que la
+    /// refleja: pulsar un botón debe cambiar la sección (mismo contrato
+    /// que `main_panel`, sin montar terminal ni monitor).
+    #[component]
+    fn RailHarness() -> impl IntoElement {
+        let section = signal(Section::Terminal);
+        view()
+            .flex_col()
+            .child(rail(section))
+            .child(text(move || format!("seleccion:{:?}", section.get())))
+    }
+
+    #[test]
+    fn rail_selection_updates_section() {
+        let mut config = EngineConfig::new(windowed_root::<RailHarness>());
+        config.viewport = Size::new(Points(900.0), Points(420.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("seleccion:Terminal"));
+
+        app.press("role:button[Panel de recursos]").unwrap();
+        app.wait_for("text:seleccion:Resources").unwrap();
+
+        app.press("role:button[Diagnóstico]").unwrap();
+        app.wait_for("text:seleccion:Diagnostics").unwrap();
+
+        app.press("role:button[Terminal]").unwrap();
+        app.wait_for("text:seleccion:Terminal").unwrap();
+    }
+}

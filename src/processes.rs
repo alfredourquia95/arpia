@@ -17,6 +17,7 @@
 //! - La lista usa `ListViewport::Parent`: el scroll es el del panel (sin
 //!   scroll anidado) y el listado virtualiza igual.
 
+use std::cell::OnceCell;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -39,6 +40,13 @@ pub(crate) fn feed() -> Arc<ProcFeed> {
     FEED.get_or_init(|| ProcFeed::start(&work_dir())).clone()
 }
 
+thread_local! {
+    /// `OnceCell` por hilo porque las señales NSH no son `Send`; el estado
+    /// se crea una sola vez bajo `Owner::detached()` para que el drainer
+    /// sobreviva a remontajes del panel y no se dupliquen intervalos.
+    static FEED_STATE: OnceCell<FeedState> = const { OnceCell::new() };
+}
+
 /// El estado proyectado del feed en señales NSH: lo crea
 /// [`start_feed`] una vez (el panel queda montado aunque esté oculto) y
 /// lo consumen tanto el panel (CPU/RAM/stats) como el bloque de procesos.
@@ -49,6 +57,8 @@ pub struct FeedState {
     pub rows: Signal<Vec<Arc<ProcessRow>>>,
     /// Último error de conexión/suscripción (vacío = sano).
     pub error: Signal<String>,
+    /// `true` si el error es de conexión del feed (no un kill rechazado).
+    pub feed_error: Signal<bool>,
     /// Resultado del último kill (visible hasta el siguiente).
     pub last_kill: Signal<String>,
     /// `true` cuando llegó el primer snapshot.
@@ -65,10 +75,15 @@ pub struct FeedState {
 /// vez (filas `Arc`); `memory` y `stats` solo se escriben cuando cambian
 /// (los medidores no se re-ejecutan con la misma lectura).
 pub fn start_feed() -> FeedState {
+    FEED_STATE.with(|cell| *cell.get_or_init(|| Owner::detached().run(init_feed)))
+}
+
+fn init_feed() -> FeedState {
     let feed = feed();
     let feed_drainer = Arc::clone(&feed);
     let rows = signal(Vec::<Arc<ProcessRow>>::new());
     let error = signal(String::new());
+    let feed_error = signal(false);
     let last_kill = signal(String::new());
     let loaded = signal(false);
     let version = signal(0_u64);
@@ -81,9 +96,18 @@ pub fn start_feed() -> FeedState {
         }
         let table = feed_drainer.table();
         rows.set(table.rows);
-        error.set(table.error);
-        last_kill.set(table.last_kill);
-        loaded.set(table.loaded);
+        if error.get_untracked() != table.error {
+            error.set(table.error);
+        }
+        if feed_error.get_untracked() != table.feed_error {
+            feed_error.set(table.feed_error);
+        }
+        if last_kill.get_untracked() != table.last_kill {
+            last_kill.set(table.last_kill);
+        }
+        if loaded.get_untracked() != table.loaded {
+            loaded.set(table.loaded);
+        }
         if memory.get_untracked() != table.memory {
             memory.set(table.memory);
         }
@@ -96,6 +120,7 @@ pub fn start_feed() -> FeedState {
     FeedState {
         rows,
         error,
+        feed_error,
         last_kill,
         loaded,
         memory,
@@ -123,12 +148,14 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     let FeedState {
         rows,
         error,
+        feed_error,
         last_kill,
         loaded,
         memory,
         stats: _,
     } = state;
     let feed = feed();
+    let feed_for_error = Arc::clone(&feed);
     let confirm = signal(None::<u32>);
     let expanded = signal(None::<u32>);
     let filter = signal(None::<RowKind>);
@@ -234,11 +261,60 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
             .child(when(
                 move || !error.get().is_empty(),
                 move || {
-                    text(move || error.get())
-                        .text_size(px(12.0))
-                        .px_3()
-                        .py_2()
-                        .text_color(move || theme().destructive)
+                    let retry_feed = Arc::clone(&feed_for_error);
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .mx_3()
+                        .my_2()
+                        .p_3()
+                        .rounded(move || theme().radius)
+                        .border_1()
+                        .border_color(move || theme().destructive.opacity(0.5))
+                        .bg(move || theme().destructive.opacity(0.12))
+                        .child(
+                            view()
+                                .flex_none()
+                                .text_color(move || theme().destructive)
+                                .accessibility_elements_hidden(true)
+                                .child(ui::icon(IconName::TriangleAlert, 16.0)),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w(px(150.0))
+                                .child(
+                                    text(move || {
+                                        if feed_error.get() {
+                                            "Feed del guest sin conexión"
+                                        } else {
+                                            "Error de operación"
+                                        }
+                                    })
+                                    .text_size(px(13.0))
+                                    .text_color(move || theme().destructive),
+                                )
+                                .child(
+                                    text(move || error.get())
+                                        .text_size(px(12.0))
+                                        .font_family("monospace")
+                                        .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(when(
+                            move || feed_error.get(),
+                            move || {
+                                let retry_feed = Arc::clone(&retry_feed);
+                                ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Reintentar")
+                                    .icon(IconName::RefreshCw)
+                                    .on_press(move || retry_feed.retry())
+                                    .build()
+                            },
+                        ))
                 },
             ))
             .child(
@@ -844,4 +920,150 @@ fn close_button(
             .into_element(),
         )
         .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    use super::*;
+
+    fn row(pid: u32, kind: RowKind, name: &str, cpu: f64, rss_kb: u64) -> Arc<ProcessRow> {
+        Arc::new(ProcessRow {
+            pid,
+            kind,
+            name: name.to_owned(),
+            state: "S".to_owned(),
+            cpu_pct: Some(cpu),
+            mem_rss_kb: Some(rss_kb),
+            ppid: Some(1),
+            cmdline: None,
+        })
+    }
+
+    #[component]
+    fn ProcessesHarness() -> impl IntoElement {
+        let rows = signal(vec![
+            row(101, RowKind::Guest, "cpu-mayor", 90.0, 2_000),
+            row(102, RowKind::App, "ram-mayor", 5.0, 9_000),
+            row(103, RowKind::Daemon, "nombre-b", 30.0, 1_000),
+            row(104, RowKind::Uproot, "nombre-a", 30.0, 1_000),
+        ]);
+        let state = FeedState {
+            rows,
+            error: signal(String::new()),
+            feed_error: signal(false),
+            last_kill: signal(String::new()),
+            loaded: signal(true),
+            memory: signal(None),
+            stats: signal(None),
+        };
+        view()
+            .flex_col()
+            .w_full()
+            .h(px(560.0))
+            .child(processes_block(state))
+    }
+
+    fn start() -> Headless {
+        let mut config = EngineConfig::new(windowed_root::<ProcessesHarness>());
+        config.viewport = Size::new(Points(1000.0), Points(800.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:CPU").unwrap();
+        app
+    }
+
+    /// Nombres visibles en el orden de lectura de la pantalla (las filas
+    /// renderizan `nombre · clase`).
+    fn shown_order(app: &Headless) -> Vec<String> {
+        let names = [
+            "cpu-mayor · guest",
+            "ram-mayor · app",
+            "nombre-a · uproot",
+            "nombre-b · daemon",
+        ];
+        app.screen()
+            .texts()
+            .into_iter()
+            .map(str::trim)
+            .filter(|text| names.contains(text))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn filter_and_sort_update_the_visible_rows() {
+        let mut app = start();
+        assert_eq!(
+            shown_order(&app),
+            vec![
+                "cpu-mayor · guest",
+                "nombre-b · daemon",
+                "nombre-a · uproot",
+                "ram-mayor · app",
+            ],
+            "CPU descendente con empate por PID"
+        );
+
+        app.press("role:button[RAM]").unwrap();
+        assert_eq!(
+            shown_order(&app),
+            vec![
+                "ram-mayor · app",
+                "cpu-mayor · guest",
+                "nombre-b · daemon",
+                "nombre-a · uproot",
+            ],
+            "RAM descendente con empate por PID"
+        );
+
+        app.press("role:button[Nombre]").unwrap();
+        assert_eq!(
+            shown_order(&app),
+            vec![
+                "cpu-mayor · guest",
+                "nombre-a · uproot",
+                "nombre-b · daemon",
+                "ram-mayor · app",
+            ],
+            "Nombre ascendente"
+        );
+
+        app.press("role:button[guest]").unwrap();
+        assert_eq!(shown_order(&app), vec!["cpu-mayor · guest"]);
+
+        app.press("role:button[app]").unwrap();
+        assert_eq!(shown_order(&app), vec!["ram-mayor · app"]);
+
+        app.press("role:button[Todos]").unwrap();
+        assert_eq!(shown_order(&app).len(), 4, "Todos restaura el filtro");
+    }
+
+    #[component]
+    fn FeedErrorHarness() -> impl IntoElement {
+        let state = FeedState {
+            rows: signal(Vec::new()),
+            error: signal("agente caído — reconectando…".to_owned()),
+            feed_error: signal(true),
+            last_kill: signal(String::new()),
+            loaded: signal(false),
+            memory: signal(None),
+            stats: signal(None),
+        };
+        view().flex_col().w_full().child(processes_block(state))
+    }
+
+    #[test]
+    fn feed_error_shows_banner_with_retry() {
+        let mut config = EngineConfig::new(windowed_root::<FeedErrorHarness>());
+        config.viewport = Size::new(Points(900.0), Points(520.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("text:Feed del guest sin conexión").unwrap();
+        assert!(app.shows("agente caído — reconectando…"));
+        app.wait_for("role:button[Reintentar]").unwrap();
+        app.press("role:button[Reintentar]").unwrap();
+    }
 }

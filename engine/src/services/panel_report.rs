@@ -63,7 +63,7 @@ pub struct PanelDiagnostics {
     pub connectivity: Connectivity,
     /// Última sonda de internet.
     pub probe: ProbeResult,
-    /// Host (térmica, batería, dispositivo, uptime).
+    /// Host (térmica, batería, CPU del host, dispositivo, uptime).
     pub host: HostSnapshot,
     /// Feed cargado al menos una vez.
     pub guest_loaded: bool,
@@ -179,6 +179,22 @@ impl PanelDiagnostics {
                         .collect::<Vec<_>>(),
                 },
                 "battery": battery,
+                "cpu": {
+                    "source": host.cpu.source.as_str(),
+                    "note": host.cpu.note,
+                    "cores": host
+                        .cpu
+                        .cores
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "pct": c.pct,
+                                "cluster": c.cluster.as_str(),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                },
             },
             "guest": {
                 "loaded": self.guest_loaded,

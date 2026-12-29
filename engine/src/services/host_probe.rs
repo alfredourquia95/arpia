@@ -1,9 +1,13 @@
-//! Sensores y datos del host Android (térmica, batería, modelo, kernel).
+//! Sensores y datos del host Android (térmica, batería, CPU por núcleo,
+//! modelo, kernel).
 //!
 //! Todo es best-effort y sin NSH: el monitor del panel corre en un hilo del
 //! engine y lee `/sys`/`/proc` (y `getprop` en Android). Si SELinux o el
 //! fabricante bloquean un sensor, el snapshot lleva `None` y una `note`
-//! explicando por qué — nunca se inventa una temperatura.
+//! explicando por qué — nunca se inventa una temperatura. Para la CPU del
+//! host hay una alternativa cuando `/proc/stat` directo está bloqueado: el
+//! agente del guest lee el `/proc/stat` virtualizado por uProot (ver
+//! [`HostCpuSampler`]).
 //!
 //! El kernel que ve el guest uProot es el del dispositivo (comparten
 //! kernel), así que `kernel`/`uptime_s` describen ese mismo kernel; se
@@ -12,6 +16,8 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+use arpia_core::agent::GuestStats;
 
 /// Umbrales (°C) del indicador térmico del panel: normal < 45, tibio
 /// 45–60, caliente 60–75, crítico ≥ 75. Son umbrales de interfaz, no una
@@ -131,6 +137,112 @@ pub struct HostDeviceInfo {
     pub kernel: Option<String>,
 }
 
+/// Clúster de un núcleo del host según su frecuencia máxima: big.LITTLE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CpuCluster {
+    /// Núcleo de mayor frecuencia (big).
+    Big,
+    /// Frecuencia intermedia (algunos SoC de tres clústeres).
+    Mid,
+    /// Núcleo de menor frecuencia (little).
+    Little,
+    /// Sin clasificar: no se pudo leer la frecuencia máxima.
+    Unknown,
+}
+
+impl CpuCluster {
+    /// Etiqueta estable para el JSON de diagnóstico.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Big => "big",
+            Self::Mid => "mid",
+            Self::Little => "little",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Etiqueta breve para agrupar celdas en la UI.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Big => "big",
+            Self::Mid => "mid",
+            Self::Little => "little",
+            Self::Unknown => "núcleos",
+        }
+    }
+}
+
+/// Un núcleo de CPU del host Android: id (`cpuN`), uso en el intervalo y
+/// su clúster big.LITTLE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuCore {
+    /// Número de núcleo que reporta `/proc/stat` (`cpu0`, `cpu1`…).
+    pub id: usize,
+    /// Uso 0–100 % en el intervalo; `None` en la primera muestra.
+    pub pct: Option<f32>,
+    /// Clúster derivado de la frecuencia máxima.
+    pub cluster: CpuCluster,
+}
+
+/// De dónde salió la lectura de CPU del host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostCpuSource {
+    /// Sin lectura fresca.
+    #[default]
+    Unavailable,
+    /// `/proc/stat` del host leído directamente por la app.
+    DirectProcStat,
+    /// `/proc/stat` virtualizado por uProot y reportado por el agente del
+    /// guest (el host bloquea la lectura directa con SELinux).
+    UprootGuest,
+}
+
+impl HostCpuSource {
+    /// Etiqueta estable para el JSON de diagnóstico.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::DirectProcStat => "direct_proc_stat",
+            Self::UprootGuest => "uproot_guest",
+        }
+    }
+
+    /// Etiqueta breve para la UI.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unavailable => "sin lectura",
+            Self::DirectProcStat => "directo",
+            Self::UprootGuest => "uProot",
+        }
+    }
+}
+
+/// Estado de los núcleos del host en una muestra.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostCpuSnapshot {
+    /// Núcleos ordenados por id.
+    pub cores: Vec<CpuCore>,
+    /// Fuente de la lectura.
+    pub source: HostCpuSource,
+    /// Motivo o nota de la fuente (p. ej. bloqueo de SELinux).
+    pub note: Option<String>,
+}
+
+impl HostCpuSnapshot {
+    /// Clúster de la lectura, si hay núcleos.
+    #[must_use]
+    pub fn cluster_of(&self, id: usize) -> Option<CpuCluster> {
+        self.cores
+            .iter()
+            .find(|core| core.id == id)
+            .map(|core| core.cluster)
+    }
+}
+
 /// Snapshot del host que consume el monitor del panel.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HostSnapshot {
@@ -144,6 +256,8 @@ pub struct HostSnapshot {
     pub device: HostDeviceInfo,
     /// Uptime del kernel en segundos (`/proc/uptime`).
     pub uptime_s: Option<f64>,
+    /// CPU del host por núcleo (big.LITTLE) y su fuente.
+    pub cpu: HostCpuSnapshot,
 }
 
 /// Lee la identidad estática del host una sola vez.
@@ -172,7 +286,223 @@ pub fn sample_host(device: &HostDeviceInfo, sampled_at_ms: u64) -> HostSnapshot 
         battery: sample_battery(),
         device: device.clone(),
         uptime_s: sample_uptime_s(),
+        cpu: HostCpuSnapshot::default(),
     }
+}
+
+/// Contadores crudos de un núcleo de `/proc/stat` (ticks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CoreTicks {
+    id: usize,
+    total: u64,
+    idle: u64,
+}
+
+/// Muestreador stateful de CPU del host: intenta `/proc/stat` directo
+/// (Linux de escritorio o Android permisivo) y, si SELinux lo bloquea,
+/// usa las métricas por núcleo del agente del guest (que lee el
+/// `/proc/stat` virtualizado por uProot, sintetizado desde el host).
+/// La topología big.LITTLE sale de las frecuencias máximas de
+/// `/sys/devices/system/cpu/cpu*/cpufreq`.
+#[derive(Debug, Default)]
+pub struct HostCpuSampler {
+    prev: Vec<CoreTicks>,
+    topology: Option<Vec<Option<u64>>>,
+    topology_attempted: bool,
+}
+
+impl HostCpuSampler {
+    /// Crea un muestreador sin baseline.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Toma una muestra con el `GuestStats` fresco del feed, si existe.
+    /// La primera lectura directa no tiene delta (`pct: None`); la
+    /// siguiente ya da porcentajes por núcleo.
+    #[must_use]
+    pub fn sample(&mut self, guest: Option<&GuestStats>) -> HostCpuSnapshot {
+        if let Some(current) = read_proc_stat() {
+            let clusters = self.clusters_for_ids(&current.iter().map(|c| c.id).collect::<Vec<_>>());
+            let cores = current
+                .iter()
+                .enumerate()
+                .map(|(idx, ticks)| {
+                    let prev = self.prev.iter().find(|p| p.id == ticks.id);
+                    let pct = prev.and_then(|p| delta_cpu_pct(p, ticks));
+                    CpuCore {
+                        id: ticks.id,
+                        pct,
+                        cluster: clusters.get(idx).copied().unwrap_or(CpuCluster::Unknown),
+                    }
+                })
+                .collect();
+            self.prev = current;
+            return HostCpuSnapshot {
+                cores,
+                source: HostCpuSource::DirectProcStat,
+                note: None,
+            };
+        }
+
+        // El host bloqueó /proc/stat (SELinux en Android): no arrastramos
+        // baseline directo para el próximo intento.
+        self.prev.clear();
+        if let Some(stats) = guest {
+            let ids: Vec<usize> = if stats.per_core_pct.is_empty() {
+                (0..stats.core_count as usize).collect()
+            } else {
+                (0..stats.per_core_pct.len()).collect()
+            };
+            let clusters = self.clusters_for_ids(&ids);
+            let cores: Vec<CpuCore> = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| CpuCore {
+                    id: *id,
+                    pct: stats
+                        .per_core_pct
+                        .get(*id)
+                        .map(|pct| pct.clamp(0.0, 100.0) as f32),
+                    cluster: clusters.get(idx).copied().unwrap_or(CpuCluster::Unknown),
+                })
+                .collect();
+            if !cores.is_empty() {
+                return HostCpuSnapshot {
+                    cores,
+                    source: HostCpuSource::UprootGuest,
+                    note: Some(
+                        "SELinux bloquea /proc/stat directo; leído vía uProot (puede limitar núcleos virtuales)."
+                            .to_owned(),
+                    ),
+                };
+            }
+        }
+
+        HostCpuSnapshot {
+            cores: Vec::new(),
+            source: HostCpuSource::Unavailable,
+            note: Some(
+                "SELinux bloqueó /proc/stat del host; esperando al agente vía uProot.".to_owned(),
+            ),
+        }
+    }
+
+    fn clusters_for_ids(&mut self, ids: &[usize]) -> Vec<CpuCluster> {
+        if !self.topology_attempted {
+            self.topology_attempted = true;
+            self.topology = Some(load_cpu_max_freqs());
+        }
+        match &self.topology {
+            Some(freqs) => classify_clusters(freqs, ids),
+            None => vec![CpuCluster::Unknown; ids.len()],
+        }
+    }
+}
+
+/// Lee y parsea `/proc/stat` del host; `None` si SELinux lo niega o no
+/// hay líneas `cpuN` legibles.
+fn read_proc_stat() -> Option<Vec<CoreTicks>> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    let cores = parse_proc_stat(&text);
+    (!cores.is_empty()).then_some(cores)
+}
+
+/// Parsea las líneas `cpuN` de `/proc/stat`: total = primeros 8 campos
+/// (user…steal), idle = idle + iowait. La línea agregada `cpu ` se ignora.
+fn parse_proc_stat(text: &str) -> Vec<CoreTicks> {
+    let mut cores = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(label) = parts.next() else {
+            continue;
+        };
+        let Some(id_str) = label.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(id) = id_str.parse::<usize>() else {
+            continue;
+        };
+        let mut vals = Vec::with_capacity(8);
+        for part in parts.take(8) {
+            let Ok(value) = part.parse::<u64>() else {
+                break;
+            };
+            vals.push(value);
+        }
+        if vals.len() < 4 {
+            continue;
+        }
+        let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+        let total = vals.iter().fold(0_u64, |acc, v| acc.saturating_add(*v));
+        cores.push(CoreTicks { id, total, idle });
+    }
+    cores.sort_by_key(|core| core.id);
+    cores
+}
+
+fn delta_cpu_pct(prev: &CoreTicks, now: &CoreTicks) -> Option<f32> {
+    if now.total <= prev.total {
+        return None;
+    }
+    let dt = now.total - prev.total;
+    let di = now.idle.saturating_sub(prev.idle).min(dt);
+    Some(((dt - di) as f64 / dt as f64 * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+/// Frecuencia máxima (kHz) por id de núcleo leída de
+/// `/sys/devices/system/cpu/cpu*/cpufreq`.
+fn load_cpu_max_freqs() -> Vec<Option<u64>> {
+    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    let mut freqs: Vec<Option<u64>> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(id) = name
+            .strip_prefix("cpu")
+            .and_then(|suffix| suffix.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let cpufreq = entry.path().join("cpufreq");
+        let freq = read_trim_from(&cpufreq, "cpuinfo_max_freq")
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| {
+                read_trim_from(&cpufreq, "scaling_max_freq")
+                    .and_then(|value| value.parse::<u64>().ok())
+            });
+        if freqs.len() <= id {
+            freqs.resize(id + 1, None);
+        }
+        freqs[id] = freq;
+    }
+    freqs
+}
+
+/// Clasifica cada id como Big/Mid/Little comparando su frecuencia máxima
+/// con el mínimo y el máximo del SoC. Si todas las frecuencias son
+/// iguales (o no hay lecturas), no se inventa un clúster: `Unknown`.
+fn classify_clusters(freqs: &[Option<u64>], ids: &[usize]) -> Vec<CpuCluster> {
+    let known: Vec<u64> = freqs.iter().flatten().copied().collect();
+    let min = known.iter().min().copied();
+    let max = known.iter().max().copied();
+    let split = matches!((min, max), (Some(a), Some(b)) if a < b);
+    ids.iter()
+        .map(|id| {
+            if !split {
+                return CpuCluster::Unknown;
+            }
+            match freqs.get(*id).copied().flatten() {
+                Some(freq) if Some(freq) == max => CpuCluster::Big,
+                Some(freq) if Some(freq) == min => CpuCluster::Little,
+                Some(_) => CpuCluster::Mid,
+                None => CpuCluster::Unknown,
+            }
+        })
+        .collect()
 }
 
 /// Lee y clasifica las zonas de `/sys/class/thermal/thermal_zone*`.

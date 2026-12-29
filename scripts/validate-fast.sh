@@ -38,5 +38,9 @@ else
   echo "(cargo-insta no instalado; tests legos + snapshots con INSTA_UPDATE=no)"
   INSTA_UPDATE=no cargo test -p arpia-core -p arpia-engine
 fi
+# Tests headless del panel (selección de sección, filtro/orden, señales, error
+# del feed). Pedido explícito del socio (2026-12-29); usan nsh-testing sin
+# ventana ni guest real.
+cargo test -p nsh-app-arpia --lib
 
 echo "OK: gate rápido superado"

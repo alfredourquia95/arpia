@@ -305,3 +305,15 @@ graph TD
   de NSH solo funciona en nativo (Android sí, web no). Para superponer texto
   al canvas: hijo `.absolute().inset_0()` (el absoluto es relativo al padre
   sin necesitar `relative()`).
+- **Métricas del host que NSH no expone (investigación 2026-12-29)**: NSH
+  0.11.1 no tiene API de CPU del host, térmica, batería ni cpufreq (solo el
+  monitor de rendimiento propio `perf_stats()`). Alternativa para CPU del host:
+  `engine/src/services/host_probe.rs` lee `/proc/stat` directo; si SELinux lo
+  bloquea, usa `GuestStats.per_core_pct` del agente (que lee el `/proc/stat`
+  virtualizado por uProot, sintetizado desde contadores del host). La topología
+  big.LITTLE sale de `/sys/devices/system/cpu/cpu*/cpufreq/{cpuinfo,scaling}_max_freq`
+  (se intenta una vez; si está denegada queda `Unknown`). Térmica/batería se
+  leen directo de `/sys/class/thermal` y `/sys/class/power_supply` (best-effort;
+  uProot no las virtualiza: sus `/sys/class/{thermal,power_supply}` solo tienen
+  el directorio si hay passthrough). En Android real, si `/proc/stat` directo
+  falla, la card muestra fuente `uProot` y una nota; no se inventan lecturas.

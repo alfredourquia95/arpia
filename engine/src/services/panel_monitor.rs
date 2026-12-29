@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::services::clock::unix_ms;
-use crate::services::host_probe::{HostSnapshot, sample_host, sample_host_device};
+use crate::services::host_probe::{HostCpuSampler, HostSnapshot, sample_host, sample_host_device};
 use crate::services::net_probe::{
     Connectivity, NetProbe, NetworkFacts, ProbeResult, ProbeState, connectivity,
 };
@@ -30,6 +30,10 @@ const TICK: Duration = Duration::from_millis(500);
 const HISTORY_STEP: Duration = Duration::from_millis(1_000);
 /// Refresco automático de la sonda de internet.
 const PROBE_REFRESH_MS: u64 = 12_000;
+/// Antigüedad máxima de la muestra del feed usada como fallback de CPU
+/// del host (el agente muestrea cada 500 ms; 2.5 s tolera un par de
+/// intervalos perdidos sin enseñar una lectura rancia).
+const HOST_CPU_FRESH_MS: u64 = 2_500;
 
 /// Resumen del feed que viaja en el snapshot del panel.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -200,6 +204,7 @@ fn monitor_loop(
     let mut events = EventLog::new();
     let mut events_arc = Arc::new(EventLog::new());
     let device = sample_host_device();
+    let mut host_cpu_sampler = HostCpuSampler::new();
     let mut host: Option<HostSnapshot> = None;
     let mut last_history = Instant::now()
         .checked_sub(HISTORY_STEP)
@@ -283,7 +288,17 @@ fn monitor_loop(
         }
 
         if last_history.elapsed() >= HISTORY_STEP {
-            let fresh = sample_host(&device, now_ms);
+            let mut fresh = sample_host(&device, now_ms);
+            let guest_stats = if feed_info.loaded
+                && !feed_info.feed_error
+                && feed_info.last_sample_ms > 0
+                && now_ms.saturating_sub(feed_info.last_sample_ms) <= HOST_CPU_FRESH_MS
+            {
+                feed_info.stats.as_ref()
+            } else {
+                None
+            };
+            fresh.cpu = host_cpu_sampler.sample(guest_stats);
             if let Some(event) = tracker.observe_thermal(now_ms, &fresh.thermal) {
                 events.push(event);
                 events_arc = Arc::new(events.clone());

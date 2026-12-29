@@ -24,7 +24,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arpia_engine::services::clock::unix_ms;
-use arpia_engine::services::host_probe::{HostDeviceInfo, ThermalLevel, ThermalSnapshot};
+use arpia_engine::services::host_probe::{
+    CpuCluster, CpuCore, HostDeviceInfo, ThermalLevel, ThermalSnapshot,
+};
 use arpia_engine::services::net_probe::{Connectivity, LinkKind, NetworkFacts};
 use arpia_engine::services::panel_events::{EventKind, EventLog, PanelEvent};
 use arpia_engine::services::panel_monitor::{PanelMonitor, PanelSnapshot};
@@ -66,6 +68,7 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
     let snapshot = signal(Arc::new(PanelSnapshot::default()));
     let history = signal(Arc::new(ResourceHistory::default()));
     let events = signal(Arc::new(EventLog::new()));
+    let host_cpu = signal(Vec::<CpuCore>::new());
     let snap_version = signal(0_u64);
 
     let mon_active = Arc::clone(&mon);
@@ -105,6 +108,9 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
         }
         if !Arc::ptr_eq(&next.events, &events.get_untracked()) {
             events.set(Arc::clone(&next.events));
+        }
+        if host_cpu.with_untracked(|current| current != &next.host.cpu.cores) {
+            host_cpu.set(next.host.cpu.cores.clone());
         }
         snapshot.set(next);
         snap_version.set(version);
@@ -148,8 +154,9 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
                         .max_w(px(1200.0))
                         .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                         .py_3()
-                        .child(health_strip(snapshot))
+                        .child(health_strip(state, snapshot))
                         .child(summary_grid(state, snapshot, history))
+                        .child(host_cpu_card(host_cpu, snapshot))
                         .child(cpu_history_card(history, pulse))
                         .child(processes::processes_block(state))
                         .child(bottom_grid(state, snapshot, events)),
@@ -212,7 +219,7 @@ fn header(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
                     .child(feed_badge(state, snapshot)),
             )
             .child(
-                text("Laboratorio en tiempo real: CPU, RAM, térmica, red, interfaz NSH, procesos e historial de 60 s.")
+                text("Laboratorio en tiempo real: CPU del guest y del host, RAM, térmica, red, interfaz NSH, procesos e historial de 60 s.")
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
             ),
@@ -266,7 +273,7 @@ fn feed_age_text(snapshot: &PanelSnapshot) -> String {
     }
 }
 
-fn health_strip(snapshot: SnapshotSignal) -> impl IntoElement {
+fn health_strip(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
     let level = move || snapshot.with(|s| s.health.level);
     let tone = move || health_tone(level());
     let card = ui::glass_card(
@@ -324,7 +331,60 @@ fn health_strip(snapshot: SnapshotSignal) -> impl IntoElement {
                     .child(meta_text(move || {
                         format!("Enlace: {}", snapshot.with(|s| s.network.link.label()))
                     })),
-            ),
+            )
+            .child(when(
+                move || snapshot.with(|s| s.feed.feed_error),
+                move || {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .p_2()
+                        .rounded(move || theme().radius)
+                        .border_1()
+                        .border_color(move || theme().destructive.opacity(0.5))
+                        .bg(move || theme().destructive.opacity(0.12))
+                        .child(
+                            view()
+                                .flex_none()
+                                .text_color(move || theme().destructive)
+                                .accessibility_elements_hidden(true)
+                                .child(ui::icon(IconName::TriangleAlert, 16.0)),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .child(
+                                    text("Feed del guest sin conexión")
+                                        .text_size(px(13.0))
+                                        .text_color(move || theme().destructive),
+                                )
+                                .child(
+                                    text(move || {
+                                        let message = state.error.get();
+                                        if message.is_empty() {
+                                            "Reintentando la conexión con el agente…".to_owned()
+                                        } else {
+                                            message
+                                        }
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_family("monospace")
+                                    .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Reintentar")
+                                .icon(IconName::RefreshCw)
+                                .on_press(|| processes::feed().retry())
+                                .build(),
+                        )
+                },
+            )),
     );
     info_card(
         "Salud del panel",
@@ -451,6 +511,203 @@ fn summary_grid(
         .child(network_card(snapshot, monitor()))
         .child(interface_card())
         .child(cores_card(state))
+}
+
+/// Mapa de calor de CPU del host (big.LITTLE): una celda por núcleo,
+/// agrupadas por clúster y coloreadas por carga. La señal `host_cpu` la
+/// actualiza el monitor desde `PanelSnapshot.host.cpu`.
+fn host_cpu_card(host_cpu: Signal<Vec<CpuCore>>, snapshot: SnapshotSignal) -> impl IntoElement {
+    let trailing = move || {
+        let count = host_cpu.with(|cores| cores.len());
+        let source = snapshot.with(|s| s.host.cpu.source);
+        if count == 0 {
+            source.label().to_owned()
+        } else {
+            let noun = if count == 1 { "núcleo" } else { "núcleos" };
+            format!("{count} {noun} · {}", source.label())
+        }
+    };
+    let card = ui::glass_card(
+        view()
+            .flex_col()
+            .gap_3()
+            .child(card_title("CPU del host · big.LITTLE", meta_text(trailing)))
+            .child(
+                when(
+                    move || host_cpu.with(|cores| !cores.is_empty()),
+                    move || {
+                        view()
+                            .flex_col()
+                            .gap_3()
+                            .child(cluster_row(host_cpu, CpuCluster::Big))
+                            .child(cluster_row(host_cpu, CpuCluster::Mid))
+                            .child(cluster_row(host_cpu, CpuCluster::Little))
+                            .child(cluster_row(host_cpu, CpuCluster::Unknown))
+                            .child(heat_legend())
+                            .child(when(
+                                move || {
+                                    snapshot.with(|s| {
+                                        s.host.cpu.cores.iter().any(|c| c.pct.is_none())
+                                    })
+                                },
+                                || {
+                                    text("Tomando la primera muestra de CPU del host…")
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().muted_foreground)
+                                },
+                            ))
+                            .child(when(
+                                move || snapshot.with(|s| s.host.cpu.note.is_some()),
+                                move || {
+                                    meta_text(move || {
+                                        snapshot.with(|s| {
+                                            s.host.cpu.note.clone().unwrap_or_default()
+                                        })
+                                    })
+                                },
+                            ))
+                    },
+                )
+                .otherwise(move || {
+                    view()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .py_4()
+                        .child(
+                            text("Sin lectura de CPU del host")
+                                .text_size(px(13.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(meta_text(move || {
+                            snapshot.with(|s| {
+                                s.host.cpu.note.clone().unwrap_or_else(|| {
+                                    "Se intenta /proc/stat directo y, si SELinux lo bloquea, vía uProot."
+                                        .to_owned()
+                                })
+                            })
+                        }))
+                }),
+            ),
+    );
+    info_card(
+        "CPU del host (núcleos)",
+        "Mapa de calor por núcleo del dispositivo Android: cada celda es un cpuN con su uso 0–100 % en el intervalo; el degradado y el borde suben con la carga. Las celdas se agrupan en big/mid/little según la frecuencia máxima.",
+        "Se intenta leer /proc/stat del host directamente; si SELinux lo bloquea, se usan las métricas por núcleo del agente dentro de uProot (que lee el /proc/stat virtualizado por uProot, sintetizado desde contadores del host). La topología big.LITTLE sale de /sys/devices/system/cpu/cpu*/cpufreq.",
+        "No es la CPU del guest por proceso (eso está en Procesos). El /proc/stat de uProot puede limitar el número de CPUs visibles y la clasificación big/mid/little es por frecuencia máxima, no un dato del fabricante; si no se puede leer la frecuencia se muestra «núcleos».",
+        card,
+        ui::no_extra(),
+    )
+}
+
+fn cluster_row(host_cpu: Signal<Vec<CpuCore>>, cluster: CpuCluster) -> impl IntoElement {
+    let present = move || host_cpu.with(|cores| cores.iter().any(|core| core.cluster == cluster));
+    let items = move || {
+        host_cpu.with(|cores| {
+            cores
+                .iter()
+                .filter(|core| core.cluster == cluster)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    when(present, move || {
+        let tiles = each(
+            items,
+            |core: &CpuCore| core.id,
+            move |core, _| core_heat_tile(core),
+        );
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                text(cluster.label())
+                    .w(px(56.0))
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .font_family("monospace")
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(view().flex_1().flex_row().flex_wrap().gap_2().child(tiles))
+    })
+}
+
+fn core_heat_tile(core: ReadSignal<CpuCore>) -> impl IntoElement {
+    let pct = move || core.with(|c| c.pct);
+    let tone = move || host_cpu_tone(pct());
+    let alpha = move || host_heat_alpha(pct());
+    view()
+        .w(px(64.0))
+        .h(px(58.0))
+        .flex_none()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(move || tone().opacity(alpha().2))
+        .bg_linear_to_br()
+        .gradient_from(move || tone().opacity(alpha().0))
+        .gradient_to(move || tone().opacity(alpha().1))
+        .transition_colors()
+        .duration(220.0)
+        .child(
+            text(move || format!("c{}", core.with(|c| c.id)))
+                .text_size(px(11.0))
+                .font_family("monospace")
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(move || pct().map_or_else(|| "–".to_owned(), |value| format!("{value:.0}%")))
+                .text_size(px(13.0))
+                .font_family("monospace")
+                .text_color(move || theme().foreground),
+        )
+}
+
+fn host_cpu_tone(pct: Option<f32>) -> AdaptiveColor {
+    match pct {
+        None => theme().muted_foreground,
+        Some(value) if value >= 85.0 => theme().destructive,
+        Some(value) if value >= 65.0 => theme().color("warning").unwrap_or(theme().destructive),
+        Some(_) => ui::chart_color(1),
+    }
+}
+
+fn host_heat_alpha(pct: Option<f32>) -> (f32, f32, f32) {
+    let load = pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let scale = if pct.is_some() { 1.0 } else { 0.35 };
+    (
+        (0.08 + 0.10 * load) * scale,
+        (0.15 + 0.27 * load) * scale,
+        (0.30 + 0.45 * load) * scale,
+    )
+}
+
+fn heat_legend() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(meta_text("0 %"))
+        .child(
+            view()
+                .h(px(4.0))
+                .flex_1()
+                .rounded_full()
+                .bg_linear_to_r()
+                .gradient_from(move || ui::chart_color(1).opacity(0.15))
+                .gradient_via(move || {
+                    theme()
+                        .color("warning")
+                        .unwrap_or_else(|| ui::chart_color(1))
+                        .opacity(0.55)
+                })
+                .gradient_to(move || theme().destructive.opacity(0.85)),
+        )
+        .child(meta_text("100 %"))
 }
 
 fn cpu_card(state: FeedState, history: HistorySignal) -> impl IntoElement {
@@ -1916,4 +2173,82 @@ fn diagnostics_card(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElem
                 },
             )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, windowed_root};
+
+    use super::*;
+    use arpia_engine::services::host_probe::{HostCpuSnapshot, HostCpuSource, HostSnapshot};
+
+    fn snapshot_with(cores: Vec<CpuCore>, source: HostCpuSource) -> Arc<PanelSnapshot> {
+        Arc::new(PanelSnapshot {
+            host: HostSnapshot {
+                cpu: HostCpuSnapshot {
+                    cores: cores.clone(),
+                    source,
+                    note: None,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    /// La card real de CPU del host con su señal `host_cpu`: pulsar el
+    /// botón actualiza núcleos, porcentajes, clúster y fuente.
+    #[component]
+    fn HostCpuHarness() -> impl IntoElement {
+        let initial = vec![CpuCore {
+            id: 0,
+            pct: Some(12.0),
+            cluster: CpuCluster::Little,
+        }];
+        let host_cpu = signal(initial.clone());
+        let snapshot = signal(snapshot_with(initial, HostCpuSource::DirectProcStat));
+        view()
+            .flex_col()
+            .child(host_cpu_card(host_cpu, snapshot))
+            .child(
+                ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Actualizar")
+                    .on_press(move || {
+                        let cores = vec![
+                            CpuCore {
+                                id: 2,
+                                pct: Some(77.0),
+                                cluster: CpuCluster::Big,
+                            },
+                            CpuCore {
+                                id: 3,
+                                pct: None,
+                                cluster: CpuCluster::Big,
+                            },
+                        ];
+                        host_cpu.set(cores.clone());
+                        snapshot.set(snapshot_with(cores, HostCpuSource::UprootGuest));
+                    })
+                    .build(),
+            )
+    }
+
+    #[test]
+    fn host_cpu_signal_updates_heatmap() {
+        let mut config = EngineConfig::new(windowed_root::<HostCpuHarness>());
+        config.viewport = Size::new(Points(900.0), Points(700.0));
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        assert!(app.shows("c0"));
+        assert!(app.shows("12%"));
+        assert!(app.shows("1 núcleo · directo"));
+
+        app.press("role:button[Actualizar]").unwrap();
+        app.wait_for("text:c2").unwrap();
+        assert!(app.shows("77%"));
+        assert!(app.shows("c3"));
+        assert!(app.shows("–"));
+        assert!(app.shows("2 núcleos · uProot"));
+        assert!(app.shows("Tomando la primera muestra de CPU del host…"));
+    }
 }
