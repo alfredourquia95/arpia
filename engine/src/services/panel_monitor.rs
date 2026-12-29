@@ -4,7 +4,7 @@
 //!
 //! La UI NSH solo hace tres cosas: marca `set_active(bool)` según la
 //! sección visible, empuja `NetworkFacts` derivados de `ambient::network()`
-//! con `set_network`, y drena `version()/snapshot()` cada 500 ms. Todo lo
+//! con `set_network`, y drena `version()/snapshot()` cada 1 s. Todo lo
 //! demás — cadencia de 1 s del historial, sonda automática cada 12 s (y al
 //! cambiar de enlace), tracking de transiciones, salud — vive aquí y no
 //! depende de NSH.
@@ -51,20 +51,23 @@ pub struct PanelFeedInfo {
 }
 
 /// Todo lo que la UI necesita para el panel, en una copia consistente.
+/// `history` y `events` van tras `Arc`: la UI y el canvas comparten la
+/// instantánea sin clonar sus vectores/strings; el monitor solo reemplaza
+/// el `Arc` cuando de verdad hay una muestra o un evento nuevo.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PanelSnapshot {
     /// Última lectura de sensores/dispositivo del host.
     pub host: HostSnapshot,
-    /// Historial de 60 s de CPU/RAM/térmica.
-    pub history: ResourceHistory,
+    /// Historial de 60 s de CPU/RAM/térmica (compartido).
+    pub history: Arc<ResourceHistory>,
     /// Último resultado de la sonda de internet.
     pub probe: ProbeResult,
     /// Conectividad efectiva (enlace + sonda).
     pub connectivity: Connectivity,
     /// Hechos de red actuales entregados por NSH.
     pub network: NetworkFacts,
-    /// Registro de eventos del panel.
-    pub events: EventLog,
+    /// Registro de eventos del panel (compartido).
+    pub events: Arc<EventLog>,
     /// Resumen del feed de procesos.
     pub feed: PanelFeedInfo,
     /// Veredicto de salud del panel (estable/atención/alerta).
@@ -73,7 +76,7 @@ pub struct PanelSnapshot {
 
 struct Shared {
     version: AtomicU64,
-    snapshot: Mutex<PanelSnapshot>,
+    snapshot: Mutex<Arc<PanelSnapshot>>,
 }
 
 /// Handle clonable del monitor (hilo propio, vive lo que viva la app).
@@ -91,7 +94,7 @@ impl PanelMonitor {
         let probe = NetProbe::spawn();
         let shared = Arc::new(Shared {
             version: AtomicU64::new(1),
-            snapshot: Mutex::new(PanelSnapshot::default()),
+            snapshot: Mutex::new(Arc::new(PanelSnapshot::default())),
         });
         let network = Arc::new(Mutex::new(NetworkFacts::default()));
         let active = Arc::new(AtomicBool::new(false));
@@ -157,15 +160,30 @@ impl PanelMonitor {
         self.shared.version.load(Ordering::Relaxed)
     }
 
-    /// Copia del último snapshot publicado.
+    /// Último snapshot compartido (lectura rápida: clona solo el `Arc`).
     #[must_use]
-    pub fn snapshot(&self) -> PanelSnapshot {
+    pub fn snapshot(&self) -> Arc<PanelSnapshot> {
         self.shared
             .snapshot
             .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+            .map(|s| Arc::clone(&s))
+            .unwrap_or_else(|_| Arc::new(PanelSnapshot::default()))
     }
+}
+
+/// Igualdad para decidir si hay que publicar una instantánea nueva.
+/// Compara por puntero el historial y los eventos: comparar su contenido
+/// (60 muestras × núcleos, 24 eventos con Strings) en cada tick de 500 ms
+/// era trabajo puro cuando el `Arc` no cambió.
+fn same_content(next: &PanelSnapshot, current: &PanelSnapshot) -> bool {
+    next.host == current.host
+        && Arc::ptr_eq(&next.history, &current.history)
+        && next.probe == current.probe
+        && next.connectivity == current.connectivity
+        && next.network == current.network
+        && Arc::ptr_eq(&next.events, &current.events)
+        && next.feed == current.feed
+        && next.health == current.health
 }
 
 fn monitor_loop(
@@ -175,10 +193,12 @@ fn monitor_loop(
     active: Arc<AtomicBool>,
     probe: Arc<NetProbe>,
 ) {
-    let mut current = PanelSnapshot::default();
+    let mut current = Arc::new(PanelSnapshot::default());
     let mut tracker = EventTracker::default();
     let mut history = ResourceHistory::new();
+    let mut history_arc = Arc::new(ResourceHistory::new());
     let mut events = EventLog::new();
+    let mut events_arc = Arc::new(EventLog::new());
     let device = sample_host_device();
     let mut host: Option<HostSnapshot> = None;
     let mut last_history = Instant::now()
@@ -206,15 +226,19 @@ fn monitor_loop(
             feed_info.reconnects,
         ) {
             events.push(event);
+            events_arc = Arc::new(events.clone());
         }
         if let Some(event) = tracker.observe_kill(now_ms, &feed_info.last_kill) {
             events.push(event);
+            events_arc = Arc::new(events.clone());
         }
         if let Some(event) = tracker.observe_network(now_ms, network.link) {
             events.push(event);
+            events_arc = Arc::new(events.clone());
         }
         if let Some(event) = tracker.observe_probe(now_ms, network.online(), &probe_result) {
             events.push(event);
+            events_arc = Arc::new(events.clone());
         }
 
         let link_changed = !network_seen || network != last_network;
@@ -262,6 +286,7 @@ fn monitor_loop(
             let fresh = sample_host(&device, now_ms);
             if let Some(event) = tracker.observe_thermal(now_ms, &fresh.thermal) {
                 events.push(event);
+                events_arc = Arc::new(events.clone());
             }
             if feed_info.loaded || !history.is_empty() {
                 history.push(make_sample(
@@ -270,6 +295,7 @@ fn monitor_loop(
                     feed_info.memory.as_ref(),
                     fresh.thermal.hottest_c,
                 ));
+                history_arc = Arc::new(history.clone());
             }
             host = Some(fresh);
             last_history = Instant::now();
@@ -290,11 +316,11 @@ fn monitor_loop(
         });
         let next = PanelSnapshot {
             host: host.clone().unwrap_or_default(),
-            history: history.clone(),
+            history: Arc::clone(&history_arc),
             probe: probe_result,
             connectivity: effective,
             network,
-            events: events.clone(),
+            events: Arc::clone(&events_arc),
             feed: PanelFeedInfo {
                 loaded: feed_info.loaded,
                 feed_error: feed_info.feed_error,
@@ -306,11 +332,12 @@ fn monitor_loop(
             },
             health,
         };
-        if next != current {
-            current = next;
+        if !same_content(&next, &current) {
+            let next = Arc::new(next);
             if let Ok(mut slot) = shared.snapshot.lock() {
-                *slot = current.clone();
+                *slot = Arc::clone(&next);
             }
+            current = next;
             shared.version.fetch_add(1, Ordering::Relaxed);
         }
         std::thread::sleep(TICK);

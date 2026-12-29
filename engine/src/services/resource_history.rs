@@ -7,6 +7,7 @@
 //! la capa NSH no decida reglas de dominio.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use arpia_core::agent::{GuestMemory, GuestStats};
 
@@ -23,8 +24,11 @@ pub struct HistorySample {
     pub at_ms: u64,
     /// CPU global 0–100 (`None` sin baseline o sin feed).
     pub cpu_pct: Option<f32>,
-    /// CPU por núcleo 0–100; vacío si no hay lectura.
-    pub per_core_pct: Vec<f32>,
+    /// CPU por núcleo 0–100; vacío si no hay lectura. Compartido con
+    /// `Arc<[f32]>` para que clonar el historial (cada segundo, para
+    /// publicar el snapshot) no duplique un Vec por cada una de las 60
+    /// muestras.
+    pub per_core_pct: Arc<[f32]>,
     /// RAM usada 0–100 (`None` sin `/proc/meminfo`).
     pub mem_pct: Option<f32>,
     /// Zona térmica más caliente en °C.
@@ -59,9 +63,9 @@ pub fn make_sample(
                 s.per_core_pct
                     .iter()
                     .map(|v| v.clamp(0.0, 100.0) as f32)
-                    .collect()
+                    .collect::<Arc<[_]>>()
             })
-            .unwrap_or_default(),
+            .unwrap_or_else(|| Arc::from(Vec::new())),
         mem_pct: memory.and_then(memory_pct),
         thermal_c,
     }

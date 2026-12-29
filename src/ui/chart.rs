@@ -7,46 +7,57 @@
 //! reglas de dominio. Colores siempre desde tokens (`ui::chart_color`,
 //! `theme()`), nunca literales.
 
-use arpia_engine::services::resource_history::{HISTORY_CAPACITY, ResourceHistory};
+use std::sync::Arc;
+
+use arpia_engine::services::resource_history::{HISTORY_CAPACITY, HistorySample, ResourceHistory};
 use nsh_base::theme;
 use nsh_core::canvas::{CanvasGradient, CanvasTextAlign, CanvasTextBaseline, LineCap, LineJoin};
 use nsh_core::prelude::*;
 
 use crate::ui;
 
-fn sans(size: f32) -> String {
-    format!("500 {size}px system-ui")
-}
+/// Fuente fija del canvas: evita asignar un `String` en cada frame de la
+/// animación de pulso.
+const CANVAS_FONT: &str = "500 12px system-ui";
 
 /// Gráfica de CPU de los últimos 60 s: línea global (relleno degradado)
 /// y una línea fina por núcleo, con ejes 0/50/100 % y tiempo (-60 s,
 /// -30 s, ahora). El punto más nuevo lleva un halo que pulsa al llegar
 /// cada muestra (`pulse` 0→1; con reduced motion queda quieto).
 pub fn history_chart(
-    history: impl Fn() -> ResourceHistory + Copy + 'static,
+    history: impl Fn() -> Arc<ResourceHistory> + Copy + 'static,
     pulse: AnimatedValue,
     height: f32,
 ) -> impl IntoElement {
     let width = signal(0.0_f32);
+    // El halo se deriva UNA vez, fuera del `draw`. Antes `pulse.mul().add()`
+    // se evaluaba en cada frame del canvas y creaba un nodo animado nuevo
+    // por frame (churn de memoria durante el pulso).
+    let halo_radius = pulse.mul(4.0).add(5.0);
     canvas(move || {
         let w = width.get();
         if w > 0.0 {
             let data = history();
-            draw_history(&data, w, height, &pulse)
+            draw_history(data.as_ref(), w, height, &halo_radius)
         } else {
             Painter::new()
         }
     })
     .w_full()
     .h(px(height))
-    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+    .on_layout(move |frame: &Bounds<Points>| {
+        let w = frame.size.width.0;
+        if (width.get_untracked() - w).abs() > 0.01 {
+            width.set(w);
+        }
+    })
 }
 
 fn draw_history(
     history: &ResourceHistory,
     width: f32,
     height: f32,
-    pulse: &AnimatedValue,
+    halo_radius: &AnimatedNode,
 ) -> Painter {
     let c_grid = color(theme().border).opacity(0.5);
     let c_label = color(theme().muted_foreground);
@@ -59,7 +70,7 @@ fn draw_history(
     let plot_h = (height - plot_top - plot_bottom).max(10.0);
 
     let mut p = Painter::new()
-        .font(&sans(12.0))
+        .font(CANVAS_FONT)
         .text_baseline(CanvasTextBaseline::Alphabetic);
 
     // Rejilla + etiquetas del eje Y.
@@ -85,11 +96,24 @@ fn draw_history(
     } else {
         samples.len().saturating_sub(1)
     };
-    let left_label = format!("-{span_s}s");
-    let mid_label = format!("-{}s", span_s / 2);
     p = p.fill_color(c_label);
-    p = p.fill_text(&left_label, plot_left, height - 6.0);
-    p = p.fill_text(&mid_label, plot_left + plot_w / 2.0 - 10.0, height - 6.0);
+    // Con la ventana llena las etiquetas son estáticas: así el pulso (que
+    // redibuja cada frame) no asigna dos Strings por frame.
+    p = if span_s == HISTORY_CAPACITY.saturating_sub(1) {
+        p.fill_text("-60s", plot_left, height - 6.0).fill_text(
+            "-30s",
+            plot_left + plot_w / 2.0 - 10.0,
+            height - 6.0,
+        )
+    } else {
+        let left_label = format!("-{span_s}s");
+        let mid_label = format!("-{}s", span_s / 2);
+        p.fill_text(&left_label, plot_left, height - 6.0).fill_text(
+            &mid_label,
+            plot_left + plot_w / 2.0 - 10.0,
+            height - 6.0,
+        )
+    };
     p = p.fill_text("ahora", width - plot_right - 34.0, height - 6.0);
 
     if samples.len() < 2 {
@@ -141,24 +165,32 @@ fn draw_history(
         }
     }
 
-    // Serie global con relleno degradado.
-    let global: Vec<(usize, f32, f32)> = samples
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.cpu_pct.map(|v| (i, x_at(i), y_at(v))))
-        .collect();
-    if global.len() >= 2 {
-        let (_, first_x, _) = global[0];
-        let (_, last_x, last_y) = *global.last().unwrap_or(&global[0]);
+    // Serie global con relleno degradado. Dos pasadas sobre las muestras
+    // sin recolectar un Vec por frame (antes se asignaba en cada pulso).
+    let points = || {
+        samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.cpu_pct.map(|v| (x_at(i), y_at(v))))
+    };
+    let count = points().count();
+    if count >= 2 {
+        let mut iter = points();
+        let (first_x, first_y) = iter.next().unwrap_or_default();
+        let mut last = (first_x, first_y);
+        for point in iter {
+            last = point;
+        }
+        let (last_x, last_y) = last;
         let base_y = plot_top + plot_h;
         let gradient =
             CanvasGradient::linear(point(px(0.0), px(plot_top)), point(px(0.0), px(base_y)))
                 .add_color_stop(Percentage(0.0), c_global.opacity(0.28))
                 .add_color_stop(Percentage(1.0), c_global.opacity(0.0));
 
-        p = p.begin_path().move_to(global[0].1, global[0].2);
-        for (_, x, y) in global.iter().skip(1) {
-            p = p.line_to(*x, *y);
+        p = p.begin_path().move_to(first_x, first_y);
+        for (x, y) in points().skip(1) {
+            p = p.line_to(x, y);
         }
         p = p
             .line_to(last_x, base_y)
@@ -167,9 +199,9 @@ fn draw_history(
             .fill_style(gradient)
             .fill()
             .begin_path()
-            .move_to(global[0].1, global[0].2);
-        for (_, x, y) in global.iter().skip(1) {
-            p = p.line_to(*x, *y);
+            .move_to(first_x, first_y);
+        for (x, y) in points().skip(1) {
+            p = p.line_to(x, y);
         }
         p = p
             .line_width(2.4)
@@ -179,10 +211,9 @@ fn draw_history(
             .stroke();
 
         // Punto más nuevo: halo animado con el pulso de muestra nueva.
-        let halo_radius = pulse.mul(4.0).add(5.0);
         p = p
             .begin_path()
-            .arc(last_x, last_y, &halo_radius, 0.0, std::f32::consts::TAU)
+            .arc(last_x, last_y, halo_radius, 0.0, std::f32::consts::TAU)
             .fill_color(c_global.opacity(0.20))
             .fill()
             .begin_path()
@@ -207,7 +238,7 @@ pub enum SparkKind {
 /// Mini gráfica de una serie del historial (sin ejes), para el pie de las
 /// cards de resumen. La escala es fija: CPU/RAM 0–100 %, térmica 20–85 °C.
 pub fn sparkline(
-    history: impl Fn() -> ResourceHistory + Copy + 'static,
+    history: impl Fn() -> Arc<ResourceHistory> + Copy + 'static,
     kind: SparkKind,
     tone: impl Fn() -> AdaptiveColor + Copy + 'static,
     height: f32,
@@ -219,54 +250,93 @@ pub fn sparkline(
             return Painter::new();
         }
         let data = history();
-        let values: Vec<f32> = data
-            .samples()
-            .iter()
-            .filter_map(|s| match kind {
-                SparkKind::Cpu => s.cpu_pct,
-                SparkKind::Memory => s.mem_pct,
-                SparkKind::Thermal => s
-                    .thermal_c
-                    .map(|t| ((t - 20.0) / 65.0 * 100.0).clamp(0.0, 100.0)),
-            })
-            .collect();
-        draw_sparkline(&values, w, height, color(tone()))
+        draw_sparkline(data.samples(), kind, w, height, color(tone()))
     })
     .w_full()
     .h(px(height))
-    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+    .on_layout(move |frame: &Bounds<Points>| {
+        let w = frame.size.width.0;
+        if (width.get_untracked() - w).abs() > 0.01 {
+            width.set(w);
+        }
+    })
 }
 
-fn draw_sparkline(values: &[f32], width: f32, height: f32, tone: Hsla) -> Painter {
-    if values.len() < 2 || width <= 2.0 || height <= 2.0 {
+fn spark_value(sample: &HistorySample, kind: SparkKind) -> Option<f32> {
+    match kind {
+        SparkKind::Cpu => sample.cpu_pct,
+        SparkKind::Memory => sample.mem_pct,
+        SparkKind::Thermal => sample
+            .thermal_c
+            .map(|t| ((t - 20.0) / 65.0 * 100.0).clamp(0.0, 100.0)),
+    }
+}
+
+fn draw_sparkline(
+    samples: &std::collections::VecDeque<HistorySample>,
+    kind: SparkKind,
+    width: f32,
+    height: f32,
+    tone: Hsla,
+) -> Painter {
+    let count = samples
+        .iter()
+        .filter_map(|sample| spark_value(sample, kind))
+        .count();
+    if count < 2 || width <= 2.0 || height <= 2.0 {
         return Painter::new();
     }
     let top = 3.0;
     let bottom = height - 3.0;
     let plot_h = (bottom - top).max(2.0);
-    let x_at = |i: usize| i as f32 / (values.len() - 1) as f32 * width;
+    let x_at = |i: usize| i as f32 / (count - 1) as f32 * width;
     let y_at = |v: f32| top + plot_h * (1.0 - v.clamp(0.0, 100.0) / 100.0);
     let gradient = CanvasGradient::linear(point(px(0.0), px(top)), point(px(0.0), px(bottom)))
         .add_color_stop(Percentage(0.0), tone.opacity(0.24))
         .add_color_stop(Percentage(1.0), tone.opacity(0.0));
-    let mut p = Painter::new()
-        .begin_path()
-        .move_to(x_at(0), y_at(values[0]));
-    for (i, value) in values.iter().enumerate().skip(1) {
-        p = p.line_to(x_at(i), y_at(*value));
+
+    // Dos pasadas sobre las muestras, sin recolectar un Vec por redibujo.
+    let mut p = Painter::new();
+    let mut first = true;
+    let mut last = (0.0_f32, 0.0_f32);
+    let mut index = 0usize;
+    for sample in samples {
+        let Some(value) = spark_value(sample, kind) else {
+            continue;
+        };
+        let (x, y) = (x_at(index), y_at(value));
+        p = if first {
+            first = false;
+            p.begin_path().move_to(x, y)
+        } else {
+            p.line_to(x, y)
+        };
+        last = (x, y);
+        index += 1;
     }
     p = p
-        .line_to(x_at(values.len() - 1), bottom)
+        .line_to(last.0, bottom)
         .line_to(x_at(0), bottom)
         .close_path()
         .fill_style(gradient)
         .fill()
-        .begin_path()
-        .move_to(x_at(0), y_at(values[0]));
-    for (i, value) in values.iter().enumerate().skip(1) {
-        p = p.line_to(x_at(i), y_at(*value));
+        .begin_path();
+
+    let mut first = true;
+    let mut index = 0usize;
+    for sample in samples {
+        let Some(value) = spark_value(sample, kind) else {
+            continue;
+        };
+        let (x, y) = (x_at(index), y_at(value));
+        p = if first {
+            first = false;
+            p.move_to(x, y)
+        } else {
+            p.line_to(x, y)
+        };
+        index += 1;
     }
-    let (lx, ly) = (x_at(values.len() - 1), y_at(*values.last().unwrap_or(&0.0)));
     p = p
         .line_width(1.8)
         .line_join(LineJoin::Round)
@@ -274,7 +344,7 @@ fn draw_sparkline(values: &[f32], width: f32, height: f32, tone: Hsla) -> Painte
         .stroke_color(tone)
         .stroke()
         .begin_path()
-        .arc(lx, ly, 2.2, 0.0, std::f32::consts::TAU)
+        .arc(last.0, last.1, 2.2, 0.0, std::f32::consts::TAU)
         .fill_color(tone)
         .fill();
     p
@@ -326,5 +396,10 @@ pub fn thermal_gauge(temp_c: impl Fn() -> Option<f32> + Copy + 'static) -> impl 
     })
     .w_full()
     .h(px(14.0))
-    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
+    .on_layout(move |frame: &Bounds<Points>| {
+        let w = frame.size.width.0;
+        if (width.get_untracked() - w).abs() > 0.01 {
+            width.set(w);
+        }
+    })
 }

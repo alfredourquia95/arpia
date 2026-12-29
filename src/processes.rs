@@ -46,7 +46,7 @@ pub(crate) fn feed() -> Arc<ProcFeed> {
 pub struct FeedState {
     /// Filas del guest + la fila propia de Arpía (pid 0), ordenadas por
     /// pid en el feed (el orden visible lo aplica el panel).
-    pub rows: Signal<Vec<ProcessRow>>,
+    pub rows: Signal<Vec<Arc<ProcessRow>>>,
     /// Último error de conexión/suscripción (vacío = sano).
     pub error: Signal<String>,
     /// Resultado del último kill (visible hasta el siguiente).
@@ -60,14 +60,14 @@ pub struct FeedState {
     pub stats: Signal<Option<GuestStats>>,
 }
 
-/// Arranca el drainer del feed (500 ms) y devuelve las señales que
-/// proyecta. Cada tabla nueva se copia una sola vez; `memory` y `stats`
-/// solo se escriben cuando cambian (los medidores no se re-ejecutan con
-/// la misma lectura).
+/// Arranca el drainer del feed (1 s, misma cadencia que el panel) y
+/// devuelve las señales que proyecta. Cada tabla nueva se copia una sola
+/// vez (filas `Arc`); `memory` y `stats` solo se escriben cuando cambian
+/// (los medidores no se re-ejecutan con la misma lectura).
 pub fn start_feed() -> FeedState {
     let feed = feed();
     let feed_drainer = Arc::clone(&feed);
-    let rows = signal(Vec::<ProcessRow>::new());
+    let rows = signal(Vec::<Arc<ProcessRow>>::new());
     let error = signal(String::new());
     let last_kill = signal(String::new());
     let loaded = signal(false);
@@ -75,7 +75,7 @@ pub fn start_feed() -> FeedState {
     let memory = signal(None::<GuestMemory>);
     let stats = signal(None::<GuestStats>);
 
-    set_interval(Duration::from_millis(500), move || {
+    set_interval(Duration::from_millis(1000), move || {
         if feed_drainer.version() == version.get_untracked() {
             return;
         }
@@ -178,7 +178,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     let header = ui::info_popover(
         "Procesos del guest",
         "Tabla viva de procesos del guest: PID, nombre, estado, CPU relativa a un núcleo, RSS, PPID y cmdline al expandir la fila. La cabecera resume activos y suma de RAM.",
-        "Agente del guest (procfs.rs) leyendo /proc/<pid>/stat, /proc/meminfo y /proc/<pid>/cmdline (cacheado por pid+comm); feed persistente del engine con deltas cada 500 ms.",
+        "Agente del guest (procfs.rs) leyendo /proc/<pid>/stat, /proc/meminfo y /proc/<pid>/cmdline (solo al nacer o cambiar de comm); feed persistente del engine con deltas cada 500 ms.",
         "El % de CPU es relativo a un núcleo (puede pasar de 100). Los hilos del kernel no traen cmdline y se indica «sin cmdline». La fila con PID 0 es la propia Arpía (la UI).",
         header,
         ui::no_extra(),
@@ -394,7 +394,7 @@ fn process_row(
     confirm: Signal<Option<u32>>,
     expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
 ) -> impl IntoElement {
     let compact = move || horizontal_size_class() == SizeClass::Compact;
     let feed_compact = Arc::clone(&feed);
@@ -410,7 +410,7 @@ fn regular_row(
     confirm: Signal<Option<u32>>,
     expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
 ) -> impl IntoElement {
     let open = move || {
         row.with(|r| r.as_ref().map(|r| r.pid))
@@ -450,7 +450,7 @@ fn compact_row(
     confirm: Signal<Option<u32>>,
     expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
 ) -> impl IntoElement {
     let open = move || {
         row.with(|r| r.as_ref().map(|r| r.pid))
@@ -492,7 +492,10 @@ fn compact_row(
 /// Botón para expandir/colapsar el detalle de una fila (PPID, cmdline,
 /// CPU/RSS exactos). Un solo `expanded` global: abrir una fila cierra la
 /// anterior. Mantiene el patrón de botón estable (solo cambia el icono).
-fn detail_button(expanded: Signal<Option<u32>>, row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn detail_button(
+    expanded: Signal<Option<u32>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
+) -> impl IntoElement {
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
     let open = move || pid_of().is_some_and(|pid| expanded.get() == Some(pid));
     button()
@@ -521,7 +524,7 @@ fn detail_button(expanded: Signal<Option<u32>>, row: Memo<Option<ProcessRow>>) -
 /// Detalle expandido de una fila: lo que la línea compacta no muestra
 /// (PPID, estado completo, cmdline y CPU/RSS exactos). Solo lectura.
 fn detail_panel(
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
     memory: Signal<Option<GuestMemory>>,
     pad_x: u16,
 ) -> impl IntoElement {
@@ -603,7 +606,7 @@ fn detail_panel(
         )
 }
 
-fn pid_text(row: Memo<Option<ProcessRow>>, width: f32) -> impl IntoElement {
+fn pid_text(row: Memo<Option<Arc<ProcessRow>>>, width: f32) -> impl IntoElement {
     text(move || {
         row.with(|r| match r.as_ref() {
             // pid 0 = fila propia inyectada por el feed (la app).
@@ -618,7 +621,7 @@ fn pid_text(row: Memo<Option<ProcessRow>>, width: f32) -> impl IntoElement {
     .text_color(move || theme().foreground)
 }
 
-fn row_dot(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn row_dot(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     view()
         .w(px(8.0))
         .h(px(8.0))
@@ -627,7 +630,7 @@ fn row_dot(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
         .bg(move || row.with(|r| r.as_ref().map_or(theme().muted, |r| kind_color(r.kind))))
 }
 
-fn name_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn name_text(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     text(move || {
         row.with(|r| {
             r.as_ref()
@@ -651,7 +654,7 @@ fn name_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
     })
 }
 
-fn state_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn state_text(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     text(move || {
         row.with(|r| r.as_ref().map(|r| r.state.clone()))
             .unwrap_or_default()
@@ -662,7 +665,7 @@ fn state_text(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
     .text_color(move || theme().muted_foreground)
 }
 
-fn cpu_bar(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn cpu_bar(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     ui::meter_bar(
         move || {
             row.with(|r| {
@@ -677,7 +680,10 @@ fn cpu_bar(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
     )
 }
 
-fn ram_bar(row: Memo<Option<ProcessRow>>, memory: Signal<Option<GuestMemory>>) -> impl IntoElement {
+fn ram_bar(
+    row: Memo<Option<Arc<ProcessRow>>>,
+    memory: Signal<Option<GuestMemory>>,
+) -> impl IntoElement {
     ui::meter_bar(
         move || {
             let rss = row.with(|r| r.as_ref().and_then(|r| r.mem_rss_kb).unwrap_or(0)) as f64;
@@ -696,7 +702,7 @@ fn ram_bar(row: Memo<Option<ProcessRow>>, memory: Signal<Option<GuestMemory>>) -
     )
 }
 
-fn cpu_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn cpu_value(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     text(move || {
         row.with(|r| {
             r.as_ref()
@@ -712,7 +718,7 @@ fn cpu_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
     .text_color(move || theme().muted_foreground)
 }
 
-fn ram_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn ram_value(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     text(move || {
         row.with(|r| {
             r.as_ref()
@@ -728,7 +734,7 @@ fn ram_value(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
     .text_color(move || theme().muted_foreground)
 }
 
-fn cpu_cell(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+fn cpu_cell(row: Memo<Option<Arc<ProcessRow>>>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -739,7 +745,7 @@ fn cpu_cell(row: Memo<Option<ProcessRow>>) -> impl IntoElement {
 }
 
 fn ram_cell(
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
     memory: Signal<Option<GuestMemory>>,
 ) -> impl IntoElement {
     view()
@@ -784,9 +790,9 @@ fn compact_metric(
 fn close_button(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
-    row: Memo<Option<ProcessRow>>,
+    row: Memo<Option<Arc<ProcessRow>>>,
 ) -> impl IntoElement {
-    let closable = move || row.with(|r| r.as_ref().is_some_and(ProcessRow::closable));
+    let closable = move || row.with(|r| r.as_ref().is_some_and(|r| r.closable()));
     let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
     let armed = move || closable() && pid_of().is_some_and(|pid| confirm.get() == Some(pid));
     button()

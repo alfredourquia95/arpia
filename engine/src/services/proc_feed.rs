@@ -142,8 +142,10 @@ pub struct ProcessRow {
     /// Parent PID (`ppid`, field 4 of `/proc/<pid>/stat`).
     pub ppid: Option<u32>,
     /// Command line (`/proc/<pid>/cmdline`, NUL → spaces, capped at 512
-    /// bytes); `None` for kernel threads or older daemons.
-    pub cmdline: Option<String>,
+    /// bytes); `None` for kernel threads, older daemons o cuando el delta
+    /// la omite porque no cambió. Compartida con `Arc<str>` para que clonar
+    /// una fila o la tabla sea barato.
+    pub cmdline: Option<Arc<str>>,
 }
 
 impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
@@ -158,7 +160,9 @@ impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
             cpu_pct: info.cpu_pct,
             mem_rss_kb: info.mem_rss_kb,
             ppid,
-            cmdline: info.cmdline,
+            // `Some("")` es el centinela del agente para cmdline vacía en
+            // un delta explícito; una fila normal nunca guarda cadena vacía.
+            cmdline: info.cmdline.map(Arc::from),
         }
     }
 }
@@ -194,8 +198,10 @@ impl ProcessRow {
 pub struct ProcessTable {
     /// Bumped on every applied snapshot/delta or error change.
     pub version: u64,
-    /// Rows sorted by pid ascending.
-    pub rows: Vec<ProcessRow>,
+    /// Rows sorted by pid ascending. Compartidas con `Arc` para que el
+    /// drainer de la UI y el monitor clonen la tabla sin duplicar nombres ni
+    /// cmdlines en cada tick.
+    pub rows: Vec<Arc<ProcessRow>>,
     /// Last connection/subscription failure (empty when healthy). The
     /// last known rows stay visible while this is set.
     pub error: String,
@@ -499,7 +505,15 @@ fn drain(
                 ts,
                 ..
             })) => {
-                let mut rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
+                let mut rows: Vec<Arc<ProcessRow>> = processes
+                    .into_iter()
+                    .map(|mut info| {
+                        if info.cmdline.as_deref() == Some("") {
+                            info.cmdline = None;
+                        }
+                        Arc::new(info.into())
+                    })
+                    .collect();
                 upsert_self_row(&mut rows);
                 apply(table, |t| {
                     t.rows = sort_by_pid(rows);
@@ -616,7 +630,7 @@ fn mark_row_dead(table: &Arc<Mutex<ProcessTable>>, pid: i32) {
             .find(|r| i32::try_from(r.pid).unwrap_or(i32::MAX) == pid)
             && row.state != "Z"
         {
-            row.state = "Z".to_owned();
+            Arc::make_mut(row).state = "Z".to_owned();
             t.version += 1;
         }
     });
@@ -629,14 +643,18 @@ fn mark_row_dead(table: &Arc<Mutex<ProcessTable>>, pid: i32) {
 /// ver cuánto consume Arpía misma — la queja que motivó 4c, porque el
 /// agente dentro del guest no necesariamente ve el proceso Android.
 fn self_row() -> Option<ProcessRow> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let rss_kb = status
+    use std::io::BufRead;
+
+    // Corta en `VmRSS:` sin cargar `/proc/self/status` completo en un
+    // String en cada delta (se llama cada 500 ms).
+    let file = std::fs::File::open("/proc/self/status").ok()?;
+    let rss_kb = std::io::BufReader::new(file)
         .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))?
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()?;
+        .map_while(Result::ok)
+        .find_map(|l| {
+            let rest = l.strip_prefix("VmRSS:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })?;
     let name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -662,8 +680,9 @@ fn self_row() -> Option<ProcessRow> {
 /// si ya está (pid 0) se reemplaza con el RSS más fresco; si no, se
 /// inserta. La lectura de `/proc/self/status` es un solo fichero por
 /// reconstrucción (500 ms) — barato.
-fn upsert_self_row(rows: &mut Vec<ProcessRow>) {
+fn upsert_self_row(rows: &mut Vec<Arc<ProcessRow>>) {
     let Some(row) = self_row() else { return };
+    let row = Arc::new(row);
     match rows.iter_mut().position(|r| r.pid == 0) {
         Some(at) => rows[at] = row,
         None => rows.push(row),
@@ -673,14 +692,31 @@ fn upsert_self_row(rows: &mut Vec<ProcessRow>) {
 /// Applies a `proc/delta` to the table: upserts replace by pid (new pids
 /// append), removals drop, then the table re-sorts.
 fn apply_delta(table: &mut ProcessTable, upserts: Vec<ProcessRow>, removals: &[i32]) {
-    for row in upserts {
+    for mut row in upserts {
         match table
             .rows
-            .iter_mut()
+            .iter()
             .position(|existing| existing.pid == row.pid)
         {
-            Some(at) => table.rows[at] = row,
-            None => table.rows.push(row),
+            Some(at) => {
+                // El agente omite `cmdline` en los deltas de procesos ya
+                // conocidos (solo la manda al nacer o cambiar de comm):
+                // `None` = sin cambio → conservar la copia previa
+                // compartida; `Some("")` = vacía explícita (exec a un
+                // proceso sin argv) → limpiar.
+                match row.cmdline.as_deref() {
+                    None => row.cmdline = table.rows[at].cmdline.clone(),
+                    Some("") => row.cmdline = None,
+                    Some(_) => {}
+                }
+                table.rows[at] = Arc::new(row);
+            }
+            None => {
+                if row.cmdline.as_deref() == Some("") {
+                    row.cmdline = None;
+                }
+                table.rows.push(Arc::new(row));
+            }
         }
     }
     if !removals.is_empty() {
@@ -693,12 +729,12 @@ fn apply_delta(table: &mut ProcessTable, upserts: Vec<ProcessRow>, removals: &[i
 }
 
 /// Stable pid ordering (the daemon emits in `/proc` glob order).
-fn sort_by_pid(mut rows: Vec<ProcessRow>) -> Vec<ProcessRow> {
+fn sort_by_pid(mut rows: Vec<Arc<ProcessRow>>) -> Vec<Arc<ProcessRow>> {
     sort_by_pid_in_place(&mut rows);
     rows
 }
 
-fn sort_by_pid_in_place(rows: &mut [ProcessRow]) {
+fn sort_by_pid_in_place(rows: &mut [Arc<ProcessRow>]) {
     rows.sort_by_key(|row| row.pid);
 }
 

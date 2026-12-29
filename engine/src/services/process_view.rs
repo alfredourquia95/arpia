@@ -3,6 +3,8 @@
 //! Lógica pura sobre `ProcessRow` (sin NSH): la UI solo pinta lo que estas
 //! funciones devuelven y conserva su estado de filtro/orden como datos.
 
+use std::sync::Arc;
+
 use crate::services::proc_feed::{ProcessRow, RowKind};
 
 /// Criterio de orden de la tabla de procesos.
@@ -49,7 +51,7 @@ pub const CLASS_ORDER: [RowKind; 4] = [
 
 /// Agrega procesos vivos por clase (los zombies no cuentan).
 #[must_use]
-pub fn class_aggs(rows: &[ProcessRow]) -> [ClassAgg; 4] {
+pub fn class_aggs(rows: &[Arc<ProcessRow>]) -> [ClassAgg; 4] {
     let mut out = [ClassAgg::default(); 4];
     for row in rows {
         if row.is_dead() {
@@ -65,7 +67,7 @@ pub fn class_aggs(rows: &[ProcessRow]) -> [ClassAgg; 4] {
 
 /// Total de procesos vivos y RSS sumado (para el contador del encabezado).
 #[must_use]
-pub fn active_stats(rows: &[ProcessRow]) -> (u32, u64) {
+pub fn active_stats(rows: &[Arc<ProcessRow>]) -> (u32, u64) {
     let mut count = 0u32;
     let mut rss = 0u64;
     for row in rows {
@@ -81,11 +83,11 @@ pub fn active_stats(rows: &[ProcessRow]) -> (u32, u64) {
 /// Filtra por clase (opcional) y ordena según [`ProcessSort`].
 #[must_use]
 pub fn visible_rows(
-    rows: &[ProcessRow],
+    rows: &[Arc<ProcessRow>],
     filter: Option<RowKind>,
     sort: ProcessSort,
-) -> Vec<ProcessRow> {
-    let mut out: Vec<ProcessRow> = rows
+) -> Vec<Arc<ProcessRow>> {
+    let mut out: Vec<Arc<ProcessRow>> = rows
         .iter()
         .filter(|row| filter.is_none_or(|kind| row.kind == kind))
         .cloned()
@@ -95,7 +97,7 @@ pub fn visible_rows(
 }
 
 /// Ordena in-place con desempate estable por PID.
-pub fn sort_rows(rows: &mut [ProcessRow], sort: ProcessSort) {
+pub fn sort_rows(rows: &mut [Arc<ProcessRow>], sort: ProcessSort) {
     match sort {
         ProcessSort::Cpu => rows.sort_by(|a, b| {
             let av = a.cpu_pct.unwrap_or(-1.0);
@@ -108,9 +110,14 @@ pub fn sort_rows(rows: &mut [ProcessRow], sort: ProcessSort) {
             bv.cmp(&av).then_with(|| a.pid.cmp(&b.pid))
         }),
         ProcessSort::Name => rows.sort_by(|a, b| {
+            // Comparación case-insensitive sin asignar Strings por
+            // comparación (antes `to_lowercase()` se llamaba O(n log n));
+            // `char::to_lowercase` conserva el trato Unicode del original.
             a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
+                .chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.name.chars().flat_map(char::to_lowercase))
+                .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
     }

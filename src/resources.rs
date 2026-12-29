@@ -26,7 +26,7 @@ use std::time::Duration;
 use arpia_engine::services::clock::unix_ms;
 use arpia_engine::services::host_probe::{HostDeviceInfo, ThermalLevel, ThermalSnapshot};
 use arpia_engine::services::net_probe::{Connectivity, LinkKind, NetworkFacts};
-use arpia_engine::services::panel_events::{EventKind, PanelEvent};
+use arpia_engine::services::panel_events::{EventKind, EventLog, PanelEvent};
 use arpia_engine::services::panel_monitor::{PanelMonitor, PanelSnapshot};
 use arpia_engine::services::panel_report::PanelDiagnostics;
 use arpia_engine::services::resource_history::{HealthLevel, ResourceHistory};
@@ -42,6 +42,15 @@ use crate::ui::{self, BadgeTone, ButtonSize, ButtonVariant, IconName, SparkKind}
 /// activa/pausa con la sección).
 static MONITOR: OnceLock<Arc<PanelMonitor>> = OnceLock::new();
 
+/// Snapshot compartido que empuja el monitor (sin clonar historial/eventos).
+type SnapshotSignal = Signal<Arc<PanelSnapshot>>;
+/// Historial aparte: el canvas y las sparklines solo se suscriben a este
+/// signal, que cambia una vez por segundo con cada muestra nueva.
+type HistorySignal = Signal<Arc<ResourceHistory>>;
+/// Eventos aparte: la lista solo se re-evalúa cuando el monitor añade un
+/// evento (no en cada muestra del historial).
+type EventsSignal = Signal<Arc<EventLog>>;
+
 fn monitor() -> Arc<PanelMonitor> {
     MONITOR
         .get_or_init(|| PanelMonitor::start(processes::feed()))
@@ -54,7 +63,9 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
     let state = processes::start_feed();
     let mon = monitor();
 
-    let snapshot = signal(PanelSnapshot::default());
+    let snapshot = signal(Arc::new(PanelSnapshot::default()));
+    let history = signal(Arc::new(ResourceHistory::default()));
+    let events = signal(Arc::new(EventLog::new()));
     let snap_version = signal(0_u64);
 
     let mon_active = Arc::clone(&mon);
@@ -79,13 +90,23 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
         mon_net.set_network(network_facts());
     });
 
+    // El monitor muestrea a 500 ms, pero la UI se refresca a 1 s: el
+    // historial y los eventos ya avanzan por segundo, y así se reduce a la
+    // mitad el trabajo reactivo (re-render y texto) del panel.
     let mon_poll = Arc::clone(&mon);
-    set_interval(Duration::from_millis(500), move || {
+    set_interval(Duration::from_millis(1000), move || {
         let version = mon_poll.version();
         if version == snap_version.get_untracked() {
             return;
         }
-        snapshot.set(mon_poll.snapshot());
+        let next = mon_poll.snapshot();
+        if !Arc::ptr_eq(&next.history, &history.get_untracked()) {
+            history.set(Arc::clone(&next.history));
+        }
+        if !Arc::ptr_eq(&next.events, &events.get_untracked()) {
+            events.set(Arc::clone(&next.events));
+        }
+        snapshot.set(next);
         snap_version.set(version);
     });
 
@@ -94,7 +115,7 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
     let pulse = animated_value(1.0_f32);
     let last_at = signal(0_u64);
     effect(move || {
-        let at = snapshot.with(|s| s.history.samples().back().map_or(0, |sample| sample.at_ms));
+        let at = history.with(|h| h.samples().back().map_or(0, |sample| sample.at_ms));
         if at == 0 || at == last_at.get_untracked() {
             return;
         }
@@ -128,10 +149,10 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
                         .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                         .py_3()
                         .child(health_strip(snapshot))
-                        .child(summary_grid(state, snapshot))
-                        .child(cpu_history_card(snapshot, pulse))
+                        .child(summary_grid(state, snapshot, history))
+                        .child(cpu_history_card(history, pulse))
                         .child(processes::processes_block(state))
-                        .child(bottom_grid(state, snapshot)),
+                        .child(bottom_grid(state, snapshot, events)),
                 ),
             ),
         )
@@ -157,7 +178,7 @@ fn network_facts() -> NetworkFacts {
 }
 
 /// Cabecera glass con icono, título, badge del feed y línea de contexto.
-fn header(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn header(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
     let compact = move || horizontal_size_class() == SizeClass::Compact;
     ui::glass_bar(
         view()
@@ -200,7 +221,7 @@ fn header(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement
 
 /// Estado del feed del guest: en vivo, esperando o reconectando. Solo el
 /// error de conexión pinta «reconectando» (un kill rechazado no es caída).
-fn feed_badge(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn feed_badge(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
     when(
         move || snapshot.with(|s| s.feed.feed_error),
         move || ui::badge(BadgeTone::Warning, "reconectando"),
@@ -245,7 +266,7 @@ fn feed_age_text(snapshot: &PanelSnapshot) -> String {
     }
 }
 
-fn health_strip(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn health_strip(snapshot: SnapshotSignal) -> impl IntoElement {
     let level = move || snapshot.with(|s| s.health.level);
     let tone = move || health_tone(level());
     let card = ui::glass_card(
@@ -293,7 +314,7 @@ fn health_strip(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
                     .items_center()
                     .gap_x(px(14.0))
                     .gap_y(px(4.0))
-                    .child(meta_text(move || snapshot.with(feed_age_text)))
+                    .child(meta_text(move || snapshot.with(|s| feed_age_text(s))))
                     .child(meta_text(move || {
                         format!("Reconexiones {}", snapshot.with(|s| s.feed.reconnects))
                     }))
@@ -404,8 +425,11 @@ fn icon_disc(
 
 /// Resumen glass adaptativo: 1 columna Compact, 2 Regular, 3 en pantallas
 /// anchas (≥1000 pt). Las seis cards comparten el mismo patrón de tooltip.
-fn summary_grid(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
-    let history = move || snapshot.with(|s| s.history.clone());
+fn summary_grid(
+    state: FeedState,
+    snapshot: SnapshotSignal,
+    history: HistorySignal,
+) -> impl IntoElement {
     let compact = move || horizontal_size_class() == SizeClass::Compact;
     let cols = move || -> u16 {
         if compact() {
@@ -423,16 +447,13 @@ fn summary_grid(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoE
         .gap_3()
         .child(cpu_card(state, history))
         .child(memory_card(state, history))
-        .child(thermal_card(snapshot))
+        .child(thermal_card(snapshot, history))
         .child(network_card(snapshot, monitor()))
         .child(interface_card())
         .child(cores_card(state))
 }
 
-fn cpu_card(
-    state: FeedState,
-    history: impl Fn() -> ResourceHistory + Copy + 'static,
-) -> impl IntoElement {
+fn cpu_card(state: FeedState, history: HistorySignal) -> impl IntoElement {
     let stats = state.stats;
     let cpu_pct = move || stats.with(|s| s.as_ref().and_then(|s| s.cpu_pct).unwrap_or(0.0) as f32);
     let tone = move || pressure_tone(cpu_pct(), ui::chart_color(1));
@@ -496,7 +517,12 @@ fn cpu_card(
                                             })),
                                     ),
                             )
-                            .child(ui::sparkline(history, SparkKind::Cpu, tone, 34.0))
+                            .child(ui::sparkline(
+                                move || history.get(),
+                                SparkKind::Cpu,
+                                tone,
+                                34.0,
+                            ))
                     },
                 )
                 .otherwise(move || guest_empty(state, "Sin lectura de /proc/stat del guest.")),
@@ -520,10 +546,7 @@ fn mem_used_pct(m: arpia_core::agent::GuestMemory) -> f32 {
     }
 }
 
-fn memory_card(
-    state: FeedState,
-    history: impl Fn() -> ResourceHistory + Copy + 'static,
-) -> impl IntoElement {
+fn memory_card(state: FeedState, history: HistorySignal) -> impl IntoElement {
     let memory = state.memory;
     let used_pct = move || memory.with(|m| m.map_or(0.0, mem_used_pct));
     let tone = move || pressure_tone(used_pct(), ui::chart_color(2));
@@ -600,7 +623,12 @@ fn memory_card(
                                     ),
                             )
                             .child(ui::meter_bar(used_pct, tone, 8.0))
-                            .child(ui::sparkline(history, SparkKind::Memory, tone, 34.0))
+                            .child(ui::sparkline(
+                                move || history.get(),
+                                SparkKind::Memory,
+                                tone,
+                                34.0,
+                            ))
                     },
                 )
                 .otherwise(move || guest_empty(state, "Sin lectura de /proc/meminfo del guest.")),
@@ -654,8 +682,7 @@ fn thermal_zones_line(thermal: &ThermalSnapshot) -> String {
     parts.join(" · ")
 }
 
-fn thermal_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
-    let history = move || snapshot.with(|s| s.history.clone());
+fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoElement {
     let temp = move || snapshot.with(|s| s.host.thermal.hottest_c);
     let level = move || snapshot.with(|s| s.host.thermal.level());
     let tone = move || thermal_tone(level());
@@ -714,7 +741,12 @@ fn thermal_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
                                     .child(meta_text("20 °C"))
                                     .child(meta_text("85 °C")),
                             )
-                            .child(ui::sparkline(history, SparkKind::Thermal, tone, 34.0))
+                            .child(ui::sparkline(
+                                move || history.get(),
+                                SparkKind::Thermal,
+                                tone,
+                                34.0,
+                            ))
                     },
                 )
                 .otherwise(move || thermal_empty(snapshot)),
@@ -730,7 +762,7 @@ fn thermal_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
     )
 }
 
-fn thermal_empty(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn thermal_empty(snapshot: SnapshotSignal) -> impl IntoElement {
     let note = move || {
         snapshot.with(|s| {
             s.host
@@ -800,7 +832,7 @@ fn network_icon(link: LinkKind, conn: Connectivity) -> IconName {
     }
 }
 
-fn network_icon_disc(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn network_icon_disc(snapshot: SnapshotSignal) -> impl IntoElement {
     let tone = move || conn_tone(snapshot.with(|s| s.connectivity));
     let icon = move || snapshot.with(|s| network_icon(s.network.link, s.connectivity));
     view()
@@ -866,7 +898,7 @@ fn age_label(age_ms: u64) -> String {
     }
 }
 
-fn network_probe_line(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn network_probe_line(snapshot: SnapshotSignal) -> impl IntoElement {
     meta_text(move || {
         snapshot.with(|s| {
             let age = if s.probe.checked_at_ms > 0 {
@@ -933,7 +965,7 @@ fn network_checking_row() -> impl IntoElement {
     .otherwise(checked)
 }
 
-fn network_card(snapshot: Signal<PanelSnapshot>, mon: Arc<PanelMonitor>) -> impl IntoElement {
+fn network_card(snapshot: SnapshotSignal, mon: Arc<PanelMonitor>) -> impl IntoElement {
     let probe_extra = view().flex_col().gap_2().w_full().child(
         ui::button(
             ButtonVariant::Secondary,
@@ -973,7 +1005,7 @@ fn network_card(snapshot: Signal<PanelSnapshot>, mon: Arc<PanelMonitor>) -> impl
                                     .transition_colors()
                                     .duration(220.0),
                             )
-                            .child(meta_text(move || snapshot.with(network_detail))),
+                            .child(meta_text(move || snapshot.with(|s| network_detail(s)))),
                     ),
             )
             .child(
@@ -1244,12 +1276,11 @@ fn core_row(idx: usize, pct: Memo<f32>) -> impl IntoElement {
         )
 }
 
-fn cpu_legend(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn cpu_legend(history: HistorySignal) -> impl IntoElement {
     let cores = each(
         move || {
-            let count = snapshot.with(|s| {
-                s.history
-                    .samples()
+            let count = history.with(|h| {
+                h.samples()
                     .back()
                     .map_or(0, |sample| sample.per_core_pct.len())
             });
@@ -1296,9 +1327,8 @@ fn cpu_legend(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
         .child(meta_text("0–100 % · 60 muestras · 1/s"))
 }
 
-fn cpu_history_card(snapshot: Signal<PanelSnapshot>, pulse: AnimatedValue) -> impl IntoElement {
-    let history = move || snapshot.with(|s| s.history.clone());
-    let samples = move || format!("{}/60 muestras", snapshot.with(|s| s.history.len()));
+fn cpu_history_card(history: HistorySignal, pulse: AnimatedValue) -> impl IntoElement {
+    let samples = move || format!("{}/60 muestras", history.with(|h| h.len()));
     let card = ui::glass_card(
         view()
             .flex_col()
@@ -1307,8 +1337,8 @@ fn cpu_history_card(snapshot: Signal<PanelSnapshot>, pulse: AnimatedValue) -> im
                 "Historial de CPU · 60 s",
                 meta_text(samples),
             ))
-            .child(ui::history_chart(history, pulse, 180.0))
-            .child(cpu_legend(snapshot))
+            .child(ui::history_chart(move || history.get(), pulse, 180.0))
+            .child(cpu_legend(history))
             .child(
                 text("La línea global y una por núcleo; el punto pulsante marca la muestra más reciente. El eje X son 60 s y el eje Y 0–100 %.")
                     .text_size(px(12.0))
@@ -1325,7 +1355,11 @@ fn cpu_history_card(snapshot: Signal<PanelSnapshot>, pulse: AnimatedValue) -> im
     )
 }
 
-fn bottom_grid(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn bottom_grid(
+    state: FeedState,
+    snapshot: SnapshotSignal,
+    events: EventsSignal,
+) -> impl IntoElement {
     let cols = move || -> u16 {
         if horizontal_size_class() == SizeClass::Compact || window().width.0 < 900.0 {
             1
@@ -1344,7 +1378,7 @@ fn bottom_grid(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoEl
                 .grid()
                 .grid_cols(cols)
                 .gap_3()
-                .child(events_card(snapshot))
+                .child(events_card(snapshot, events))
                 .child(diagnostics_card(state, snapshot)),
         )
 }
@@ -1541,7 +1575,7 @@ fn guest_line(feed: &arpia_engine::services::panel_monitor::PanelFeedInfo) -> St
     format!("Agente {agent} · rootfs {rootfs}")
 }
 
-fn device_info_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn device_info_card(snapshot: SnapshotSignal) -> impl IntoElement {
     let cols = move || -> u16 {
         if horizontal_size_class() == SizeClass::Compact {
             1
@@ -1641,9 +1675,9 @@ fn event_kind_color(kind: EventKind) -> AdaptiveColor {
     }
 }
 
-fn events_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoElement {
     let list_view = each(
-        move || snapshot.with(|s| s.events.recent(10)),
+        move || events.with(|e| e.recent(10)),
         |event: &PanelEvent| (event.at_ms, event.kind.as_str(), event.text.clone()),
         move |event, _| {
             let kind = move || event.with(|e| e.kind);
@@ -1695,7 +1729,7 @@ fn events_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
         },
     );
     let empty = when(
-        move || snapshot.with(|s| s.events.is_empty()),
+        move || events.with(|e| e.is_empty()),
         || {
             text("Sin eventos todavía: aparecerán cuando el feed conecte, cambie la térmica, la red o termine una sonda.")
                 .text_size(px(13.0))
@@ -1718,7 +1752,7 @@ fn events_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
                             .text_color(move || theme().foreground),
                     )
                     .child(meta_text(move || {
-                        format!("{} guardados", snapshot.with(|s| s.events.len()))
+                        format!("{} guardados", events.with(|e| e.len()))
                     }))
                     .child(
                         view()
@@ -1746,7 +1780,7 @@ fn events_card(snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
     )
 }
 
-fn build_diagnostics(snapshot: PanelSnapshot, state: FeedState) -> PanelDiagnostics {
+fn build_diagnostics(snapshot: &PanelSnapshot, state: FeedState) -> PanelDiagnostics {
     let app = app_info();
     let locale = locale_settings();
     let perf = perf_stats();
@@ -1786,7 +1820,7 @@ fn build_diagnostics(snapshot: PanelSnapshot, state: FeedState) -> PanelDiagnost
         interface_memory_bytes: perf.and_then(|s| s.memory),
         network: snapshot.network,
         connectivity: snapshot.connectivity,
-        probe: snapshot.probe,
+        probe: snapshot.probe.clone(),
         host,
         guest_loaded: snapshot.feed.loaded,
         guest_feed_error: snapshot.feed.feed_error,
@@ -1808,10 +1842,10 @@ fn build_diagnostics(snapshot: PanelSnapshot, state: FeedState) -> PanelDiagnost
     }
 }
 
-fn diagnostics_card(state: FeedState, snapshot: Signal<PanelSnapshot>) -> impl IntoElement {
+fn diagnostics_card(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
     let copied = signal(false);
     let on_copy = move || {
-        let diag = snapshot.with(|s| build_diagnostics(s.clone(), state));
+        let diag = snapshot.with(|s| build_diagnostics(s.as_ref(), state));
         drop(set_clipboard_text(diag.to_json()));
         copied.set(true);
     };

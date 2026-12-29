@@ -64,12 +64,11 @@ pub(crate) struct Sampler {
     /// `include_cpu`.
     cpu: HashMap<i32, CpuBaseline>,
     /// `ProcessInfo` de la muestra anterior, para decidir upserts por cambio
-    /// de campo (estado, nombre, RSS…).
+    /// de campo (estado, nombre, RSS…) y detectar pids nuevos o `exec`
+    /// (cambio de `comm`). Su `cmdline` va siempre vacía: el texto no se
+    /// guarda ni se clona aquí; solo viaja en el upsert cuando el pid es
+    /// nuevo o cambia su `comm`.
     last: HashMap<i32, ProcessInfo>,
-    /// Caché de `cmdline` por pid: `(comm, cmdline)`. Solo se relee
-    /// `/proc/<pid>/cmdline` cuando el pid es nuevo o cambió su `comm`
-    /// (exec); así el muestreo de memoria no duplica I/O en cada tick.
-    cmdlines: HashMap<i32, (String, Option<String>)>,
 }
 
 /// Resultado de un ciclo de muestreo: procesos nuevos/cambiados y pids que
@@ -88,7 +87,6 @@ impl Sampler {
     pub(crate) fn reset(&mut self) {
         self.cpu.clear();
         self.last.clear();
-        self.cmdlines.clear();
     }
 
     /// Primera emisión de una suscripción: tabla completa, sin deltas.
@@ -109,10 +107,26 @@ impl Sampler {
 
     /// Lee `/proc`, construye un [`ProcessInfo`] por pid numérico y diffeó
     /// contra [`Sampler::last`]/[`Sampler::cpu`], actualizándolos al final.
+    ///
+    /// El delta solo lleva `cmdline` cuando el pid es nuevo o cambió su
+    /// `comm`; en el resto de upserts el campo viaja omitido (`None`) y el
+    /// engine conserva la última copia conocida. Esto evita reenviar y
+    /// reserializar hasta 512 B por proceso en cada tick de 500 ms.
     fn scan(&mut self, proc_dir: &Path, include_cpu: bool, include_mem: bool) -> Delta {
         let now = Instant::now();
-        let mut current: HashMap<i32, ProcessInfo> = HashMap::new();
-        let mut cpu_now: HashMap<i32, CpuBaseline> = HashMap::new();
+        // Dimensionar con el tamaño de la muestra anterior evita las
+        // reasignaciones de HashMap/Vec que se repetían en cada tick.
+        let mut current: HashMap<i32, ProcessInfo> =
+            HashMap::with_capacity(self.last.len().max(16));
+        let mut cpu_now: HashMap<i32, CpuBaseline> = if include_cpu {
+            HashMap::with_capacity(self.cpu.len().max(16))
+        } else {
+            HashMap::new()
+        };
+        let mut result = Delta {
+            upserts: Vec::with_capacity(self.last.len()),
+            removals: Vec::new(),
+        };
 
         let Ok(entries) = std::fs::read_dir(proc_dir) else {
             // `/proc` ilegible: se trata como "sin procesos" sin tumbar el
@@ -126,29 +140,21 @@ impl Sampler {
             };
             // Un solo read del stat: nombre+estado y, si hace falta CPU, los
             // ticks de la misma lectura (ver `read_stat`).
-            let Some((info, ticks)) = read_stat(proc_dir, pid) else {
+            let Some((mut info, ticks)) = read_stat(proc_dir, pid) else {
                 continue; // /proc/<pid> desapareció a mitad de lectura: race
             };
-            let mut info = info;
             if include_mem {
                 info.mem_rss_kb = read_vm_rss_kb(proc_dir, pid);
-                // La cmdline se cachea por (pid, comm): releerla en cada
-                // tick duplicaría el I/O de /proc sin cambiar el dato.
-                let cached = self
-                    .cmdlines
-                    .get(&pid)
-                    .filter(|(name, _)| name == &info.name)
-                    .map(|(_, cmdline)| cmdline.clone());
-                info.cmdline = match cached {
-                    Some(cmdline) => cmdline,
-                    None => {
-                        let cmdline = read_cmdline(proc_dir, pid);
-                        self.cmdlines
-                            .insert(pid, (info.name.clone(), cmdline.clone()));
-                        cmdline
-                    }
-                };
             }
+
+            // La cmdline solo se lee si el pid es nuevo o cambió su comm
+            // (exec). Se envía como `Some("")` cuando no hay argv para que
+            // el receptor distinga "vacía" de "campo omitido = sin cambio".
+            let comm_changed = self
+                .last
+                .get(&pid)
+                .is_none_or(|prev| prev.name != info.name);
+
             if include_cpu {
                 if let Some(prev) = self.cpu.get(&pid) {
                     let elapsed = now.duration_since(prev.at).as_secs_f64();
@@ -161,26 +167,27 @@ impl Sampler {
                 }
                 cpu_now.insert(pid, CpuBaseline { ticks, at: now });
             }
+
+            let changed = match self.last.get(&pid) {
+                None => true,
+                Some(prev) => prev != &info,
+            };
+            if changed {
+                let mut wire = info.clone();
+                if include_mem && comm_changed {
+                    wire.cmdline = Some(read_cmdline(proc_dir, pid).unwrap_or_default());
+                }
+                result.upserts.push(wire);
+            }
             current.insert(pid, info);
         }
 
-        let mut result = Delta::default();
-        for (pid, info) in &current {
-            match self.last.get(pid) {
-                // Nuevo pid, o campos observados cambiaron (estado, nombre,
-                // RSS, CPU%): upsert.
-                None => result.upserts.push(info.clone()),
-                Some(prev) if prev != info => result.upserts.push(info.clone()),
-                Some(_) => {}
-            }
-        }
         for pid in self.last.keys() {
             if !current.contains_key(pid) {
                 result.removals.push(*pid);
             }
         }
 
-        self.cmdlines.retain(|pid, _| current.contains_key(pid));
         self.last = current;
         self.cpu = cpu_now;
         result
@@ -242,8 +249,15 @@ fn read_stat(proc_dir: &Path, pid: i32) -> Option<(ProcessInfo, u64)> {
 /// `VmRSS` de `/proc/<pid>/status` en KiB; `None` si el proceso murió o el
 /// campo no existe (kernel mínimo).
 fn read_vm_rss_kb(proc_dir: &Path, pid: i32) -> Option<u64> {
-    let status = std::fs::read_to_string(proc_dir.join(pid.to_string()).join("status")).ok()?;
-    for line in status.lines() {
+    use std::io::BufRead;
+
+    // `status` tiene ~20 líneas antes de `VmRSS`: se lee con BufReader y se
+    // corta en cuanto aparece, sin cargar el archivo completo en un String
+    // por proceso y por tick.
+    let file = std::fs::File::open(proc_dir.join(pid.to_string()).join("status")).ok()?;
+    let reader = std::io::BufReader::new(file);
+    for line in reader.lines() {
+        let line = line.ok()?;
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             // Formato: `VmRSS:\t   1234 kB`.
             let kb = rest.split_whitespace().next()?.parse().ok()?;
@@ -254,17 +268,28 @@ fn read_vm_rss_kb(proc_dir: &Path, pid: i32) -> Option<u64> {
 }
 
 /// Línea de comando de `/proc/<pid>/cmdline`: bytes NUL → espacios, tope
-/// 512 bytes. `None` si el proceso murió, está vacío (hilo del kernel) o
-/// no es UTF-8 válido.
+/// 512 bytes (UTF-8 con reemplazo si hiciera falta). `None` si el proceso
+/// murió o está vacío (hilo del kernel o sin argv).
 fn read_cmdline(proc_dir: &Path, pid: i32) -> Option<String> {
-    let bytes = std::fs::read(proc_dir.join(pid.to_string()).join("cmdline")).ok()?;
-    let bytes = &bytes[..bytes.len().min(512)];
-    let text = String::from_utf8_lossy(bytes);
-    let line = text
-        .split('\0')
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
+    use std::io::Read;
+
+    // Se leen como mucho 512 B del archivo (no el argv completo): `/proc`
+    // permite leer una cmdline de hasta varios KiB y solo se muestra un
+    // resumen.
+    let file = std::fs::File::open(proc_dir.join(pid.to_string()).join("cmdline")).ok()?;
+    let mut buffer = Vec::with_capacity(512);
+    file.take(512).read_to_end(&mut buffer).ok()?;
+    let bytes = buffer.as_slice();
+    let mut line = String::new();
+    for part in bytes.split(|byte| *byte == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&String::from_utf8_lossy(part));
+    }
     let line = line.trim();
     if line.is_empty() {
         None
