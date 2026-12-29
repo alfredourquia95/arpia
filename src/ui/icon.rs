@@ -38,6 +38,30 @@ pub enum IconName {
     TriangleAlert,
     /// Monitor de recursos: la sección Recursos del rail.
     Activity,
+    /// Wi-Fi conectado (card de red).
+    Wifi,
+    /// Sin red (card de red, modo offline).
+    WifiOff,
+    /// Datos móviles (card de red).
+    Signal,
+    /// Otra red / red sin clasificar (card de red).
+    Globe,
+    /// Temperatura (card térmica).
+    Thermometer,
+    /// Batería (info del dispositivo).
+    Battery,
+    /// Fila de proceso expandida (chevron abajo).
+    ChevronDown,
+    /// Fila de proceso colapsada (chevron derecha).
+    ChevronRight,
+    /// Copiar diagnóstico JSON.
+    Copy,
+    /// Explicación de una card (popover).
+    Info,
+    /// Sonda / medición de red.
+    Gauge,
+    /// Identidad del dispositivo.
+    Smartphone,
 }
 
 impl IconName {
@@ -63,6 +87,34 @@ impl IconName {
                 r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#
             }
             IconName::Activity => r#"<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>"#,
+            IconName::Wifi => {
+                r#"<path d="M12 20h.01"/><path d="M2 8.82a15 15 0 0 1 20 0"/><path d="M5 12.859a10 10 0 0 1 14 0"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/>"#
+            }
+            IconName::WifiOff => {
+                r#"<path d="M12 20h.01"/><path d="M8.5 16.429a5 5 0 0 1 7 0"/><path d="M5 12.859a10 10 0 0 1 5.17-2.69"/><path d="M19 12.859a10 10 0 0 0-2.007-1.523"/><path d="M2 8.82a15 15 0 0 1 4.177-2.643"/><path d="M22 8.82a15 15 0 0 0-11.288-3.764"/><path d="m2 2 20 20"/>"#
+            }
+            IconName::Signal => {
+                r#"<path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/>"#
+            }
+            IconName::Globe => {
+                r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
+            }
+            IconName::Thermometer => r#"<path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>"#,
+            IconName::Battery => {
+                r#"<rect width="16" height="10" x="2" y="7" rx="2" ry="2"/><line x1="22" x2="22" y1="11" y2="13"/>"#
+            }
+            IconName::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+            IconName::ChevronRight => r#"<path d="m9 18 6-6-6-6"/>"#,
+            IconName::Copy => {
+                r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
+            }
+            IconName::Info => {
+                r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#
+            }
+            IconName::Gauge => r#"<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>"#,
+            IconName::Smartphone => {
+                r#"<rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/>"#
+            }
         }
     }
 }

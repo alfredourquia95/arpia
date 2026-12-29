@@ -67,6 +67,15 @@ pub struct ProcessInfo {
     /// `None` cuando el kernel o el permisos no lo permiten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_pss_kb: Option<u64>,
+    /// PID del proceso padre (`ppid`, campo 4 de `/proc/<pid>/stat`).
+    /// `None` con agentes previos que no lo mandan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<i32>,
+    /// Línea de comando (`/proc/<pid>/cmdline`, NUL → espacios, tope 512
+    /// bytes). Vacío/ausente en hilos del kernel. El agente lo cachea por
+    /// pid+comm para no releer `/proc` en cada tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
 }
 
 /// Memoria del guest leída de `/proc/meminfo` (PLAN.md P1.4.3). En un

@@ -17,23 +17,25 @@
 //! - La lista usa `ListViewport::Parent`: el scroll es el del panel (sin
 //!   scroll anidado) y el listado virtualiza igual.
 
-use std::cmp::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arpia_core::agent::{GuestMemory, GuestStats};
 use arpia_engine::services::env::work_dir;
 use arpia_engine::services::proc_feed::{ProcFeed, ProcessRow, RowKind};
+use arpia_engine::services::process_view::{
+    ClassAgg, ProcessSort, active_stats, class_aggs, class_index, visible_rows,
+};
 use nsh_base::{ButtonElement, button, theme};
 use nsh_core::prelude::*;
 
-use crate::ui::{self, ButtonSize, ButtonVariant};
+use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
 
 /// El feed compartido: una conexión persistente, deltas cada 500 ms,
 /// respawn con backoff dentro del motor.
 static FEED: OnceLock<Arc<ProcFeed>> = OnceLock::new();
 
-fn feed() -> Arc<ProcFeed> {
+pub(crate) fn feed() -> Arc<ProcFeed> {
     FEED.get_or_init(|| ProcFeed::start(&work_dir())).clone()
 }
 
@@ -101,31 +103,6 @@ pub fn start_feed() -> FeedState {
     }
 }
 
-/// El criterio de orden visible (todos descendentes salvo Nombre).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SortKey {
-    Cpu,
-    Ram,
-    Name,
-}
-
-/// Agregado de una clase para la tira de clasificación.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct ClassAgg {
-    count: u32,
-    cpu_pct: f64,
-    rss_kb: u64,
-}
-
-fn kind_index(kind: RowKind) -> usize {
-    match kind {
-        RowKind::Guest => 0,
-        RowKind::App => 1,
-        RowKind::Daemon => 2,
-        RowKind::Uproot => 3,
-    }
-}
-
 /// El color de serie de cada clase (tokens `chart-1..4`): guest aqua,
 /// app cielo, daemon violeta, uproot menta. Con el dot + el texto de la
 /// clase, el color nunca es la única señal (DESIGN.md §5).
@@ -136,43 +113,6 @@ pub(crate) fn kind_color(kind: RowKind) -> AdaptiveColor {
         RowKind::Daemon => ui::chart_color(3),
         RowKind::Uproot => ui::chart_color(4),
     }
-}
-
-fn class_aggs(rows: &[ProcessRow]) -> [ClassAgg; 4] {
-    let mut aggs = [ClassAgg::default(); 4];
-    for row in rows {
-        if row.is_dead() {
-            continue;
-        }
-        let agg = &mut aggs[kind_index(row.kind)];
-        agg.count += 1;
-        agg.cpu_pct += row.cpu_pct.unwrap_or(0.0);
-        agg.rss_kb += row.mem_rss_kb.unwrap_or(0);
-    }
-    aggs
-}
-
-fn cmp_f64_desc(a: Option<f64>, b: Option<f64>) -> Ordering {
-    let av = a.unwrap_or(-1.0);
-    let bv = b.unwrap_or(-1.0);
-    bv.total_cmp(&av)
-}
-
-fn visible_rows(rows: &[ProcessRow], filter: Option<RowKind>, sort: SortKey) -> Vec<ProcessRow> {
-    let mut out: Vec<ProcessRow> = rows
-        .iter()
-        .filter(|row| filter.is_none_or(|kind| row.kind == kind))
-        .cloned()
-        .collect();
-    out.sort_by(|a, b| {
-        let primary = match sort {
-            SortKey::Cpu => cmp_f64_desc(a.cpu_pct, b.cpu_pct),
-            SortKey::Ram => b.mem_rss_kb.unwrap_or(0).cmp(&a.mem_rss_kb.unwrap_or(0)),
-            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        };
-        primary.then_with(|| a.pid.cmp(&b.pid))
-    });
-    out
 }
 
 /// El bloque de procesos dentro del Panel de recursos: cabecera con
@@ -190,8 +130,9 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     } = state;
     let feed = feed();
     let confirm = signal(None::<u32>);
+    let expanded = signal(None::<u32>);
     let filter = signal(None::<RowKind>);
-    let sort = signal(SortKey::Cpu);
+    let sort = signal(ProcessSort::Cpu);
     let compact = move || horizontal_size_class() == SizeClass::Compact;
 
     let visible = computed(move || {
@@ -202,11 +143,46 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     let aggregates = computed(move || rows.with(|r| class_aggs(r)));
     let summary = move || {
         rows.with(|r| {
-            let active = r.iter().filter(|p| !p.is_dead()).count();
-            let kb: u64 = r.iter().filter_map(|p| p.mem_rss_kb).sum();
+            let (active, kb) = active_stats(r);
             format!("{active} procesos activos · {} en RAM", ui::format_kb(kb))
         })
     };
+    let header = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .accessible(true)
+        .role(AccessibilityRole::Button)
+        .label("Procesos del guest: ver qué mide y de dónde sale")
+        .child(
+            text("Procesos")
+                .text_size(px(16.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(summary)
+                .flex_1()
+                .min_w(px(170.0))
+                .text_size(px(12.0))
+                .font_family("monospace")
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_none()
+                .text_color(move || theme().muted_foreground)
+                .accessibility_elements_hidden(true)
+                .child(ui::icon(IconName::Info, 14.0)),
+        );
+    let header = ui::info_popover(
+        "Procesos del guest",
+        "Tabla viva de procesos del guest: PID, nombre, estado, CPU relativa a un núcleo, RSS, PPID y cmdline al expandir la fila. La cabecera resume activos y suma de RAM.",
+        "Agente del guest (procfs.rs) leyendo /proc/<pid>/stat, /proc/meminfo y /proc/<pid>/cmdline (cacheado por pid+comm); feed persistente del engine con deltas cada 500 ms.",
+        "El % de CPU es relativo a un núcleo (puede pasar de 100). Los hilos del kernel no traen cmdline y se indica «sin cmdline». La fila con PID 0 es la propia Arpía (la UI).",
+        header,
+        ui::no_extra(),
+    );
 
     ui::surface(
         view()
@@ -218,26 +194,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                     .gap_2()
                     .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                     .py_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                text("Procesos")
-                                    .text_size(px(16.0))
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(summary)
-                                    .flex_1()
-                                    .min_w(px(170.0))
-                                    .text_size(px(12.0))
-                                    .font_family("monospace")
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
+                    .child(header)
                     .child(
                         view()
                             .flex_row()
@@ -258,9 +215,9 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                             .items_center()
                             .gap_1()
                             .child(controls_label("Orden"))
-                            .child(sort_chip("CPU", sort, SortKey::Cpu))
-                            .child(sort_chip("RAM", sort, SortKey::Ram))
-                            .child(sort_chip("Nombre", sort, SortKey::Name)),
+                            .child(sort_chip("CPU", sort, ProcessSort::Cpu))
+                            .child(sort_chip("RAM", sort, ProcessSort::Ram))
+                            .child(sort_chip("Nombre", sort, ProcessSort::Name)),
                     ),
             )
             .child(when(
@@ -314,6 +271,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                     .child(header_label("CPU").flex_1())
                     .child(header_label("RAM").flex_1())
                     .child(header_label("Est").w(px(24.0)))
+                    .child(header_label("").w(px(36.0)))
                     .child(header_label("").w(px(36.0))),
             )
             .child(
@@ -321,7 +279,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                     move || visible.with(Vec::len),
                     move |at| {
                         let row = computed(move || visible.with(|v| v.get(at.index()).cloned()));
-                        process_row(Arc::clone(&feed), confirm, memory, row)
+                        process_row(Arc::clone(&feed), confirm, expanded, memory, row)
                     },
                 )
                 .keys(move || visible.with(|v| v.iter().map(|row| row.pid).collect::<Vec<_>>()))
@@ -371,7 +329,7 @@ fn filter_chip(
     chip(label, selected, move || filter.set(target))
 }
 
-fn sort_chip(label: &'static str, sort: Signal<SortKey>, target: SortKey) -> ButtonElement {
+fn sort_chip(label: &'static str, sort: Signal<ProcessSort>, target: ProcessSort) -> ButtonElement {
     let selected = move || sort.get() == target;
     chip(label, selected, move || sort.set(target))
 }
@@ -397,7 +355,7 @@ fn chip(
 }
 
 fn legend_item(kind: RowKind, aggregates: Memo<[ClassAgg; 4]>) -> impl IntoElement {
-    let idx = kind_index(kind);
+    let idx = class_index(kind);
     view()
         .flex_row()
         .items_center()
@@ -434,6 +392,7 @@ fn legend_item(kind: RowKind, aggregates: Memo<[ClassAgg; 4]>) -> impl IntoEleme
 fn process_row(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
+    expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
@@ -441,68 +400,206 @@ fn process_row(
     let feed_compact = Arc::clone(&feed);
     let feed_regular = Arc::clone(&feed);
     when(compact, move || {
-        compact_row(Arc::clone(&feed_compact), confirm, memory, row)
+        compact_row(Arc::clone(&feed_compact), confirm, expanded, memory, row)
     })
-    .otherwise(move || regular_row(Arc::clone(&feed_regular), confirm, memory, row))
+    .otherwise(move || regular_row(Arc::clone(&feed_regular), confirm, expanded, memory, row))
 }
 
 fn regular_row(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
+    expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
+    let open = move || {
+        row.with(|r| r.as_ref().map(|r| r.pid))
+            .is_some_and(|pid| expanded.get() == Some(pid))
+    };
     view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .h(px(48.0))
-        .child(pid_text(row, 44.0))
+        .flex_col()
+        .w_full()
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .flex_1()
-                .child(row_dot(row))
-                .child(name_text(row)),
+                .px_3()
+                .h(px(48.0))
+                .child(pid_text(row, 44.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_1()
+                        .child(row_dot(row))
+                        .child(name_text(row)),
+                )
+                .child(cpu_cell(row))
+                .child(ram_cell(row, memory))
+                .child(state_text(row))
+                .child(detail_button(expanded, row))
+                .child(close_button(feed, confirm, row)),
         )
-        .child(cpu_cell(row))
-        .child(ram_cell(row, memory))
-        .child(state_text(row))
-        .child(close_button(feed, confirm, row))
+        .child(when(open, move || detail_panel(row, memory, 3)))
 }
 
 fn compact_row(
     feed: Arc<ProcFeed>,
     confirm: Signal<Option<u32>>,
+    expanded: Signal<Option<u32>>,
     memory: Signal<Option<GuestMemory>>,
     row: Memo<Option<ProcessRow>>,
 ) -> impl IntoElement {
+    let open = move || {
+        row.with(|r| r.as_ref().map(|r| r.pid))
+            .is_some_and(|pid| expanded.get() == Some(pid))
+    };
     view()
         .flex_col()
-        .gap_1()
-        .px_2()
-        .py_2()
+        .w_full()
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(pid_text(row, 38.0))
-                .child(row_dot(row))
-                .child(name_text(row))
-                .child(state_text(row))
-                .child(close_button(feed, confirm, row)),
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(pid_text(row, 38.0))
+                        .child(row_dot(row))
+                        .child(name_text(row))
+                        .child(state_text(row))
+                        .child(detail_button(expanded, row))
+                        .child(close_button(feed, confirm, row)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(compact_metric("CPU", cpu_bar(row), cpu_value(row)))
+                        .child(compact_metric("RAM", ram_bar(row, memory), ram_value(row))),
+                ),
+        )
+        .child(when(open, move || detail_panel(row, memory, 2)))
+}
+
+/// Botón para expandir/colapsar el detalle de una fila (PPID, cmdline,
+/// CPU/RSS exactos). Un solo `expanded` global: abrir una fila cierra la
+/// anterior. Mantiene el patrón de botón estable (solo cambia el icono).
+fn detail_button(expanded: Signal<Option<u32>>, row: Memo<Option<ProcessRow>>) -> impl IntoElement {
+    let pid_of = move || row.with(|r| r.as_ref().map(|r| r.pid));
+    let open = move || pid_of().is_some_and(|pid| expanded.get() == Some(pid));
+    button()
+        .h(px(36.0))
+        .w(px(36.0))
+        .flex_none()
+        .rounded_md()
+        .hit_slop(EdgeInsets::all(px(4.0)))
+        .bg(move || theme().muted)
+        .text_color(move || theme().muted_foreground)
+        .on_press(move || {
+            let Some(pid) = pid_of() else { return };
+            if expanded.get() == Some(pid) {
+                expanded.set(None);
+            } else {
+                expanded.set(Some(pid));
+            }
+        })
+        .child(
+            when(open, move || ui::icon(IconName::ChevronDown, 16.0))
+                .otherwise(move || ui::icon(IconName::ChevronRight, 16.0)),
+        )
+        .into_element()
+}
+
+/// Detalle expandido de una fila: lo que la línea compacta no muestra
+/// (PPID, estado completo, cmdline y CPU/RSS exactos). Solo lectura.
+fn detail_panel(
+    row: Memo<Option<ProcessRow>>,
+    memory: Signal<Option<GuestMemory>>,
+    pad_x: u16,
+) -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_col()
+        .gap_1()
+        .px(px(pad_x as f32 * 4.0))
+        .py_2()
+        .bg(move || theme().muted.opacity(0.25))
+        .border_t_1()
+        .border_color(move || theme().border.opacity(0.6))
+        .child(
+            text(move || {
+                row.with(|r| {
+                    r.as_ref().map(|r| {
+                        let ppid = r.ppid.map_or_else(|| "–".to_owned(), |pid| pid.to_string());
+                        format!(
+                            "PPID {ppid} · Estado {} · Clase {} · {}",
+                            r.state,
+                            r.kind.as_str(),
+                            if r.closable() {
+                                "cerrable (dos toques)"
+                            } else {
+                                "no cerrable"
+                            }
+                        )
+                    })
+                })
+                .unwrap_or_default()
+            })
+            .text_size(px(12.0))
+            .font_family("monospace")
+            .text_color(move || theme().muted_foreground),
         )
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(compact_metric("CPU", cpu_bar(row), cpu_value(row)))
-                .child(compact_metric("RAM", ram_bar(row, memory), ram_value(row))),
+            text(move || {
+                row.with(|r| {
+                    r.as_ref().map(|r| match r.cmdline.as_deref() {
+                        Some(cmd) if !cmd.is_empty() => cmd.to_owned(),
+                        _ => "Cmdline no disponible (hilo del kernel o sin permiso)".to_owned(),
+                    })
+                })
+                .unwrap_or_default()
+            })
+            .text_size(px(12.0))
+            .font_family("monospace")
+            .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || {
+                let (cpu, rss, pct) = row.with(|r| {
+                    let r = r.as_ref();
+                    let cpu = r
+                        .and_then(|r| r.cpu_pct)
+                        .map_or_else(|| "–".to_owned(), |c| format!("{c:.2}%"));
+                    let rss_kb = r.and_then(|r| r.mem_rss_kb);
+                    let rss = rss_kb.map_or_else(|| "–".to_owned(), ui::format_kb);
+                    let pct = rss_kb.and_then(|kb| {
+                        memory.with(|m| {
+                            m.and_then(|m| {
+                                (m.total_kb > 0)
+                                    .then(|| (kb as f64 / m.total_kb as f64 * 100.0) as f32)
+                            })
+                        })
+                    });
+                    (cpu, rss, pct)
+                });
+                match pct {
+                    Some(p) => {
+                        format!("CPU {cpu} (relativo a 1 núcleo) · RSS {rss} ({p:.2}% del total)")
+                    }
+                    None => format!("CPU {cpu} (relativo a 1 núcleo) · RSS {rss}"),
+                }
+            })
+            .text_size(px(12.0))
+            .font_family("monospace")
+            .text_color(move || theme().muted_foreground),
         )
 }
 

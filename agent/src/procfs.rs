@@ -66,6 +66,10 @@ pub(crate) struct Sampler {
     /// `ProcessInfo` de la muestra anterior, para decidir upserts por cambio
     /// de campo (estado, nombre, RSS…).
     last: HashMap<i32, ProcessInfo>,
+    /// Caché de `cmdline` por pid: `(comm, cmdline)`. Solo se relee
+    /// `/proc/<pid>/cmdline` cuando el pid es nuevo o cambió su `comm`
+    /// (exec); así el muestreo de memoria no duplica I/O en cada tick.
+    cmdlines: HashMap<i32, (String, Option<String>)>,
 }
 
 /// Resultado de un ciclo de muestreo: procesos nuevos/cambiados y pids que
@@ -84,6 +88,7 @@ impl Sampler {
     pub(crate) fn reset(&mut self) {
         self.cpu.clear();
         self.last.clear();
+        self.cmdlines.clear();
     }
 
     /// Primera emisión de una suscripción: tabla completa, sin deltas.
@@ -127,6 +132,22 @@ impl Sampler {
             let mut info = info;
             if include_mem {
                 info.mem_rss_kb = read_vm_rss_kb(proc_dir, pid);
+                // La cmdline se cachea por (pid, comm): releerla en cada
+                // tick duplicaría el I/O de /proc sin cambiar el dato.
+                let cached = self
+                    .cmdlines
+                    .get(&pid)
+                    .filter(|(name, _)| name == &info.name)
+                    .map(|(_, cmdline)| cmdline.clone());
+                info.cmdline = match cached {
+                    Some(cmdline) => cmdline,
+                    None => {
+                        let cmdline = read_cmdline(proc_dir, pid);
+                        self.cmdlines
+                            .insert(pid, (info.name.clone(), cmdline.clone()));
+                        cmdline
+                    }
+                };
             }
             if include_cpu {
                 if let Some(prev) = self.cpu.get(&pid) {
@@ -159,6 +180,7 @@ impl Sampler {
             }
         }
 
+        self.cmdlines.retain(|pid, _| current.contains_key(pid));
         self.last = current;
         self.cpu = cpu_now;
         result
@@ -194,7 +216,10 @@ fn read_stat(proc_dir: &Path, pid: i32) -> Option<(ProcessInfo, u64)> {
     // `kill-lab`/cpu-burn: 0.0 % para un `while :; do :; done` al 94 %).
     let mut fields = stat[close + 1..].split_whitespace();
     let state = fields.next()?.chars().next()?;
-    for _ in 0..10 {
+    // Token 0 tras el estado = field 4 (`ppid`); después 9 tokens
+    // (pgrp…cmajflt, fields 5–13) hasta utime/stime (fields 14–15).
+    let ppid: i32 = fields.next()?.parse().ok()?;
+    for _ in 0..9 {
         fields.next()?;
     }
     let utime: u64 = fields.next()?.parse().ok()?;
@@ -207,6 +232,8 @@ fn read_stat(proc_dir: &Path, pid: i32) -> Option<(ProcessInfo, u64)> {
             cpu_pct: None,
             mem_rss_kb: None,
             mem_pss_kb: None,
+            ppid: Some(ppid),
+            cmdline: None,
         },
         utime + stime,
     ))
@@ -224,6 +251,26 @@ fn read_vm_rss_kb(proc_dir: &Path, pid: i32) -> Option<u64> {
         }
     }
     None
+}
+
+/// Línea de comando de `/proc/<pid>/cmdline`: bytes NUL → espacios, tope
+/// 512 bytes. `None` si el proceso murió, está vacío (hilo del kernel) o
+/// no es UTF-8 válido.
+fn read_cmdline(proc_dir: &Path, pid: i32) -> Option<String> {
+    let bytes = std::fs::read(proc_dir.join(pid.to_string()).join("cmdline")).ok()?;
+    let bytes = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .split('\0')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = line.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_owned())
+    }
 }
 
 /// Memoria del guest desde `/proc/meminfo` (P1.4.3): `MemTotal`,

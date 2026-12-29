@@ -139,17 +139,26 @@ pub struct ProcessRow {
     pub cpu_pct: Option<f64>,
     /// Resident set size in KiB (`VmRSS`); `None` when unavailable.
     pub mem_rss_kb: Option<u64>,
+    /// Parent PID (`ppid`, field 4 of `/proc/<pid>/stat`).
+    pub ppid: Option<u32>,
+    /// Command line (`/proc/<pid>/cmdline`, NUL → spaces, capped at 512
+    /// bytes); `None` for kernel threads or older daemons.
+    pub cmdline: Option<String>,
 }
 
 impl From<arpia_core::agent::ProcessInfo> for ProcessRow {
     fn from(info: arpia_core::agent::ProcessInfo) -> Self {
+        let kind = kind_of(&info.name);
+        let ppid = info.ppid.and_then(|p| u32::try_from(p).ok());
         Self {
             pid: u32::try_from(info.pid).unwrap_or(u32::MAX),
-            kind: kind_of(&info.name),
+            kind,
             name: info.name,
             state: info.state.to_string(),
             cpu_pct: info.cpu_pct,
             mem_rss_kb: info.mem_rss_kb,
+            ppid,
+            cmdline: info.cmdline,
         }
     }
 }
@@ -190,6 +199,10 @@ pub struct ProcessTable {
     /// Last connection/subscription failure (empty when healthy). The
     /// last known rows stay visible while this is set.
     pub error: String,
+    /// `true` when `error` is a feed/connection failure (not a kill
+    /// refusal); salud y eventos usan esto para no confundir un kill
+    /// rechazado con el feed caído.
+    pub feed_error: bool,
     /// Resultado del último kill (P1.4.4e): `"kill {pid}: {state|error}
     /// en {ms} ms"`, siempre visible bajo el contador. Instrumentación
     /// para distinguir de un vistazo señal entregada (`gone`/`killed`),
@@ -205,6 +218,42 @@ pub struct ProcessTable {
     /// CPU global/por núcleo, load average y frecuencia. `None` con
     /// agentes previos.
     pub stats: Option<GuestStats>,
+    /// Reconexiones del feed desde el arranque (sesiones establecidas que
+    /// se cayeron). Lo muestra la tira de salud.
+    pub reconnects: u64,
+    /// `ts` de la última muestra aplicada (epoch ms del agente).
+    pub last_sample_ms: u64,
+    /// Versión del daemon reportada en `hello_ack`.
+    pub agent_version: String,
+    /// Rootfs reportado por el daemon en `hello_ack`.
+    pub rootfs_id: String,
+}
+
+/// Copia ligera de la tabla sin las filas (para el monitor del panel).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProcessSummary {
+    /// Versión de la tabla.
+    pub version: u64,
+    /// Llegó al menos un snapshot.
+    pub loaded: bool,
+    /// Último error (conexión o kill).
+    pub error: String,
+    /// `true` si `error` es de conexión.
+    pub feed_error: bool,
+    /// Reconexiones acumuladas.
+    pub reconnects: u64,
+    /// `ts` de la última muestra.
+    pub last_sample_ms: u64,
+    /// Resultado del último kill.
+    pub last_kill: String,
+    /// Memoria del guest.
+    pub memory: Option<GuestMemory>,
+    /// Métricas globales del guest.
+    pub stats: Option<GuestStats>,
+    /// Versión del daemon.
+    pub agent_version: String,
+    /// Rootfs del daemon.
+    pub rootfs_id: String,
 }
 
 /// A running persistent feed. Clone the [`Arc`] returned by
@@ -262,7 +311,7 @@ impl ProcFeed {
             .spawn(move || run(spawn, work_dir, table_for_thread, cmd_rx))
             .is_err()
         {
-            set_error(&table, "no se pudo iniciar el hilo del feed de procesos");
+            set_feed_error(&table, "no se pudo iniciar el hilo del feed de procesos");
         }
         feed
     }
@@ -282,10 +331,36 @@ impl ProcFeed {
                 version: t.version,
                 rows: t.rows.clone(),
                 error: t.error.clone(),
+                feed_error: t.feed_error,
                 last_kill: t.last_kill.clone(),
                 loaded: t.loaded,
                 memory: t.memory,
                 stats: t.stats.clone(),
+                reconnects: t.reconnects,
+                last_sample_ms: t.last_sample_ms,
+                agent_version: t.agent_version.clone(),
+                rootfs_id: t.rootfs_id.clone(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Copia ligera sin filas para el monitor del panel.
+    #[must_use]
+    pub fn summary(&self) -> ProcessSummary {
+        self.table
+            .lock()
+            .map(|t| ProcessSummary {
+                version: t.version,
+                loaded: t.loaded,
+                error: t.error.clone(),
+                feed_error: t.feed_error,
+                reconnects: t.reconnects,
+                last_sample_ms: t.last_sample_ms,
+                last_kill: t.last_kill.clone(),
+                memory: t.memory,
+                stats: t.stats.clone(),
+                agent_version: t.agent_version.clone(),
+                rootfs_id: t.rootfs_id.clone(),
             })
             .unwrap_or_default()
     }
@@ -315,7 +390,7 @@ fn run<S: DaemonSpawn>(
         // Prerequisites: slow retry cadence, plain message (the prepare
         // boot-run fixes them without user action).
         let Some(config) = prereq_config(&dirs) else {
-            set_error(&table, &prereq_error(&dirs));
+            set_feed_error(&table, &prereq_error(&dirs));
             std::thread::sleep(PREREQ_RETRY);
             continue;
         };
@@ -327,25 +402,29 @@ fn run<S: DaemonSpawn>(
         let client = match AgentClient::connect(&spawn, &config) {
             Ok(client) => client,
             Err(error) => {
-                set_error(&table, &format!("agente: {error} — reintentando…"));
+                set_feed_error(&table, &format!("agente: {error} — reintentando…"));
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(BACKOFF_CAP);
                 continue;
             }
         };
-        // Handshake survived: the backoff resets.
+        // Handshake survived: the backoff resets and identity is stored
+        // for the device-info card.
         backoff = BACKOFF_START;
+        set_identity(&table, client.agent_version(), client.rootfs_id());
         clear_error(&table);
 
         if let Err(error) = client.proc_watch(WATCH_INTERVAL_MS, true, true) {
-            set_error(&table, &format!("proc/watch: {error} — reintentando…"));
+            bump_reconnect(&table);
+            set_feed_error(&table, &format!("proc/watch: {error} — reintentando…"));
             client.shutdown();
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(BACKOFF_CAP);
             continue;
         }
         let Some(events) = client.events() else {
-            set_error(&table, "canal de eventos del agente indisponible");
+            bump_reconnect(&table);
+            set_feed_error(&table, "canal de eventos del agente indisponible");
             client.shutdown();
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(BACKOFF_CAP);
@@ -356,7 +435,8 @@ fn run<S: DaemonSpawn>(
         // Stream died (or the channel disconnected): the rows stay
         // visible, the error says we are reconnecting. Backoff applies
         // on the next connect.
-        set_error(&table, "agente caído — reconectando…");
+        bump_reconnect(&table);
+        set_feed_error(&table, "agente caído — reconectando…");
     }
 }
 
@@ -403,11 +483,11 @@ fn drain(
                 Ok(outcome) => {
                     let detail = outcome.error.as_deref().unwrap_or("sin detalle");
                     set_last_kill(table, &format!("kill {pid}: {detail}"));
-                    set_error(table, &format!("matar {pid}: {detail}"));
+                    set_runtime_error(table, &format!("matar {pid}: {detail}"));
                 }
                 Err(error) => {
                     set_last_kill(table, &format!("kill {pid}: {error}"));
-                    set_error(table, &format!("matar {pid}: {error}"));
+                    set_runtime_error(table, &format!("matar {pid}: {error}"));
                 }
             }
         }
@@ -416,6 +496,7 @@ fn drain(
                 processes,
                 memory,
                 stats,
+                ts,
                 ..
             })) => {
                 let mut rows: Vec<ProcessRow> = processes.into_iter().map(Into::into).collect();
@@ -424,8 +505,10 @@ fn drain(
                     t.rows = sort_by_pid(rows);
                     t.loaded = true;
                     t.error = String::new();
+                    t.feed_error = false;
                     t.memory = memory;
                     t.stats = stats;
+                    t.last_sample_ms = sample_ts(ts);
                     t.version += 1;
                 });
             }
@@ -434,18 +517,22 @@ fn drain(
                 removals,
                 memory,
                 stats,
+                ts,
                 ..
             })) => {
                 let upserts: Vec<ProcessRow> = upserts.into_iter().map(Into::into).collect();
                 apply(table, |t| {
                     apply_delta(t, upserts, &removals);
                     t.loaded = true;
+                    t.error = String::new();
+                    t.feed_error = false;
                     if memory.is_some() {
                         t.memory = memory;
                     }
                     if stats.is_some() {
                         t.stats = stats;
                     }
+                    t.last_sample_ms = sample_ts(ts);
                     t.version += 1;
                 });
             }
@@ -566,6 +653,8 @@ fn self_row() -> Option<ProcessRow> {
         state: String::new(),
         cpu_pct: None,
         mem_rss_kb: Some(rss_kb),
+        ppid: None,
+        cmdline: None,
     })
 }
 
@@ -621,10 +710,29 @@ fn apply(table: &Arc<Mutex<ProcessTable>>, change: impl FnOnce(&mut ProcessTable
     }
 }
 
-fn set_error(table: &Arc<Mutex<ProcessTable>>, message: &str) {
+fn sample_ts(ts: u64) -> u64 {
+    if ts > 0 {
+        ts
+    } else {
+        crate::services::clock::unix_ms()
+    }
+}
+
+fn set_feed_error(table: &Arc<Mutex<ProcessTable>>, message: &str) {
     apply(table, |t| {
-        if t.error != message {
+        if t.error != message || !t.feed_error {
             t.error = message.to_owned();
+            t.feed_error = true;
+            t.version += 1;
+        }
+    });
+}
+
+fn set_runtime_error(table: &Arc<Mutex<ProcessTable>>, message: &str) {
+    apply(table, |t| {
+        if t.error != message || t.feed_error {
+            t.error = message.to_owned();
+            t.feed_error = false;
             t.version += 1;
         }
     });
@@ -632,8 +740,26 @@ fn set_error(table: &Arc<Mutex<ProcessTable>>, message: &str) {
 
 fn clear_error(table: &Arc<Mutex<ProcessTable>>) {
     apply(table, |t| {
-        if !t.error.is_empty() {
+        if !t.error.is_empty() || t.feed_error {
             t.error = String::new();
+            t.feed_error = false;
+            t.version += 1;
+        }
+    });
+}
+
+fn bump_reconnect(table: &Arc<Mutex<ProcessTable>>) {
+    apply(table, |t| {
+        t.reconnects = t.reconnects.saturating_add(1);
+        t.version += 1;
+    });
+}
+
+fn set_identity(table: &Arc<Mutex<ProcessTable>>, agent_version: &str, rootfs_id: &str) {
+    apply(table, |t| {
+        if t.agent_version != agent_version || t.rootfs_id != rootfs_id {
+            t.agent_version = agent_version.to_owned();
+            t.rootfs_id = rootfs_id.to_owned();
             t.version += 1;
         }
     });
