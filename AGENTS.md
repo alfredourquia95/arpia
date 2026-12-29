@@ -56,7 +56,11 @@ dependencia inward: `src/` (UI) → `engine/` (casos de uso + adaptadores) →
    APK ya pasó la tablet, para integrar a main. Un push nuevo cancela el run
    anterior de la misma rama.
 3. **Ciclo de laboratorio (iterar un cambio en tablet)**: implementar →
-   `scripts/validate-fast.sh` (o al menos `cargo check`) → gates `commit-craft`
+   **si toca lógica (`engine/`/`core/`/`agent/`), medir con `arpia-inspect`
+   contra el agente real** (es la GUI sin GUI: reemplaza a la interfaz para
+   obtener datos reales; si falta el subcomando, se añade y se mide — un test
+   de UI no lo sustituye) → `scripts/validate-fast.sh` (o al menos
+   `cargo check`) → gates `commit-craft`
    (`secret_gate` + `message_linter`, asunto < 72 chars) → commit → push de la
    rama → artifact `arpia-apk-arm64-v8a` → probar en tablet. En estas
    iteraciones **no** hace falta abrir PR ni actualizar ledger/MAPA/TRABAJO por
@@ -156,10 +160,17 @@ hacer — se señala el run y se sigue.
 - **Cada resultado medible suma +1**: fila en `metrics/<fase>-<fecha>.jsonl`
   (`cmd`, `payload`, `verdict`, `ts_ms`) + mención en TRABAJO.md. Lo que no se
   midió, no existe.
+- **`arpia-inspect` es la GUI sin GUI**: reemplaza a la interfaz para medir
+  datos reales de host y guest en el terminal, con el mismo stack que la app
+  (`UprootExecPort` + `PipeSession` + contrato del protocolo); su salida es la
+  verdad operativa y lo que expone es lo que verá la tablet. Ante un cambio de
+  lógica se mide ahí **antes** de empujar el APK; si la métrica no tiene
+  subcomando, se añade al CLI en vez de saltar la medición. Los tests headless
+  de UI (`nsh-testing`) cubren la UI, no sustituyen esta medición.
 - **Sin tests nuevos en los crates de Arpía** (regla del socio, 2026-12-18):
   solo checks — `validate-fast.sh`, `arpia-inspect` (kill-lab, queue-lab,
-  cpu-burn, watch) y escenarios smoke. `nsh/` (vendor) conserva los tests
-  upstream propios.
+  cpu-burn, watch, host-cpu, daemon…) y escenarios smoke. `nsh/` (vendor)
+  conserva los tests upstream propios.
 - **La documentación se sostiene con checks, no con disciplina**: lo que se
   pueda verificar máquina, va al gate (`scripts/check-map-paths.py` verifica
   que `MAPA.md` no apunte a archivos borrados; `scripts/check-nsh-version.sh`
@@ -170,8 +181,10 @@ hacer — se señala el run y se sigue.
   evidencia primaria, `TRABAJO.md` resume y el cuerpo del PR enlaza la fila;
   no repetir la misma fila en tres sitios. Los docs sueltos van en un push
   `[skip ci]` al cerrar, no en goteo por commit.
-- Iteración headless antes que APK cuando el problema sea de lógica
-  (`arpia-inspect` contra el agente real por stdio); para cambios de UI o
+- Iteración headless antes que APK cuando el problema sea de lógica:
+  `arpia-inspect` contra el agente real por stdio es la GUI sin GUI y
+  reemplaza a la interfaz para medir datos reales — no es opcional ni se
+  sustituye por `validate-fast` ni por tests de UI. Para cambios de UI o
   visuales, el APK preview por push es la vía de iteración en la fase
   laboratorio.
 - Entorno: `jobs = 4` global en `~/.cargo/config.toml` (NO prefijar

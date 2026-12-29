@@ -808,7 +808,7 @@ documentar con métricas reales guardadas, e iterar desde shell.
 incremento cierra con:
 
 1. métricas reales guardadas en `metrics/` (JSONL, generadas por
-   `arpia-inspect`),
+   `arpia-inspect`; la GUI sin GUI — si falta el subcomando, se añade),
 2. entrada en TRABAJO.md con los números y la conclusión (nada de impresiones),
 3. gates verdes (`cargo check`, `scripts/validate-fast.sh`).
 
@@ -816,7 +816,13 @@ incremento cierra con:
 
 CLI headless que captura datos de host y de guest **sin NSH ni tablet**,
 reutilizando el mismo stack que la app (`UprootExecPort` + `PipeSession` +
-contrato del protocolo), así lo que se mide aquí es lo que corre allí:
+contrato del protocolo), así lo que se mide aquí es lo que corre allí.
+
+**Reemplaza a la GUI para medir datos reales.** Es la vía obligatoria para
+medir un cambio de lógica antes de empujar el APK: no se sustituye por
+`validate-fast` ni por tests de UI; si una métrica no tiene subcomando, se
+añade al CLI en vez de saltar la medición. Lo que se expone aquí es lo que ve
+la tablet.
 
 - `procs` — tabla de procesos del host con RSS, CPU% y clasificación.
 - `mem` — meminfo + RSS agregado por clase (atribución).

@@ -84,7 +84,7 @@ graph TD
 | `infra/fake.rs` | Fakes in-memory: la referencia de contrato contra la que se mide cada adaptador real (PLAN.md §5) |
 | `infra/layout.rs` | Archivos que garantiza el scaffold; compartido por fake, adaptador uProot y suites de contrato |
 | `infra/store_layout.rs` | Mecánica host del store: layout, `manifest.json`, perfil del guest (§11.4) |
-| `bin/arpia-inspect.rs` | **Oráculo headless**: kill-lab, queue-lab, cpu-burn, watch, daemon raw por stdio |
+| `bin/arpia-inspect.rs` | **Oráculo headless / GUI sin GUI**: reemplaza a la interfaz para medir datos reales (kill-lab, queue-lab, cpu-burn, watch, host-cpu, daemon raw por stdio) |
 | `bin/arpia-dev.rs` | Ayudante de desarrollo en la máquina dev |
 
 ### `agent/` — daemon dentro del guest (binario `arpia-agent`, asset aarch64)
