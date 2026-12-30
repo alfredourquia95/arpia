@@ -924,14 +924,26 @@ fn thermal_badge(level: Option<ThermalLevel>) -> impl IntoElement {
 
 fn thermal_zones_line(thermal: &ThermalSnapshot) -> String {
     let count = thermal.zones.len();
-    let hottest = thermal
-        .hottest_zone
-        .as_deref()
-        .unwrap_or("zona más caliente");
     let mut parts = Vec::new();
     if count > 0 {
+        let hottest = thermal
+            .hottest_zone
+            .as_deref()
+            .unwrap_or("zona más caliente");
         parts.push(format!("{count} zona{}", if count == 1 { "" } else { "s" }));
         parts.push(format!("más caliente: {hottest}"));
+    } else if thermal.battery_temp_c.is_some() {
+        parts.push("batería (BatteryManager)".to_owned());
+    }
+    if let Some(status) = thermal.android_status {
+        let mut text = format!("estado Android: {}", status.label());
+        if let Some(headroom) = thermal.android_headroom {
+            text.push_str(&format!(
+                " · margen a 10 s {:.0} %",
+                (headroom * 100.0).clamp(0.0, 100.0)
+            ));
+        }
+        parts.push(text);
     }
     if let Some(note) = thermal.note.as_deref().filter(|n| !n.is_empty()) {
         parts.push(note.to_owned());
@@ -940,7 +952,7 @@ fn thermal_zones_line(thermal: &ThermalSnapshot) -> String {
 }
 
 fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoElement {
-    let temp = move || snapshot.with(|s| s.host.thermal.hottest_c);
+    let temp = move || snapshot.with(|s| s.host.thermal.reading_c());
     let level = move || snapshot.with(|s| s.host.thermal.level());
     let tone = move || thermal_tone(level());
     let card = ui::glass_card(
@@ -989,7 +1001,7 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
                                     ),
                             )
                             .child(ui::thermal_gauge(move || {
-                                snapshot.with(|s| s.host.thermal.hottest_c)
+                                snapshot.with(|s| s.host.thermal.reading_c())
                             }))
                             .child(
                                 view()
@@ -1011,9 +1023,9 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
     );
     info_card(
         "Temperatura del dispositivo",
-        "Temperatura más caliente legible en /sys/class/thermal y su nivel: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. La barra con gradiente marca dónde cae la lectura y el sparkline guarda 60 s.",
-        "El monitor del engine (hilo propio) lee thermal_zone*/temp cada 1 s, normaliza mili-°C y guarda la serie; aquí solo se pinta.",
-        "Los umbrales son de la interfaz, no una política del fabricante. Si SELinux o el kernel bloquean /sys, se muestra «No disponible» con el motivo y nunca se inventa una lectura. El guest comparte el kernel del host.",
+        "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55) y el estado térmico de Android. La barra marca dónde cae la lectura y el sparkline guarda 60 s.",
+        "El monitor del engine (hilo propio) lee thermal_zone*/temp cada 1 s y, en Android, consulta BatteryManager (JNI) y AThermalManager (NDK API 30+) cuando sysfs no responde; aquí solo se pinta.",
+        "Los umbrales son de la interfaz, no una política del fabricante. La temperatura de la batería no es la del SoC. Si ninguna fuente responde, se muestra «No disponible» con el motivo y nunca se inventa una lectura. El guest comparte el kernel del host.",
         card,
         ui::no_extra(),
     )
@@ -1033,6 +1045,35 @@ fn thermal_empty(snapshot: SnapshotSignal) -> impl IntoElement {
                 })
         })
     };
+    let title = move || {
+        snapshot.with(|s| {
+            if s.host.thermal.android_status.is_some() {
+                "Sin temperatura legible".to_owned()
+            } else {
+                "No disponible".to_owned()
+            }
+        })
+    };
+    let subtitle = move || {
+        snapshot.with(|s| {
+            let thermal = &s.host.thermal;
+            let mut parts = Vec::new();
+            if let Some(status) = thermal.android_status {
+                parts.push(format!("Estado térmico Android: {}", status.label()));
+            }
+            if let Some(headroom) = thermal.android_headroom {
+                parts.push(format!(
+                    "margen a 10 s {:.0} %",
+                    (headroom * 100.0).clamp(0.0, 100.0)
+                ));
+            }
+            if parts.is_empty() {
+                "Sin lectura térmica del host".to_owned()
+            } else {
+                parts.join(" · ")
+            }
+        })
+    };
     view()
         .flex_col()
         .gap_2()
@@ -1041,17 +1082,20 @@ fn thermal_empty(snapshot: SnapshotSignal) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(icon_disc(IconName::Thermometer, || theme().muted_foreground))
+                .child(icon_disc(
+                    IconName::Thermometer,
+                    move || thermal_tone(snapshot.with(|s| s.host.thermal.level())),
+                ))
                 .child(
                     view()
                         .flex_col()
                         .gap_1()
                         .child(
-                            text("No disponible")
+                            text(title)
                                 .text_size(px(20.0))
                                 .text_color(move || theme().muted_foreground),
                         )
-                        .child(meta_text("Sin lectura térmica del host")),
+                        .child(meta_text(subtitle)),
                 ),
         )
         .child(
@@ -1906,7 +1950,7 @@ fn device_info_card(snapshot: SnapshotSignal) -> impl IntoElement {
         "Información del dispositivo",
         "Identidad del equipo (fabricante/modelo/hardware/kernel), plataforma y API, versión de Arpía y NSH, ventana/densidad/fuente, idioma/zona/unidad térmica, ciclo de vida, batería, uptime e identidad del daemon del guest.",
         "ambient::app_info(), os(), os_version(), window(), pixel_ratio(), font_scale(), idiom(), lifecycle(), locale_settings() y perf_stats() de NSH; host_probe.rs del engine para dispositivo/kernel/batería/uptime; hello_ack del agente para versión/rootfs.",
-        "Lo que el sistema no expone se muestra como «No disponible» o «No reportado». El modelo y el hardware solo se leen en Android; en escritorio pueden faltar. La batería depende de /sys/class/power_supply.",
+        "Lo que el sistema no expone se muestra como «No disponible» o «No reportado». El modelo y el hardware solo se leen en Android; en escritorio pueden faltar. La batería se lee de /sys/class/power_supply o, si SELinux lo bloquea, de BatteryManager (Android).",
         card,
         ui::no_extra(),
     )

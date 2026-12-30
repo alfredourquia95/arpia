@@ -4,9 +4,13 @@
 //! Todo es best-effort y sin NSH: el monitor del panel corre en un hilo del
 //! engine y lee `/sys`/`/proc` (y `getprop` en Android). Si SELinux o el
 //! fabricante bloquean un sensor, el snapshot lleva `None` y una `note`
-//! explicando por qué — nunca se inventa una temperatura. Para la CPU del
-//! host hay una alternativa cuando `/proc/stat` directo está bloqueado: el
-//! agente del guest lee el `/proc/stat` virtualizado por uProot (ver
+//! explicando por qué — nunca se inventa una temperatura. En Android, cuando
+//! `/sys/class/thermal` o `/sys/class/power_supply` no son legibles, se
+//! consultan las APIs del sistema (`AThermalManager` para el estado térmico y
+//! `BatteryManager` para la batería y su temperatura) desde el módulo interno
+//! `host_android`. Para la CPU del host hay
+//! una alternativa cuando `/proc/stat` directo está bloqueado: el agente del
+//! guest lee el `/proc/stat` virtualizado por uProot (ver
 //! [`HostCpuSampler`]).
 //!
 //! El kernel que ve el guest uProot es el del dispositivo (comparten
@@ -26,8 +30,14 @@ const WARM_C: f32 = 45.0;
 const HOT_C: f32 = 60.0;
 const CRITICAL_C: f32 = 75.0;
 
+/// Umbrales (°C) cuando la única lectura es la temperatura de la batería:
+/// normal < 40, tibio 40–45, caliente 45–55, crítico ≥ 55.
+const BATTERY_WARM_C: f32 = 40.0;
+const BATTERY_HOT_C: f32 = 45.0;
+const BATTERY_CRITICAL_C: f32 = 55.0;
+
 /// Estado térmico derivado de la temperatura más alta legible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ThermalLevel {
     /// Por debajo de 45 °C.
     Normal,
@@ -48,6 +58,21 @@ impl ThermalLevel {
         } else if temp_c >= HOT_C {
             Self::Hot
         } else if temp_c >= WARM_C {
+            Self::Warm
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// Clasifica la temperatura de la batería (umbrales propios, más bajos
+    /// que los del SoC).
+    #[must_use]
+    pub fn from_battery_temp(temp_c: f32) -> Self {
+        if temp_c >= BATTERY_CRITICAL_C {
+            Self::Critical
+        } else if temp_c >= BATTERY_HOT_C {
+            Self::Hot
+        } else if temp_c >= BATTERY_WARM_C {
             Self::Warm
         } else {
             Self::Normal
@@ -77,6 +102,84 @@ impl ThermalLevel {
     }
 }
 
+/// Estado de estrangulamiento térmico que reporta Android
+/// (`AThermalManager`, NDK API 30+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidThermalStatus {
+    /// Sin estrangulamiento térmico (`AThermal_Status_None`).
+    Nominal,
+    /// Estrangulamiento leve.
+    Light,
+    /// Estrangulamiento moderado.
+    Moderate,
+    /// Estrangulamiento severo.
+    Severe,
+    /// Estrangulamiento crítico.
+    Critical,
+    /// Emergencia térmica.
+    Emergency,
+    /// Apagado por temperatura.
+    Shutdown,
+}
+
+impl AndroidThermalStatus {
+    /// Decodifica el entero de `AThermal_getCurrentThermalStatus`.
+    #[must_use]
+    pub fn from_raw(raw: i32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Nominal,
+            1 => Self::Light,
+            2 => Self::Moderate,
+            3 => Self::Severe,
+            4 => Self::Critical,
+            5 => Self::Emergency,
+            6 => Self::Shutdown,
+            _ => return None,
+        })
+    }
+
+    /// Etiqueta estable para eventos/JSON.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::Light => "light",
+            Self::Moderate => "moderate",
+            Self::Severe => "severe",
+            Self::Critical => "critical",
+            Self::Emergency => "emergency",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Etiqueta breve en español para la UI.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nominal => "Nominal",
+            Self::Light => "Leve",
+            Self::Moderate => "Moderado",
+            Self::Severe => "Severo",
+            Self::Critical => "Crítico",
+            Self::Emergency => "Emergencia",
+            Self::Shutdown => "Apagado",
+        }
+    }
+
+    /// Nivel del indicador del panel.
+    #[must_use]
+    pub fn level(self) -> ThermalLevel {
+        match self {
+            Self::Nominal => ThermalLevel::Normal,
+            Self::Light => ThermalLevel::Warm,
+            Self::Moderate => ThermalLevel::Hot,
+            Self::Severe | Self::Critical | Self::Emergency | Self::Shutdown => {
+                ThermalLevel::Critical
+            }
+        }
+    }
+}
+
 /// Una zona térmica legible de `/sys/class/thermal`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThermalZone {
@@ -95,15 +198,51 @@ pub struct ThermalSnapshot {
     pub hottest_zone: Option<String>,
     /// Zonas legibles ordenadas de más caliente a más fría.
     pub zones: Vec<ThermalZone>,
+    /// Temperatura de la batería en °C (BatteryManager o power_supply);
+    /// respaldo cuando no hay zonas sysfs legibles.
+    pub battery_temp_c: Option<f32>,
+    /// Estado térmico del sistema Android (`AThermalManager`), si existe.
+    pub android_status: Option<AndroidThermalStatus>,
+    /// Margen térmico 0..1 de Android (headroom a 10 s), si existe.
+    pub android_headroom: Option<f32>,
     /// Motivo cuando no hay lecturas (SELinux, sin sensores…).
     pub note: Option<String>,
 }
 
 impl ThermalSnapshot {
-    /// Nivel térmico de la lectura más caliente.
+    /// Temperatura que muestra el panel: la zona más caliente de sysfs o,
+    /// si no hay, la de la batería.
+    #[must_use]
+    pub fn reading_c(&self) -> Option<f32> {
+        self.hottest_c.or(self.battery_temp_c)
+    }
+
+    /// Zona o fuente de [`Self::reading_c`].
+    #[must_use]
+    pub fn reading_zone(&self) -> Option<&str> {
+        if let Some(zone) = self.hottest_zone.as_deref() {
+            Some(zone)
+        } else if self.battery_temp_c.is_some() {
+            Some("batería")
+        } else {
+            None
+        }
+    }
+
+    /// Nivel térmico del panel: el peor entre la zona más caliente (o, sin
+    /// zonas, la batería) y el estado térmico que reporta Android.
     #[must_use]
     pub fn level(&self) -> Option<ThermalLevel> {
-        self.hottest_c.map(ThermalLevel::from_temp)
+        let by_status = self.android_status.map(AndroidThermalStatus::level);
+        if let Some(temp) = self.hottest_c {
+            let by_zone = ThermalLevel::from_temp(temp);
+            return Some(by_status.map_or(by_zone, |status| by_zone.max(status)));
+        }
+        let by_battery = self.battery_temp_c.map(ThermalLevel::from_battery_temp);
+        match (by_battery, by_status) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -280,10 +419,13 @@ pub fn sample_host_device() -> HostDeviceInfo {
 /// Toma una lectura fresca de sensores del host con la identidad ya leída.
 #[must_use]
 pub fn sample_host(device: &HostDeviceInfo, sampled_at_ms: u64) -> HostSnapshot {
+    let battery = sample_battery();
+    let mut thermal = sample_thermal();
+    thermal.battery_temp_c = battery.as_ref().and_then(|b| b.temp_c);
     HostSnapshot {
         sampled_at_ms,
-        thermal: sample_thermal(),
-        battery: sample_battery(),
+        thermal,
+        battery,
         device: device.clone(),
         uptime_s: sample_uptime_s(),
         cpu: HostCpuSnapshot::default(),
@@ -521,11 +663,18 @@ fn classify_clusters(freqs: &[Option<u64>], ids: &[usize]) -> Vec<CpuCluster> {
 #[must_use]
 pub fn sample_thermal() -> ThermalSnapshot {
     const BASE: &str = "/sys/class/thermal";
-    let Ok(entries) = fs::read_dir(BASE) else {
-        return ThermalSnapshot {
-            note: Some("Sin /sys/class/thermal accesible".to_owned()),
-            ..Default::default()
-        };
+    let entries = match fs::read_dir(BASE) {
+        Ok(entries) => entries,
+        Err(err) => {
+            let note = match err.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    "Permiso denegado en /sys/class/thermal (SELinux en Android)"
+                }
+                std::io::ErrorKind::NotFound => "Sin /sys/class/thermal en este host",
+                _ => "Sin /sys/class/thermal accesible",
+            };
+            return finish_thermal(Vec::new(), Some(note.to_owned()));
+        }
     };
     let mut zones = Vec::new();
     for entry in entries.flatten() {
@@ -544,19 +693,26 @@ pub fn sample_thermal() -> ThermalSnapshot {
             .unwrap_or(dir_name);
         zones.push(ThermalZone { name, temp_c });
     }
-    if zones.is_empty() {
-        return ThermalSnapshot {
-            note: Some("Sensores no legibles (SELinux o sin thermal_zone)".to_owned()),
-            ..Default::default()
-        };
-    }
+    let note = zones
+        .is_empty()
+        .then(|| "Sensores térmicos no legibles (permisos o sin thermal_zone)".to_owned());
+    finish_thermal(zones, note)
+}
+
+/// Ordena las zonas, elige la más caliente y suma la sonda Android
+/// (`AThermalManager`) para el estado térmico cuando sysfs no responde.
+fn finish_thermal(mut zones: Vec<ThermalZone>, note: Option<String>) -> ThermalSnapshot {
     zones.sort_by(|a, b| b.temp_c.total_cmp(&a.temp_c));
-    let hottest = &zones[0];
+    let hottest = zones.first();
+    let android = crate::services::host_android::thermal();
     ThermalSnapshot {
-        hottest_c: Some(hottest.temp_c),
-        hottest_zone: Some(hottest.name.clone()),
+        hottest_c: hottest.map(|z| z.temp_c),
+        hottest_zone: hottest.map(|z| z.name.clone()),
         zones,
-        note: None,
+        battery_temp_c: None,
+        android_status: android.status,
+        android_headroom: android.headroom,
+        note,
     }
 }
 
@@ -578,6 +734,25 @@ fn read_thermal_temp(path: &Path) -> Option<f32> {
 /// Lee la primera batería de `/sys/class/power_supply`, si existe.
 #[must_use]
 pub fn sample_battery() -> Option<BatteryStatus> {
+    let sysfs = sample_battery_sysfs();
+    let android = crate::services::host_android::battery();
+    match (sysfs, android) {
+        (Some(mut s), Some(a)) => {
+            s.capacity_pct = s.capacity_pct.or(a.capacity_pct);
+            s.status = s.status.or(a.status);
+            s.temp_c = s.temp_c.or(a.temp_c);
+            s.voltage_v = s.voltage_v.or(a.voltage_v);
+            s.power_w = s.power_w.or(a.power_w);
+            Some(s)
+        }
+        (Some(s), None) => Some(s),
+        (None, a) => a,
+    }
+}
+
+/// Lee la batería de `/sys/class/power_supply` (SELinux lo bloquea en el
+/// dominio de la app; en Android entra el respaldo `BatteryManager`).
+fn sample_battery_sysfs() -> Option<BatteryStatus> {
     let entries = fs::read_dir("/sys/class/power_supply").ok()?;
     for entry in entries.flatten() {
         let path = entry.path();

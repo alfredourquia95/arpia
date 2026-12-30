@@ -16,6 +16,8 @@
 //!         #   snapshot & deltas, the same frames the tablet UI receives
 //! arpia-inspect host-cpu [--sample-ms N] [--guest] [--json] [--save F]  # CPU por núcleo del host (panel):
 //!         #   /proc/stat directo o fallback GuestStats vía uProot (--guest)
+//! arpia-inspect host-thermal [--json] [--save F]                       # térmica y batería del host (panel):
+//!         #   zonas sysfs + BatteryManager (JNI) y AThermalManager en Android
 //! arpia-inspect host-sysinfo [--sample-ms N] [--json] [--save F]       # sonda sysinfo (feature lab-sysinfo):
 //!         #   tiempos, RSS y superficies CPU/mem/components/red/discos/procesos
 //! arpia-inspect kill-lab [plain|stopped|zombie|uproot] [--sig N] [--wait-ms N] # scripted kill experiments
@@ -48,7 +50,9 @@ use arpia_core::agent::{
     ProcessInfo, ServerMessage, read_server_message, write_client_message, write_frame,
 };
 use arpia_core::path_resolver::WorkDirs;
-use arpia_engine::services::host_probe::{HostCpuSampler, HostCpuSnapshot};
+use arpia_engine::services::host_probe::{
+    HostCpuSampler, HostCpuSnapshot, ThermalSnapshot, sample_host, sample_host_device,
+};
 
 const USAGE: &str = "\
 arpia-inspect <command> [flags]
@@ -82,6 +86,9 @@ commands:
   host-cpu         CPU por núcleo del host como la card del panel:
                    /proc/stat directo y, con --guest, el mismo cálculo
                    desde GuestStats del agente real (fallback uProot)
+  host-thermal     térmica y batería del host como la card del panel:
+                   zonas de /sys/class/thermal y, en Android, BatteryManager
+                   (JNI) + AThermalManager (NDK API 30+) como respaldo
   host-sysinfo     sonda sysinfo (requiere build con --features lab-sysinfo;
                    solo laboratorio): tiempos, RSS y superficies CPU/mem/
                    components/red/discos/procesos para decidir qué vale la pena
@@ -1059,6 +1066,53 @@ fn render_human(cmd: &str, payload: &Value) -> String {
             out.push_str(&block("HOST-CPU directo", &payload["direct"]));
             if payload["guest_fallback"].is_object() {
                 out.push_str(&block("HOST-CPU fallback", &payload["guest_fallback"]));
+            }
+        }
+        "host-thermal" => {
+            let t = &payload["thermal"];
+            let reading = t["reading_c"]
+                .as_f64()
+                .map(|v| format!("{v:.1} °C"))
+                .unwrap_or_else(|| "-".into());
+            out.push_str(&format!(
+                "HOST-THERMAL: lectura={reading} ({}) · nivel={} · zonas={} · target={}\n",
+                t["reading_zone"].as_str().unwrap_or("-"),
+                t["level"].as_str().unwrap_or("-"),
+                t["zones"].as_array().map_or(0, Vec::len),
+                payload["target"].as_str().unwrap_or("?"),
+            ));
+            if let Some(note) = t["note"].as_str() {
+                out.push_str(&format!("  nota: {note}\n"));
+            }
+            if let Some(status) = t["android_status"].as_str() {
+                out.push_str(&format!(
+                    "  android: status={status} headroom={}\n",
+                    t["android_headroom"]
+                        .as_f64()
+                        .map(|v| format!("{v:.3}"))
+                        .unwrap_or_else(|| "-".into())
+                ));
+            }
+            let battery = &payload["battery"];
+            if battery.is_object() {
+                let cap = battery["capacity_pct"]
+                    .as_u64()
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "-".into());
+                let temp = battery["temp_c"]
+                    .as_f64()
+                    .map(|v| format!("{v:.1} °C"))
+                    .unwrap_or_else(|| "-".into());
+                let volt = battery["voltage_v"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2} V"))
+                    .unwrap_or_else(|| "-".into());
+                out.push_str(&format!(
+                    "  batería: cap={cap} · estado={} · temp={temp} · volt={volt}\n",
+                    battery["status"].as_str().unwrap_or("-"),
+                ));
+            } else {
+                out.push_str("  batería: no disponible\n");
             }
         }
         "host-sysinfo" => {
@@ -2345,6 +2399,43 @@ fn daemon_guest_stats(work: &Path, interval_ms: u64) -> Result<GuestStats, Strin
     }
     d.shutdown();
     latest.ok_or_else(|| "el agente no envió GuestStats con per_core_pct".to_string())
+}
+
+fn thermal_snapshot_json(thermal: &ThermalSnapshot) -> Value {
+    json!({
+        "hottest_c": thermal.hottest_c,
+        "hottest_zone": thermal.hottest_zone,
+        "battery_temp_c": thermal.battery_temp_c,
+        "reading_c": thermal.reading_c(),
+        "reading_zone": thermal.reading_zone(),
+        "level": thermal.level().map(|l| l.as_str()),
+        "android_status": thermal.android_status.map(|s| s.as_str()),
+        "android_headroom": thermal.android_headroom,
+        "note": thermal.note,
+        "zones": thermal
+            .zones
+            .iter()
+            .map(|z| json!({ "name": z.name, "temp_c": z.temp_c }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn payload_host_thermal() -> Result<Value, String> {
+    let device = sample_host_device();
+    let host = sample_host(&device, now_ms());
+    Ok(json!({
+        "mode": "host-thermal",
+        "sampled_at_ms": host.sampled_at_ms,
+        "target": if cfg!(target_os = "android") { "android" } else { "host" },
+        "thermal": thermal_snapshot_json(&host.thermal),
+        "battery": host.battery.as_ref().map(|b| json!({
+            "capacity_pct": b.capacity_pct,
+            "status": b.status,
+            "temp_c": b.temp_c,
+            "voltage_v": b.voltage_v,
+            "power_w": b.power_w,
+        })),
+    }))
 }
 
 fn payload_host_cpu(work: &Path, sample_ms: u64, use_guest: bool) -> Result<Value, String> {
@@ -4048,6 +4139,7 @@ fn main() {
         "sim" => payload_sim(&work_dir, wait_ms),
         "feed-kill" => payload_feed_kill(&work_dir, wait_ms),
         "host-cpu" => payload_host_cpu(&work_dir, sample_ms, use_guest),
+        "host-thermal" => payload_host_thermal(),
         "host-sysinfo" => payload_host_sysinfo(sample_ms),
         "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
         "exec-lab" => payload_exec_lab(&work_dir),

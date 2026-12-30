@@ -189,16 +189,27 @@ impl EventTracker {
             return None;
         }
         self.prev_thermal = level;
-        let text = match (level, thermal.hottest_c) {
-            (Some(level), Some(temp)) => {
-                let zone = thermal
-                    .hottest_zone
-                    .as_deref()
-                    .map(|z| format!(" ({z})"))
-                    .unwrap_or_default();
-                format!("Térmico: {temp:.0} °C — {}{zone}", level.label())
+        let text = if let (Some(level), Some(temp)) = (level, thermal.hottest_c) {
+            let zone = thermal
+                .hottest_zone
+                .as_deref()
+                .map(|z| format!(" ({z})"))
+                .unwrap_or_default();
+            format!("Térmico: {temp:.0} °C — {}{zone}", level.label())
+        } else if thermal.battery_temp_c.is_some() || thermal.android_status.is_some() {
+            let mut parts = Vec::new();
+            if let Some(temp) = thermal.battery_temp_c {
+                parts.push(format!("{temp:.0} °C batería"));
             }
-            _ => "Térmico: sensor dejó de responder".to_owned(),
+            if let Some(status) = thermal.android_status {
+                parts.push(format!("estado Android {}", status.label()));
+            }
+            match level {
+                Some(level) => format!("Térmico: {} — {}", parts.join(" · "), level.label()),
+                None => format!("Térmico: {}", parts.join(" · ")),
+            }
+        } else {
+            "Térmico: sensor dejó de responder".to_owned()
         };
         Some(PanelEvent {
             at_ms,

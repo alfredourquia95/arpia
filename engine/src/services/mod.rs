@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod diagnostics;
 pub mod env;
+mod host_android;
 pub mod host_probe;
 pub mod net_probe;
 pub mod panel_events;

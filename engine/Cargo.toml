@@ -38,6 +38,14 @@ sysinfo = { version = "0.40.5", default-features = false, features = ["system", 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.9"
 
+# Sondas Android del host (térmica y batería): `AThermalManager` se llama
+# por dlopen(libandroid.so) con libc; `BatteryManager` por JNI con el
+# contexto de aplicación que inicializa NSH (ndk-context). Solo compilan en
+# Android; en el host de escritorio las sondas devuelven None.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = "0.1"
+
 # Raw libc calls: the Android PTY adapter (infra::pty, P1-T.5 — bionic has
 # no openpty) and the persistent-pipe kill ladder (infra::pipe, P1.3a —
 # `libc::kill(pid, SIGTERM)` to the uProot supervisor; std only offers

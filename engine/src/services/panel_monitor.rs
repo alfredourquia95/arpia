@@ -308,7 +308,7 @@ fn monitor_loop(
                     now_ms,
                     feed_info.stats.as_ref(),
                     feed_info.memory.as_ref(),
-                    fresh.thermal.hottest_c,
+                    fresh.thermal.reading_c(),
                 ));
                 history_arc = Arc::new(history.clone());
             }

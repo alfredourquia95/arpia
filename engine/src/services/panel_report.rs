@@ -171,6 +171,12 @@ impl PanelDiagnostics {
                 "thermal": {
                     "hottest_c": thermal.hottest_c,
                     "hottest_zone": thermal.hottest_zone,
+                    "battery_temp_c": thermal.battery_temp_c,
+                    "reading_c": thermal.reading_c(),
+                    "reading_zone": thermal.reading_zone(),
+                    "level": thermal.level().map(|l| l.as_str()),
+                    "android_status": thermal.android_status.map(|s| s.as_str()),
+                    "android_headroom": thermal.android_headroom,
                     "note": thermal.note,
                     "zones": thermal
                         .zones
