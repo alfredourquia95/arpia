@@ -53,6 +53,9 @@ use arpia_core::path_resolver::WorkDirs;
 use arpia_engine::services::host_probe::{
     HostCpuSampler, HostCpuSnapshot, ThermalSnapshot, sample_host, sample_host_device,
 };
+use arpia_engine::services::net_probe::{LinkKind, NetworkFacts};
+use arpia_engine::services::panel_monitor::PanelMonitor;
+use arpia_engine::services::proc_feed::ProcFeed;
 
 const USAGE: &str = "\
 arpia-inspect <command> [flags]
@@ -92,6 +95,9 @@ commands:
   host-sysinfo     sonda sysinfo (requiere build con --features lab-sysinfo;
                    solo laboratorio): tiempos, RSS y superficies CPU/mem/
                    components/red/discos/procesos para decidir qué vale la pena
+  panel-bench      monitor del panel en host: cadencia de muestreo host,
+                   sondas de red, pausa y reactivación inmediata (--secs N,
+                   default 90)
   cpu-burn         regression P1.4.6: the agent must report real CPU% for
                    a user-mode burner (`yes`); before the procfs fix it
                    read stime+cutime and the burner showed ~0 %
@@ -127,6 +133,7 @@ flags:
   --wait-ms N      kill verification / daemon watch window (default 3000)
   --secs N         queue-lab flood window (default 300; ≥300 para un veredicto
                    concluyente — el pipeline absorbe ~900 frames).
+                   panel-bench active window (default 90)
                    daemon/watch use --wait-ms instead
   --work DIR       guest work dir (default $ARPIA_WORK_DIR or /tmp/arpia-inspect-guest)
   --guest          host-cpu: mide también vía GuestStats del agente real
@@ -1228,6 +1235,32 @@ fn render_human(cmd: &str, payload: &Value) -> String {
                 "FALLO"
             };
             out.push_str(&format!("queue-lab [{tag}] {verdict}\n"));
+        }
+        "panel-bench" => {
+            out.push_str(&format!(
+                "PANEL-BENCH host ({}s): host={} avg={:?} ms · probes={} avg={:?} ms · versiones={}\n",
+                payload["secs"],
+                payload["active"]["host_samples"],
+                payload["active"]["host_intervals"]["avg_ms"].as_u64(),
+                payload["active"]["probe_completions"],
+                payload["active"]["probe_intervals"]["avg_ms"].as_u64(),
+                payload["active"]["snapshot_versions"],
+            ));
+            out.push_str(&format!(
+                "    pausa {} ms: host={} probes={} · reanudación: host={} primera={:?} ms\n",
+                payload["pause"]["duration_ms"],
+                payload["pause"]["host_samples"],
+                payload["pause"]["probe_completions"],
+                payload["resume"]["host_samples"],
+                payload["resume"]["first_host_sample_delay_ms"].as_u64(),
+            ));
+            let verdict = payload["verdict"].as_str().unwrap_or("?");
+            let tag = if payload["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FALLO"
+            };
+            out.push_str(&format!("panel-bench [{tag}] {verdict}\n"));
         }
         "sim" => {
             out.push_str(&format!(
@@ -3459,6 +3492,180 @@ fn payload_queue_lab(work: &Path, secs: u64) -> Result<Value, String> {
     }))
 }
 
+/// Estado del observador de `panel-bench`: muestras host y sondas vistas
+/// en el `PanelMonitor` real (mismo monitor que usa la UI).
+#[derive(Default)]
+struct PanelProbeState {
+    last_version: u64,
+    snapshots: u64,
+    last_host: u64,
+    last_probe: u64,
+    host_times: Vec<u64>,
+    probe_times: Vec<u64>,
+}
+
+impl PanelProbeState {
+    fn observe(&mut self, mon: &PanelMonitor, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        loop {
+            let version = mon.version();
+            if version != self.last_version {
+                self.last_version = version;
+                self.snapshots += 1;
+            }
+            let snap = mon.snapshot();
+            if snap.host.sampled_at_ms != 0 && snap.host.sampled_at_ms != self.last_host {
+                self.last_host = snap.host.sampled_at_ms;
+                self.host_times.push(self.last_host);
+            }
+            if snap.probe.checked_at_ms != 0 && snap.probe.checked_at_ms != self.last_probe {
+                self.last_probe = snap.probe.checked_at_ms;
+                self.probe_times.push(self.last_probe);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn panel_intervals_ms(times: &[u64]) -> Vec<u64> {
+    times
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .collect()
+}
+
+fn panel_interval_stats(times: &[u64]) -> (Value, Option<u64>) {
+    let intervals = panel_intervals_ms(times);
+    let avg =
+        (!intervals.is_empty()).then(|| intervals.iter().sum::<u64>() / intervals.len() as u64);
+    let min = intervals.iter().copied().min();
+    let max = intervals.iter().copied().max();
+    (
+        json!({
+            "count": intervals.len(),
+            "avg_ms": avg,
+            "min_ms": min,
+            "max_ms": max,
+        }),
+        avg,
+    )
+}
+
+/// `panel-bench`: mide el `PanelMonitor` real en el host — cadencia del
+/// muestreo host (1 s), cadencia de las sondas de red, pausa con el panel
+/// oculto (cero muestras) y reactivación inmediata. No necesita adb ni UI.
+fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
+    let secs = secs.max(5);
+    let feed = ProcFeed::start(work);
+    let mon = PanelMonitor::start(feed);
+    mon.set_network(NetworkFacts {
+        link: LinkKind::Wifi,
+        expensive: false,
+        data_saver: false,
+    });
+
+    let mut obs = PanelProbeState {
+        last_version: mon.version(),
+        ..Default::default()
+    };
+    mon.set_active(true);
+    obs.observe(&mon, Duration::from_secs(secs));
+    let active_host_n = obs.host_times.len();
+    let active_probe_n = obs.probe_times.len();
+
+    // Deja que termine un tick en vuelo antes de contar la pausa.
+    mon.set_active(false);
+    std::thread::sleep(Duration::from_millis(600));
+    let pause_host_base = obs.host_times.len();
+    let pause_probe_base = obs.probe_times.len();
+    let pause_started_ms = now_ms();
+    obs.observe(&mon, Duration::from_secs(5));
+    let pause_ended_ms = now_ms();
+    let paused_host = obs.host_times.len() - pause_host_base;
+    let paused_probe = obs.probe_times.len() - pause_probe_base;
+
+    mon.set_active(true);
+    let resume_at_ms = now_ms();
+    let resume_host_base = obs.host_times.len();
+    let resume_probe_base = obs.probe_times.len();
+    obs.observe(&mon, Duration::from_secs(4));
+    let resumed_host = obs.host_times.len() - resume_host_base;
+    let resumed_probe = obs.probe_times.len() - resume_probe_base;
+    let first_resume_delay_ms = obs
+        .host_times
+        .get(resume_host_base)
+        .map(|at| at.saturating_sub(resume_at_ms));
+    mon.set_active(false);
+
+    let snap = mon.snapshot();
+    let (host_stats, _) = panel_interval_stats(&obs.host_times[..active_host_n]);
+    let (probe_stats, probe_avg) = panel_interval_stats(&obs.probe_times[..active_probe_n]);
+    // La cadencia del monitor se agenda con `Instant`; el reloj de pared
+    // (epoch ms del snapshot) puede saltar en un host virtualizado. Se
+    // valida por muestras por ventana y por intervalo mínimo, no por el
+    // promedio de pared.
+    let host_min_interval = panel_intervals_ms(&obs.host_times[..active_host_n])
+        .into_iter()
+        .min();
+    let host_ok = active_host_n >= 2
+        && active_host_n >= (secs as usize * 8 / 10)
+        && host_min_interval.is_some_and(|ms| ms >= 800);
+    let paused_ok = paused_host == 0;
+    let resume_ok = resumed_host >= 1 && first_resume_delay_ms.is_some_and(|ms| ms <= 2000);
+    let ok = host_ok && paused_ok && resume_ok;
+    let probe_part = probe_avg.map_or_else(
+        || "sondas: sin datos".to_owned(),
+        |ms| format!("sondas ~{ms} ms (n={active_probe_n})"),
+    );
+    let verdict = if ok {
+        format!(
+            "OK: muestreo host {active_host_n}/{secs} s (intervalo mín {} ms); pausa 0 muestras; reactivación {} ms; {probe_part}",
+            host_min_interval.unwrap_or(0),
+            first_resume_delay_ms.unwrap_or(0),
+        )
+    } else {
+        format!(
+            "FALLO: host={active_host_n}/{secs} s min_interval={host_min_interval:?} ms; pausa={paused_host} muestras; reactivación={first_resume_delay_ms:?} ms; {probe_part}"
+        )
+    };
+    Ok(json!({
+        "name": "panel-bench",
+        "ok": ok,
+        "target": "host",
+        "secs": secs,
+        "active": {
+            "host_samples": active_host_n,
+            "host_intervals": host_stats,
+            "probe_completions": active_probe_n,
+            "probe_intervals": probe_stats,
+            "probe_times_ms": obs.probe_times[..active_probe_n],
+            "snapshot_versions": obs.snapshots,
+        },
+        "pause": {
+            "duration_ms": pause_ended_ms.saturating_sub(pause_started_ms),
+            "host_samples": paused_host,
+            "probe_completions": paused_probe,
+        },
+        "resume": {
+            "host_samples": resumed_host,
+            "probe_completions": resumed_probe,
+            "first_host_sample_delay_ms": first_resume_delay_ms,
+        },
+        "ring": {
+            "probe_times_ms": snap.trace.probe_times_ms,
+            "host_sample_times_ms": snap.trace.host_sample_times_ms,
+        },
+        "guest_feed": {
+            "loaded": snap.feed.loaded,
+            "error": snap.feed.feed_error,
+        },
+        "verdict": verdict,
+    }))
+}
+
 /// `watch [--wait-ms N] [--sample-ms N] [--json] [--save F]`: espejo vivo
 /// a nivel de protocolo — mismo ProcWatch/ProcDelta que consume la UI de
 /// la tablet, aplicado a una tabla local. En TTY renderiza ~2 Hz; fuera de
@@ -4037,6 +4244,7 @@ fn main() {
     let mut sig: i32 = 15;
     let mut wait_ms: u64 = 3000;
     let mut secs: u64 = 300;
+    let mut secs_given = false;
     let mut work: Option<PathBuf> = None;
     let mut kill_pid: Option<i32> = None;
     let mut positional_pid: Option<i32> = None;
@@ -4078,7 +4286,10 @@ fn main() {
                 }
             },
             "--secs" => match iter.next().and_then(|v| v.parse().ok()) {
-                Some(v) => secs = v,
+                Some(v) => {
+                    secs = v;
+                    secs_given = true;
+                }
                 None => {
                     eprintln!("--secs requires a number");
                     std::process::exit(2);
@@ -4141,6 +4352,7 @@ fn main() {
         "host-cpu" => payload_host_cpu(&work_dir, sample_ms, use_guest),
         "host-thermal" => payload_host_thermal(),
         "host-sysinfo" => payload_host_sysinfo(sample_ms),
+        "panel-bench" => payload_panel_bench(&work_dir, if secs_given { secs.max(5) } else { 90 }),
         "cpu-burn" => payload_cpu_burn(&work_dir, wait_ms.max(1500)),
         "exec-lab" => payload_exec_lab(&work_dir),
         "proto-lab" => payload_proto_lab(&work_dir),
