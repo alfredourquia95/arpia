@@ -8,6 +8,29 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
+## En progreso (2026-12-30): temperatura del dispositivo (rama `feat/panel-recursos`)
+
+- Plan del socio revisado contra el repo: `nsh-hwinfo 0.11.1` no existe (real
+  `0.1.1`, envuelve `hwif`, sin `SensorsInfo`/`thermal_zones`), `"application":
+  true` no existe en `Capabilities` de NSH y SELinux bloquea
+  `/sys/class/thermal` y `/sys/class/power_supply` en el dominio de la app
+  (EACCES). El respaldo sysfs del plan no corre en el dominio app.
+- Implementado: `engine/src/services/host_android.rs` (solo Android):
+  `AThermalManager` vía `dlopen(libandroid.so)` (estado + headroom) y
+  `BatteryManager` vía JNI con `ndk-context` (temperatura en décimas de °C,
+  nivel y voltaje). `host_probe.rs` mantiene sysfs como fuente principal y usa
+  esos datos como respaldo (`ThermalSnapshot::reading_c/level`); la UI térmica
+  muestra lectura, fuente y estado Android; `arpia-inspect host-thermal` es el
+  oráculo (JSON + `--save`).
+- Medido: `arpia-inspect host-thermal` en host → 0 zonas, sin batería, nota de
+  permiso denegado (`metrics/proceso-20261230.jsonl`); el engine compila para
+  `aarch64-linux-android` con la ruta JNI/AThermal. **Falta la medición real en
+  tablet**: instalar el APK preview del push y mirar la tarjeta Térmico (y, si
+  se puede, `arpia-inspect host-thermal` en Android). Si JNI/AThermal no
+  responden, el siguiente paso es medir el bloqueo y reportarlo.
+- Siguiente paso concreto: push a la rama → artifact `arpia-apk-arm64-v8a` →
+  socio prueba en tablet; si pasa, abrir PR actualizando `MAPA.md` y el ledger.
+
 ## Estado actual (2026-12-28): **fase laboratorio — APK de preview por push**
 
 - **Flujo activo**: push a cualquier rama → `build (arm64-v8a)` sube el artifact
