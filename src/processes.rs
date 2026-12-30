@@ -9,8 +9,8 @@
 //! - **Filtro por clase** (Todos/guest/app/daemon/uproot) y **orden**
 //!   (CPU/RAM/Nombre descendente; empates por pid) con chips visibles y
 //!   reversibles.
-//! - **Barras con degradado** por fila: CPU con el color de la clase y RAM
-//!   con `primary` (el valor numérico va al lado, la barra es apoyo).
+//! - **Barras planas** por fila: CPU con el color de la clase y RAM con
+//!   `primary` (el valor numérico va al lado, la barra es apoyo).
 //! - **Agregados por clase**: count, suma de CPU% y RSS, con dot de color.
 //! - Filas **adaptativas**: Regular de una línea (columnas flexibles) y
 //!   Compact de dos líneas con etiquetas CPU/RAM propias.
@@ -161,6 +161,9 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     let filter = signal(None::<RowKind>);
     let sort = signal(ProcessSort::Cpu);
     let compact = move || horizontal_size_class() == SizeClass::Compact;
+    // Acordeón: la lista virtualizada solo se monta al abrirla. En tablet
+    // el panel queda compacto por defecto; el resumen sigue en la cabecera.
+    let open = signal(false);
 
     let visible = computed(move || {
         let filter = filter.get();
@@ -211,7 +214,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
         ui::no_extra(),
     );
 
-    ui::surface(
+    let body = move || {
         view()
             .flex_col()
             .w_full()
@@ -221,7 +224,6 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                     .gap_2()
                     .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
                     .py_2()
-                    .child(header)
                     .child(
                         view()
                             .flex_row()
@@ -245,6 +247,97 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                             .child(sort_chip("CPU", sort, ProcessSort::Cpu))
                             .child(sort_chip("RAM", sort, ProcessSort::Ram))
                             .child(sort_chip("Nombre", sort, ProcessSort::Name)),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
+                    .py_2()
+                    .bg(move || theme().muted.opacity(0.3))
+                    .child(legend_item(RowKind::Guest, aggregates))
+                    .child(legend_item(RowKind::App, aggregates))
+                    .child(legend_item(RowKind::Daemon, aggregates))
+                    .child(legend_item(RowKind::Uproot, aggregates)),
+            )
+            .child(
+                view()
+                    .style_when(compact, |s| s.hidden())
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().muted.opacity(0.22))
+                    .child(header_label("PID").w(px(44.0)))
+                    .child(header_label("Nombre").flex_1())
+                    .child(header_label("CPU").flex_1())
+                    .child(header_label("RAM").flex_1())
+                    .child(header_label("Est").w(px(24.0)))
+                    .child(header_label("").w(px(36.0)))
+                    .child(header_label("").w(px(36.0))),
+            )
+            .child({
+                let feed_row = Arc::clone(&feed);
+                list(
+                    move || visible.with(Vec::len),
+                    move |at| {
+                        let row = computed(move || visible.with(|v| v.get(at.index()).cloned()));
+                        process_row(Arc::clone(&feed_row), confirm, expanded, memory, row)
+                    },
+                )
+                .keys(move || visible.with(|v| v.iter().map(|row| row.pid).collect::<Vec<_>>()))
+                .estimated_item_size(move || if compact() { px(64.0) } else { px(48.0) })
+                .viewport(ListViewport::Parent)
+                .separator(|| view().h(px(1.0)).bg(move || theme().border))
+                .empty(
+                    text(move || {
+                        if loaded.get() {
+                            "Sin procesos en esta vista"
+                        } else {
+                            "Cargando procesos…"
+                        }
+                    })
+                    .text_size(px(13.0))
+                    .p_3()
+                    .text_color(move || theme().muted_foreground),
+                )
+            })
+    };
+
+    ui::surface(
+        view()
+            .flex_col()
+            .w_full()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
+                    .py_2()
+                    .child(view().flex_1().min_w(px(0.0)).child(header))
+                    .child(
+                        when(
+                            move || open.get(),
+                            move || {
+                                ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Ocultar")
+                                    .accessibility_label("Ocultar procesos")
+                                    .on_press(move || open.set(false))
+                                    .build()
+                            },
+                        )
+                        .otherwise(move || {
+                            ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Mostrar")
+                                .accessibility_label("Mostrar procesos")
+                                .on_press(move || open.set(true))
+                                .build()
+                        }),
                     ),
             )
             .child(when(
@@ -317,64 +410,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                         ))
                 },
             ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
-                    .py_2()
-                    .bg(move || theme().muted.opacity(0.3))
-                    .child(legend_item(RowKind::Guest, aggregates))
-                    .child(legend_item(RowKind::App, aggregates))
-                    .child(legend_item(RowKind::Daemon, aggregates))
-                    .child(legend_item(RowKind::Uproot, aggregates)),
-            )
-            .child(
-                view()
-                    .style_when(compact, |s| s.hidden())
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(move || theme().border)
-                    .bg(move || theme().muted.opacity(0.22))
-                    .child(header_label("PID").w(px(44.0)))
-                    .child(header_label("Nombre").flex_1())
-                    .child(header_label("CPU").flex_1())
-                    .child(header_label("RAM").flex_1())
-                    .child(header_label("Est").w(px(24.0)))
-                    .child(header_label("").w(px(36.0)))
-                    .child(header_label("").w(px(36.0))),
-            )
-            .child(
-                list(
-                    move || visible.with(Vec::len),
-                    move |at| {
-                        let row = computed(move || visible.with(|v| v.get(at.index()).cloned()));
-                        process_row(Arc::clone(&feed), confirm, expanded, memory, row)
-                    },
-                )
-                .keys(move || visible.with(|v| v.iter().map(|row| row.pid).collect::<Vec<_>>()))
-                .estimated_item_size(move || if compact() { px(64.0) } else { px(48.0) })
-                .viewport(ListViewport::Parent)
-                .separator(|| view().h(px(1.0)).bg(move || theme().border))
-                .empty(
-                    text(move || {
-                        if loaded.get() {
-                            "Sin procesos en esta vista"
-                        } else {
-                            "Cargando procesos…"
-                        }
-                    })
-                    .text_size(px(13.0))
-                    .p_3()
-                    .text_color(move || theme().muted_foreground),
-                ),
-            ),
+            .child(when(move || open.get(), body)),
     )
 }
 
@@ -971,6 +1007,7 @@ mod tests {
         config.viewport = Size::new(Points(1000.0), Points(800.0));
         let mut app = Headless::start(config).unwrap();
         app.first_render().unwrap();
+        app.press("role:button[Mostrar procesos]").unwrap();
         app.wait_for("text:CPU").unwrap();
         app
     }

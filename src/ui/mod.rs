@@ -25,6 +25,7 @@ mod info;
 mod input;
 mod meter;
 mod status;
+mod switch;
 
 pub use badge::{BadgeTone, badge};
 pub use button::{ButtonBuilder, ButtonSize, ButtonVariant, button};
@@ -37,6 +38,7 @@ pub use info::{info_popover, no_extra};
 pub use input::{InputBuilder, input};
 pub use meter::{meter_bar, progress_bar, ring_gauge, ring_gauge_sized};
 pub use status::status_dot;
+pub use switch::switch;
 
 use nsh_base::theme;
 

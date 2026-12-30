@@ -20,6 +20,7 @@ use nsh_core::prelude::*;
 
 mod diagnostics;
 mod panel;
+mod prefs;
 mod processes;
 mod resources;
 mod spike;
@@ -68,6 +69,10 @@ pub fn App() -> impl IntoElement {
     // use_context.
     let store = store::AppStore::new();
     provide_context(store);
+    // Tema persistido + modo escritorio (horizontal + mouse): la raíz
+    // escucha el puntero y el panel lee las señales.
+    let prefs = prefs::Prefs::new();
+    provide_context(prefs);
     // The bridge for this engine (P1.1.2): bounded channel + the
     // engine-thread drainer owned by this component — closing the app
     // closes the drainer.
@@ -93,6 +98,9 @@ pub fn App() -> impl IntoElement {
             .flex_1()
             .bg(move || theme().background)
             .text_color(move || theme().foreground)
+            .on_mouse_enter(move |ev: &MouseEvent| prefs.note_pointer(ev.pointer_type))
+            .on_mouse_move(move |ev: &MouseEvent| prefs.note_pointer(ev.pointer_type))
+            .on_press_down(move |_: &PressEvent| prefs.note_press())
             .child(
                 view().flex_1().p_safe_area().child(
                     when(

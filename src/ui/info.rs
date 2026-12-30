@@ -70,7 +70,6 @@ pub fn info_popover(
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
                 .p_3()
-                .shadow_lg()
                 .max_w(px(320.0))
         })
         .trigger(trigger)

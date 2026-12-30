@@ -20,11 +20,12 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use crate::diagnostics;
+use crate::prefs::Prefs;
 use crate::resources;
 use crate::spike;
 use crate::store::{AppStore, env_tone};
 use crate::terminal;
-use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
+use crate::ui::{self, BadgeTone, ButtonSize, ButtonVariant, IconName};
 use nsh_base::ButtonElement;
 
 /// Las secciones del rail (v1: Terminal, Recursos y Diagnóstico —
@@ -89,6 +90,7 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
 fn env_strip(store: AppStore) -> impl IntoElement {
     let env = store.env();
     let compact = move || horizontal_size_class() == SizeClass::Compact;
+    let prefs = use_context::<Prefs>().expect("Prefs en contexto");
     view()
         .flex_col()
         .bg(move || theme().card)
@@ -111,6 +113,16 @@ fn env_strip(store: AppStore) -> impl IntoElement {
                         .text_size(px(12.0))
                         .text_color(move || theme().foreground),
                 )
+                .child(when(
+                    move || prefs.desktop_mode(),
+                    || ui::badge(BadgeTone::Info, "escritorio"),
+                ))
+                .child(ui::switch(
+                    move || prefs.is_dark(),
+                    move |next| prefs.set_dark(next),
+                    "Modo oscuro",
+                    || "Oscuro".to_owned(),
+                ))
                 .child(
                     ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Preparar")
                         .accessibility_label("Preparar el entorno (Ubuntu + nsh)")

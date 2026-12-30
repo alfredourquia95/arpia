@@ -5,7 +5,7 @@
 //! La UI NSH solo hace tres cosas: marca `set_active(bool)` según la
 //! sección visible, empuja `NetworkFacts` derivados de `ambient::network()`
 //! con `set_network`, y drena `version()/snapshot()` cada 1 s. Todo lo
-//! demás — cadencia de 1 s del historial, sonda automática cada 12 s (y al
+//! demás — cadencia de 1 s del historial, sonda automática cada 30 s (y al
 //! cambiar de enlace), tracking de transiciones, salud — vive aquí y no
 //! depende de NSH.
 
@@ -30,7 +30,7 @@ const TICK: Duration = Duration::from_millis(500);
 /// Separación mínima entre muestras del historial (60 muestras = 60 s).
 const HISTORY_STEP: Duration = Duration::from_millis(1_000);
 /// Refresco automático de la sonda de internet.
-const PROBE_REFRESH_MS: u64 = 12_000;
+const PROBE_REFRESH_MS: u64 = 30_000;
 /// Últimas sondas terminadas que se conservan para medir cadencia y pausa.
 const PROBE_TRACE_CAP: usize = 8;
 /// Últimas muestras host que se conservan (16 s visibles; deja ver un
@@ -323,7 +323,7 @@ fn monitor_loop(
         last_network = network;
 
         // Sonda automática: al abrir/volver al panel, al cambiar de enlace
-        // y cada 12 s mientras haya enlace. Nunca mientras ya está corriendo.
+        // y cada 30 s mientras haya enlace. Nunca mientras ya está corriendo.
         let mut due = match probe_result.state {
             ProbeState::Idle => network.online(),
             ProbeState::Checking => false,

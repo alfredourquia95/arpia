@@ -3500,8 +3500,14 @@ struct PanelProbeState {
     snapshots: u64,
     last_host: u64,
     last_probe: u64,
-    host_times: Vec<u64>,
-    probe_times: Vec<u64>,
+    /// Epoch ms de pared observados (traza informativa; en un sandbox
+    /// virtualizado el reloj puede saltar).
+    host_times_ms: Vec<u64>,
+    probe_times_ms: Vec<u64>,
+    /// Instante monotónico en que se observó cada muestra nueva. La
+    /// cadencia, pausa y reanudación se miden con estos deltas.
+    host_observed_at: Vec<Instant>,
+    probe_observed_at: Vec<Instant>,
 }
 
 impl PanelProbeState {
@@ -3512,15 +3518,18 @@ impl PanelProbeState {
             if version != self.last_version {
                 self.last_version = version;
                 self.snapshots += 1;
-            }
-            let snap = mon.snapshot();
-            if snap.host.sampled_at_ms != 0 && snap.host.sampled_at_ms != self.last_host {
-                self.last_host = snap.host.sampled_at_ms;
-                self.host_times.push(self.last_host);
-            }
-            if snap.probe.checked_at_ms != 0 && snap.probe.checked_at_ms != self.last_probe {
-                self.last_probe = snap.probe.checked_at_ms;
-                self.probe_times.push(self.last_probe);
+                let snap = mon.snapshot();
+                let observed_at = Instant::now();
+                if snap.host.sampled_at_ms != 0 && snap.host.sampled_at_ms != self.last_host {
+                    self.last_host = snap.host.sampled_at_ms;
+                    self.host_times_ms.push(self.last_host);
+                    self.host_observed_at.push(observed_at);
+                }
+                if snap.probe.checked_at_ms != 0 && snap.probe.checked_at_ms != self.last_probe {
+                    self.last_probe = snap.probe.checked_at_ms;
+                    self.probe_times_ms.push(self.last_probe);
+                    self.probe_observed_at.push(observed_at);
+                }
             }
             if Instant::now() >= deadline {
                 break;
@@ -3530,15 +3539,18 @@ impl PanelProbeState {
     }
 }
 
-fn panel_intervals_ms(times: &[u64]) -> Vec<u64> {
-    times
+/// Deltas monotónicos (ms) entre observaciones consecutivas.
+fn panel_observed_intervals_ms(instants: &[Instant]) -> Vec<u64> {
+    instants
         .windows(2)
-        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .map(|pair| {
+            u64::try_from(pair[1].saturating_duration_since(pair[0]).as_millis())
+                .unwrap_or(u64::MAX)
+        })
         .collect()
 }
 
-fn panel_interval_stats(times: &[u64]) -> (Value, Option<u64>) {
-    let intervals = panel_intervals_ms(times);
+fn panel_interval_stats(intervals: &[u64]) -> (Value, Option<u64>) {
     let avg =
         (!intervals.is_empty()).then(|| intervals.iter().sum::<u64>() / intervals.len() as u64);
     let min = intervals.iter().copied().min();
@@ -3573,43 +3585,48 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
     };
     mon.set_active(true);
     obs.observe(&mon, Duration::from_secs(secs));
-    let active_host_n = obs.host_times.len();
-    let active_probe_n = obs.probe_times.len();
+    let active_host_n = obs.host_observed_at.len();
+    let active_probe_n = obs.probe_observed_at.len();
+    let active_host_intervals = panel_observed_intervals_ms(&obs.host_observed_at[..active_host_n]);
+    let active_probe_intervals =
+        panel_observed_intervals_ms(&obs.probe_observed_at[..active_probe_n]);
 
     // Deja que termine un tick en vuelo antes de contar la pausa.
     mon.set_active(false);
     std::thread::sleep(Duration::from_millis(600));
-    let pause_host_base = obs.host_times.len();
-    let pause_probe_base = obs.probe_times.len();
-    let pause_started_ms = now_ms();
+    let pause_host_base = obs.host_observed_at.len();
+    let pause_probe_base = obs.probe_observed_at.len();
+    let pause_started = Instant::now();
     obs.observe(&mon, Duration::from_secs(5));
-    let pause_ended_ms = now_ms();
-    let paused_host = obs.host_times.len() - pause_host_base;
-    let paused_probe = obs.probe_times.len() - pause_probe_base;
+    let pause_ended = Instant::now();
+    let paused_host = obs.host_observed_at.len() - pause_host_base;
+    let paused_probe = obs.probe_observed_at.len() - pause_probe_base;
+    let pause_duration_ms = u64::try_from(
+        pause_ended
+            .saturating_duration_since(pause_started)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
 
     mon.set_active(true);
-    let resume_at_ms = now_ms();
-    let resume_host_base = obs.host_times.len();
-    let resume_probe_base = obs.probe_times.len();
+    let resume_at = Instant::now();
+    let resume_host_base = obs.host_observed_at.len();
+    let resume_probe_base = obs.probe_observed_at.len();
     obs.observe(&mon, Duration::from_secs(4));
-    let resumed_host = obs.host_times.len() - resume_host_base;
-    let resumed_probe = obs.probe_times.len() - resume_probe_base;
-    let first_resume_delay_ms = obs
-        .host_times
-        .get(resume_host_base)
-        .map(|at| at.saturating_sub(resume_at_ms));
+    let resumed_host = obs.host_observed_at.len() - resume_host_base;
+    let resumed_probe = obs.probe_observed_at.len() - resume_probe_base;
+    let first_resume_delay_ms = obs.host_observed_at.get(resume_host_base).map(|at| {
+        u64::try_from(at.saturating_duration_since(resume_at).as_millis()).unwrap_or(u64::MAX)
+    });
     mon.set_active(false);
 
     let snap = mon.snapshot();
-    let (host_stats, _) = panel_interval_stats(&obs.host_times[..active_host_n]);
-    let (probe_stats, probe_avg) = panel_interval_stats(&obs.probe_times[..active_probe_n]);
-    // La cadencia del monitor se agenda con `Instant`; el reloj de pared
-    // (epoch ms del snapshot) puede saltar en un host virtualizado. Se
-    // valida por muestras por ventana y por intervalo mínimo, no por el
-    // promedio de pared.
-    let host_min_interval = panel_intervals_ms(&obs.host_times[..active_host_n])
-        .into_iter()
-        .min();
+    let (host_stats, _) = panel_interval_stats(&active_host_intervals);
+    let (probe_stats, probe_avg) = panel_interval_stats(&active_probe_intervals);
+    // La cadencia se mide con `Instant` al observar cada muestra nueva:
+    // los epoch ms del snapshot pueden saltar con el reloj de pared en un
+    // host virtualizado.
+    let host_min_interval = active_host_intervals.iter().copied().min();
     let host_ok = active_host_n >= 2
         && active_host_n >= (secs as usize * 8 / 10)
         && host_min_interval.is_some_and(|ms| ms >= 800);
@@ -3641,11 +3658,11 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
             "host_intervals": host_stats,
             "probe_completions": active_probe_n,
             "probe_intervals": probe_stats,
-            "probe_times_ms": obs.probe_times[..active_probe_n],
+            "probe_times_ms": obs.probe_times_ms[..active_probe_n],
             "snapshot_versions": obs.snapshots,
         },
         "pause": {
-            "duration_ms": pause_ended_ms.saturating_sub(pause_started_ms),
+            "duration_ms": pause_duration_ms,
             "host_samples": paused_host,
             "probe_completions": paused_probe,
         },

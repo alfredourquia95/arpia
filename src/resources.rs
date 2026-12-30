@@ -9,7 +9,7 @@
 //!   card (qué mide, fuente y limitación): CPU, memoria, térmica, red,
 //!   interfaz NSH y núcleos, con sparklines;
 //! - gráfica de CPU de 60 s (global + núcleos, leyenda, eje de tiempo);
-//! - térmica con estados/gradiente/mini-historial;
+//! - térmica con estados/mini-historial y batería;
 //! - red con modo de enlace, sonda TCP, latencia y animación al comprobar;
 //! - info del dispositivo + botón para copiar diagnóstico JSON;
 //! - eventos recientes (feed, kill, térmica, red, sonda);
@@ -38,6 +38,7 @@ use nsh_core::element::description::VERSION as NSH_VERSION;
 use nsh_core::platform::{Lifecycle, NetworkKind};
 use nsh_core::prelude::*;
 
+use crate::prefs::Prefs;
 use crate::processes::{self, FeedState};
 use crate::ui::{self, BadgeTone, ButtonSize, ButtonVariant, IconName, SparkKind};
 
@@ -74,7 +75,9 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
 
     let mon_active = Arc::clone(&mon);
     effect(move || {
-        let on = active();
+        // El monitor solo corre con la sección visible Y la app activa:
+        // en segundo plano no se sondea ni se pinta FPS.
+        let on = active() && lifecycle() == Lifecycle::Active;
         mon_active.set_active(on);
         if on {
             set_fps_mode(FpsMode::Hidden);
@@ -129,48 +132,46 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
         snap_version.set(version);
     });
 
-    // Pulso del punto más reciente de la gráfica: 0→1 en cada muestra nueva
-    // (1 s); con reduced motion queda fijo.
+    // La gráfica ya no anima un punto: el valor queda fijo y no dispara
+    // redibujos entre muestras.
     let pulse = animated_value(1.0_f32);
-    let last_at = signal(0_u64);
-    effect(move || {
-        let at = history.with(|h| h.samples().back().map_or(0, |sample| sample.at_ms));
-        if at == 0 || at == last_at.get_untracked() {
-            return;
-        }
-        last_at.set(at);
-        if reduce_motion() {
-            pulse.set(1.0);
-        } else {
-            pulse.set(0.0);
-            pulse.timing(1.0, 700.0, Easing::EaseOut);
-        }
-    });
 
     let compact = move || horizontal_size_class() == SizeClass::Compact;
+    let prefs = use_context::<Prefs>().expect("Prefs en contexto");
+    let desktop = move || prefs.desktop_mode();
+    let telemetry_cols = move || -> u16 { if desktop() { 2 } else { 1 } };
 
     view()
         .flex_1()
         .flex_col()
-        .bg_linear_to_br()
-        .gradient_from(move || theme().background)
-        .gradient_via(move || theme().background)
-        .gradient_to(move || ui::chart_color(1).opacity(0.10))
+        .bg(move || theme().background)
         .child(header(state, snapshot))
         .child(
             scroll().flex_1().child(
                 view().w_full().flex_row().justify_center().child(
                     view()
                         .flex_col()
-                        .gap_3()
                         .w_full()
-                        .max_w(px(1200.0))
-                        .style_with(move |s| if compact() { s.px_2() } else { s.px_3() })
-                        .py_3()
+                        .style_with(move |s| {
+                            if desktop() {
+                                s.gap_2().px_4().py_2().max_w(px(1600.0))
+                            } else if compact() {
+                                s.gap_3().px_2().py_3().max_w(px(1200.0))
+                            } else {
+                                s.gap_3().px_3().py_3().max_w(px(1200.0))
+                            }
+                        })
                         .child(health_strip(state, snapshot))
                         .child(summary_grid(state, snapshot, history))
-                        .child(host_cpu_card(host_cpu, snapshot))
-                        .child(cpu_history_card(history, pulse))
+                        .child(
+                            view()
+                                .w_full()
+                                .grid()
+                                .grid_cols(telemetry_cols)
+                                .gap_3()
+                                .child(cpu_history_card(history, pulse))
+                                .child(host_cpu_card(host_cpu, snapshot)),
+                        )
                         .child(processes::processes_block(state))
                         .child(bottom_grid(state, snapshot, events, Arc::clone(&mon))),
                 ),
@@ -491,8 +492,6 @@ fn icon_disc(
         .rounded(move || theme().radius)
         .bg(move || tone().opacity(0.16))
         .text_color(tone)
-        .transition_colors()
-        .duration(220.0)
         .child(ui::icon(icon, 22.0))
 }
 
@@ -605,7 +604,7 @@ fn host_cpu_card(host_cpu: Signal<Vec<CpuCore>>, snapshot: SnapshotSignal) -> im
     );
     info_card(
         "CPU del host (núcleos)",
-        "Mapa de calor por núcleo del dispositivo Android: cada celda es un cpuN con su uso 0–100 % en el intervalo; el degradado y el borde suben con la carga. Las celdas se agrupan en big/mid/little según la frecuencia máxima.",
+        "Mapa de calor por núcleo del dispositivo Android: cada celda es un cpuN con su uso 0–100 % en el intervalo; la intensidad y el borde suben con la carga. Las celdas se agrupan en big/mid/little según la frecuencia máxima.",
         "Se intenta leer /proc/stat del host directamente; si SELinux lo bloquea, se usan las métricas por núcleo del agente dentro de uProot (que lee el /proc/stat virtualizado por uProot, sintetizado desde contadores del host). La topología big.LITTLE sale de /sys/devices/system/cpu/cpu*/cpufreq.",
         "No es la CPU del guest por proceso (eso está en Procesos). El /proc/stat de uProot puede limitar el número de CPUs visibles y la clasificación big/mid/little es por frecuencia máxima, no un dato del fabricante; si no se puede leer la frecuencia se muestra «núcleos».",
         card,
@@ -661,11 +660,7 @@ fn core_heat_tile(core: ReadSignal<CpuCore>) -> impl IntoElement {
         .rounded(px(10.0))
         .border_1()
         .border_color(move || tone().opacity(alpha().2))
-        .bg_linear_to_br()
-        .gradient_from(move || tone().opacity(alpha().0))
-        .gradient_to(move || tone().opacity(alpha().1))
-        .transition_colors()
-        .duration(220.0)
+        .bg(move || tone().opacity(alpha().1))
         .child(
             text(move || format!("c{}", core.with(|c| c.id)))
                 .text_size(px(11.0))
@@ -700,26 +695,23 @@ fn host_heat_alpha(pct: Option<f32>) -> (f32, f32, f32) {
 }
 
 fn heat_legend() -> impl IntoElement {
+    let segment = |tone: AdaptiveColor, opacity: f32| {
+        view().h(px(4.0)).flex_1().bg(move || tone.opacity(opacity))
+    };
     view()
         .flex_row()
         .items_center()
         .gap_2()
         .child(meta_text("0 %"))
-        .child(
-            view()
-                .h(px(4.0))
-                .flex_1()
-                .rounded_full()
-                .bg_linear_to_r()
-                .gradient_from(move || ui::chart_color(1).opacity(0.15))
-                .gradient_via(move || {
-                    theme()
-                        .color("warning")
-                        .unwrap_or_else(|| ui::chart_color(1))
-                        .opacity(0.55)
-                })
-                .gradient_to(move || theme().destructive.opacity(0.85)),
-        )
+        .child(segment(ui::chart_color(1), 0.35))
+        .child(segment(ui::chart_color(1), 0.70))
+        .child(segment(
+            theme()
+                .color("warning")
+                .unwrap_or_else(|| ui::chart_color(1)),
+            0.70,
+        ))
+        .child(segment(theme().destructive, 0.85))
         .child(meta_text("100 %"))
 }
 
@@ -926,7 +918,7 @@ fn thermal_tone(level: Option<ThermalLevel>) -> AdaptiveColor {
 
 fn thermal_badge(level: Option<ThermalLevel>) -> impl IntoElement {
     let (tone, label) = match level {
-        Some(ThermalLevel::Normal) => (BadgeTone::Success, "Normal"),
+        Some(ThermalLevel::Normal) => (BadgeTone::Success, "Nominal"),
         Some(ThermalLevel::Warm) => (BadgeTone::Warning, "Tibio"),
         Some(ThermalLevel::Hot) => (BadgeTone::Warning, "Caliente"),
         Some(ThermalLevel::Critical) => (BadgeTone::Destructive, "Crítico"),
@@ -951,9 +943,9 @@ fn thermal_zones_line(thermal: &ThermalSnapshot) -> String {
     if let Some(status) = thermal.android_status {
         let mut text = format!("estado Android: {}", status.label());
         if let Some(pressure) = thermal.android_thermal_pressure {
-            text.push_str(&format!(
-                " · presión térmica a 10 s: {pressure:.2} (1.00 = severo)"
-            ));
+            let used = (pressure.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let margin = ((1.0 - pressure.clamp(0.0, 1.0)) * 100.0).round() as i32;
+            text.push_str(&format!(" · presión térmica {used} % · margen {margin} %"));
         }
         parts.push(text);
     }
@@ -1028,6 +1020,20 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
                                 tone,
                                 34.0,
                             ))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(meta_text("Batería"))
+                                    .child(meta_text(move || {
+                                        snapshot.with(|s| battery_line(&s.host.battery))
+                                    }))
+                                    .child(meta_text(move || {
+                                        snapshot.with(|s| battery_power_line(&s.host.battery))
+                                    })),
+                            )
                     },
                 )
                 .otherwise(move || thermal_empty(snapshot)),
@@ -1035,7 +1041,7 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
     );
     info_card(
         "Temperatura del dispositivo",
-        "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55), el estado térmico de Android y su presión térmica a 10 s (1.00 = umbral severo). La barra marca dónde cae la lectura y el sparkline guarda 60 s.",
+        "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55), el estado térmico de Android y su presión térmica (0 % = lejos del umbral, margen 100 %; 100 % = umbral severo). La barra marca dónde cae la lectura, el sparkline guarda 60 s y la fila inferior resume batería.",
         "El monitor del engine (hilo propio) lee thermal_zone*/temp cada 1 s y, en Android, consulta BatteryManager (JNI) y AThermalManager (NDK API 30+) cuando sysfs no responde; aquí solo se pinta.",
         "Los umbrales son de la interfaz, no una política del fabricante. La temperatura de la batería no es la del SoC. Si ninguna fuente responde, se muestra «No disponible» con el motivo y nunca se inventa una lectura. El guest comparte el kernel del host.",
         card,
@@ -1074,9 +1080,9 @@ fn thermal_empty(snapshot: SnapshotSignal) -> impl IntoElement {
                 parts.push(format!("Estado térmico Android: {}", status.label()));
             }
             if let Some(pressure) = thermal.android_thermal_pressure {
-                parts.push(format!(
-                    "presión térmica a 10 s: {pressure:.2} (1.00 = severo)"
-                ));
+                let used = (pressure.clamp(0.0, 1.0) * 100.0).round() as i32;
+                let margin = ((1.0 - pressure.clamp(0.0, 1.0)) * 100.0).round() as i32;
+                parts.push(format!("presión térmica {used} % · margen {margin} %"));
             }
             if parts.is_empty() {
                 "Sin lectura térmica del host".to_owned()
@@ -1156,8 +1162,6 @@ fn network_icon_disc(snapshot: SnapshotSignal) -> impl IntoElement {
         .rounded(move || theme().radius)
         .bg(move || tone().opacity(0.16))
         .text_color(tone)
-        .transition_colors()
-        .duration(220.0)
         .child(
             when(
                 move || icon() == IconName::Wifi,
@@ -1239,42 +1243,27 @@ fn network_probe_line(snapshot: SnapshotSignal) -> impl IntoElement {
 }
 
 fn network_checking_row() -> impl IntoElement {
-    let checked = move || {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(ui::status_dot(move || ui::chart_color(2), || true))
-            .child(
-                text("Comprobando salida a internet…")
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
-            )
-    };
-    when(
-        move || !reduce_motion(),
-        || {
+    // Indicador estático: tres segmentos mientras la sonda está activa.
+    // Sin spinner a 60 Hz cuando la sonda espera respuesta.
+    let segment = || view().w(px(6.0)).h(px(4.0)).bg(move || ui::chart_color(2));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .child(
-                    view()
-                        .size(px(14.0))
-                        .rounded(px(7.0))
-                        .border_2()
-                        .border_color(move || theme().border)
-                        .border_t_color(move || ui::chart_color(2))
-                        .animation(KeyframeAnimation::new(Keyframes::Spin).duration(800.0)),
-                )
-                .child(
-                    text("Comprobando salida a internet…")
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-        },
-    )
-    .otherwise(checked)
+                .gap_1()
+                .child(segment())
+                .child(segment())
+                .child(segment()),
+        )
+        .child(
+            text("Comprobando salida a internet…")
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 fn network_card(snapshot: SnapshotSignal, mon: Arc<PanelMonitor>) -> impl IntoElement {
@@ -1313,9 +1302,7 @@ fn network_card(snapshot: SnapshotSignal, mon: Arc<PanelMonitor>) -> impl IntoEl
                                     .text_size(px(22.0))
                                     .text_color(move || {
                                         conn_tone(snapshot.with(|s| s.connectivity))
-                                    })
-                                    .transition_colors()
-                                    .duration(220.0),
+                                    }),
                             )
                             .child(meta_text(move || snapshot.with(|s| network_detail(s)))),
                     ),
@@ -1368,7 +1355,7 @@ fn network_card(snapshot: SnapshotSignal, mon: Arc<PanelMonitor>) -> impl IntoEl
     info_card(
         "Red e internet",
         "Modo de enlace que reporta NSH (Wi-Fi, datos móviles, Ethernet, otra red o sin conexión), conectividad efectiva, latencia de la sonda TCP y flags de red medida / ahorro de datos.",
-        "ambient::network() de NSH (reactivo) se empuja al monitor del engine; la sonda corre en un hilo propio al abrir el panel, al cambiar el enlace y cada 12 s. El botón «Comprobar salida ahora» la dispara a mano.",
+        "ambient::network() de NSH (reactivo) se empuja al monitor del engine; la sonda corre en un hilo propio al abrir el panel, al cambiar el enlace y cada 30 s. El botón «Comprobar salida ahora» la dispara a mano.",
         "La sonda hace un handshake TCP sin DNS ni HTTP: indica ruta a internet, no que un servidor concreto responda. «Sin comprobar» no es lo mismo que sin red; el modo de enlace lo da el sistema y puede no distinguir VPN.",
         card,
         probe_extra,
@@ -1588,57 +1575,6 @@ fn core_row(idx: usize, pct: Memo<f32>) -> impl IntoElement {
         )
 }
 
-fn cpu_legend(history: HistorySignal) -> impl IntoElement {
-    let cores = each(
-        move || {
-            let count = history.with(|h| {
-                h.samples()
-                    .back()
-                    .map_or(0, |sample| sample.per_core_pct.len())
-            });
-            (0..count).collect::<Vec<_>>()
-        },
-        |index: &usize| *index,
-        move |index, _| {
-            let color = ui::chart_color(2 + (index.get() % 4) as u8);
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    view()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bg(move || color),
-                )
-                .child(meta_text(move || format!("c{}", index.get())))
-        },
-    );
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(12.0))
-        .gap_y(px(4.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    view()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bg(move || ui::chart_color(1)),
-                )
-                .child(meta_text("global")),
-        )
-        .child(cores)
-        .child(meta_text("0–100 % · 60 muestras · 1/s"))
-}
-
 fn cpu_history_card(history: HistorySignal, pulse: AnimatedValue) -> impl IntoElement {
     let samples = move || format!("{}/60 muestras", history.with(|h| h.len()));
     let card = ui::glass_card(
@@ -1650,18 +1586,18 @@ fn cpu_history_card(history: HistorySignal, pulse: AnimatedValue) -> impl IntoEl
                 meta_text(samples),
             ))
             .child(ui::history_chart(move || history.get(), pulse, 180.0))
-            .child(cpu_legend(history))
+            .child(meta_text("Global 0–100 % · columnas de 2 px · 1 muestra/s"))
             .child(
-                text("La línea global y una por núcleo; el punto pulsante marca la muestra más reciente. El eje X son 60 s y el eje Y 0–100 %.")
+                text("Cada columna es una muestra de la CPU global del guest; los núcleos se ven en las mini-barras del host y en Núcleos. El eje X son 60 s y el eje Y 0–100 %.")
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
             ),
     );
     info_card(
         "Historial de CPU · 60 s",
-        "Serie temporal de los últimos 60 s: uso global del guest y de cada núcleo, una muestra por segundo, con punto pulsante en la lectura más reciente y área degradada.",
+        "Serie temporal de los últimos 60 s: uso global del guest, una muestra por segundo, dibujada como columnas verticales de 2 px sin área ni suavizado.",
         "El monitor del engine (hilo propio, tick de 500 ms) muestrea /proc/stat del guest con el agente y guarda un anillo de 60 muestras; la gráfica se dibuja en canvas NSH.",
-        "Solo guarda 60 s y se reinicia al reabrir la app; la primera muestra tras conectar puede quedar vacía hasta tener delta. Con reduce_motion el punto no pulsa.",
+        "Solo guarda 60 s y se reinicia al reabrir la app; la primera muestra tras conectar puede quedar vacía hasta tener delta. El detalle por núcleo está en las mini-barras del host y en Núcleos.",
         card,
         ui::no_extra(),
     )
@@ -1989,8 +1925,12 @@ fn event_kind_color(kind: EventKind) -> AdaptiveColor {
 }
 
 fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoElement {
+    let expanded = signal(false);
     let list_view = each(
-        move || events.with(|e| e.recent(10)),
+        move || {
+            let limit = if expanded.get() { 10 } else { 4 };
+            events.with(|e| e.recent(limit))
+        },
         |event: &PanelEvent| (event.at_ms, event.kind.as_str(), event.text.clone()),
         move |event, _| {
             let kind = move || event.with(|e| e.kind);
@@ -2068,6 +2008,23 @@ fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoEleme
                         format!("{} guardados", events.with(|e| e.len()))
                     }))
                     .child(
+                        when(
+                            move || expanded.get(),
+                            move || {
+                                ui::button(ButtonVariant::Ghost, ButtonSize::Sm, "Ver menos")
+                                    .accessibility_label("Ver menos eventos")
+                                    .on_press(move || expanded.set(false))
+                                    .build()
+                            },
+                        )
+                        .otherwise(move || {
+                            ui::button(ButtonVariant::Ghost, ButtonSize::Sm, "Ver más")
+                                .accessibility_label("Ver más eventos")
+                                .on_press(move || expanded.set(true))
+                                .build()
+                        }),
+                    )
+                    .child(
                         view()
                             .flex_none()
                             .text_color(move || theme().muted_foreground)
@@ -2076,16 +2033,16 @@ fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoEleme
                     ),
             )
             .child(empty)
-            .child(list_view)
+            .child(scroll().max_h(px(260.0)).child(list_view))
             .child(
-                text("Transiciones del feed, kills, térmica, enlace y sonda; los últimos 10 del registro (el JSON lleva todos).")
+                text("Transiciones del feed, kills, térmica, enlace y sonda; 4 visibles por defecto y hasta 10 al expandir (el JSON lleva todos).")
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
             ),
     );
     info_card(
         "Eventos recientes",
-        "Registro acotado de cambios de estado del laboratorio: primera muestra y caídas del feed, kills, cambios de nivel térmico, cambios de enlace y resultado de la sonda (con latencia o error). Muestra los 10 más recientes.",
+        "Registro acotado de cambios de estado del laboratorio: primera muestra y caídas del feed, kills, cambios de nivel térmico, cambios de enlace y resultado de la sonda (con latencia o error). Muestra los 4 más recientes y hasta 10 al expandir, con scroll interno.",
         "EventTracker del engine compara cada tick del monitor con el anterior y emite solo transiciones; el registro completo va en el JSON de diagnóstico.",
         "No es un log de sistema ni incluye errores de la app fuera del panel. Los tiempos se muestran relativos a la última lectura del host y se reinicia al reabrir la app.",
         card,
