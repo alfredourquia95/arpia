@@ -937,10 +937,9 @@ fn thermal_zones_line(thermal: &ThermalSnapshot) -> String {
     }
     if let Some(status) = thermal.android_status {
         let mut text = format!("estado Android: {}", status.label());
-        if let Some(headroom) = thermal.android_headroom {
+        if let Some(pressure) = thermal.android_thermal_pressure {
             text.push_str(&format!(
-                " · margen a 10 s {:.0} %",
-                (headroom * 100.0).clamp(0.0, 100.0)
+                " · presión térmica a 10 s: {pressure:.2} (1.00 = severo)"
             ));
         }
         parts.push(text);
@@ -1023,7 +1022,7 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
     );
     info_card(
         "Temperatura del dispositivo",
-        "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55) y el estado térmico de Android. La barra marca dónde cae la lectura y el sparkline guarda 60 s.",
+        "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55), el estado térmico de Android y su presión térmica a 10 s (1.00 = umbral severo). La barra marca dónde cae la lectura y el sparkline guarda 60 s.",
         "El monitor del engine (hilo propio) lee thermal_zone*/temp cada 1 s y, en Android, consulta BatteryManager (JNI) y AThermalManager (NDK API 30+) cuando sysfs no responde; aquí solo se pinta.",
         "Los umbrales son de la interfaz, no una política del fabricante. La temperatura de la batería no es la del SoC. Si ninguna fuente responde, se muestra «No disponible» con el motivo y nunca se inventa una lectura. El guest comparte el kernel del host.",
         card,
@@ -1061,10 +1060,9 @@ fn thermal_empty(snapshot: SnapshotSignal) -> impl IntoElement {
             if let Some(status) = thermal.android_status {
                 parts.push(format!("Estado térmico Android: {}", status.label()));
             }
-            if let Some(headroom) = thermal.android_headroom {
+            if let Some(pressure) = thermal.android_thermal_pressure {
                 parts.push(format!(
-                    "margen a 10 s {:.0} %",
-                    (headroom * 100.0).clamp(0.0, 100.0)
+                    "presión térmica a 10 s: {pressure:.2} (1.00 = severo)"
                 ));
             }
             if parts.is_empty() {

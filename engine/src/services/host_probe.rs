@@ -203,8 +203,10 @@ pub struct ThermalSnapshot {
     pub battery_temp_c: Option<f32>,
     /// Estado térmico del sistema Android (`AThermalManager`), si existe.
     pub android_status: Option<AndroidThermalStatus>,
-    /// Margen térmico 0..1 de Android (headroom a 10 s), si existe.
-    pub android_headroom: Option<f32>,
+    /// Presión térmica de Android (`AThermal_getThermalHeadroom`, 10 s):
+    /// 0.0 lejos del umbral severo, 1.0 = severo, >1.0 más allá. Pese al
+    /// nombre «headroom» de la API, crece con la carga térmica.
+    pub android_thermal_pressure: Option<f32>,
     /// Motivo cuando no hay lecturas (SELinux, sin sensores…).
     pub note: Option<String>,
 }
@@ -711,7 +713,7 @@ fn finish_thermal(mut zones: Vec<ThermalZone>, note: Option<String>) -> ThermalS
         zones,
         battery_temp_c: None,
         android_status: android.status,
-        android_headroom: android.headroom,
+        android_thermal_pressure: android.thermal_pressure,
         note,
     }
 }

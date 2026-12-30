@@ -17,8 +17,10 @@ use crate::services::host_probe::{AndroidThermalStatus, BatteryStatus};
 pub(crate) struct AndroidThermal {
     /// Estado de estrangulamiento térmico (`AThermalManager`).
     pub status: Option<AndroidThermalStatus>,
-    /// Margen térmico a 10 s (`AThermalManager`), 0..=1.
-    pub headroom: Option<f32>,
+    /// Presión térmica a 10 s (`AThermal_getThermalHeadroom`): 0.0 lejos
+    /// del umbral severo, 1.0 = severo, >1.0 más allá. Pese al nombre de la
+    /// API, crece con la carga térmica.
+    pub thermal_pressure: Option<f32>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -117,12 +119,15 @@ mod imp {
                 return AndroidThermal::default();
             }
             let status = AndroidThermalStatus::from_raw((api.status)(manager));
-            let headroom = api.headroom.and_then(|get| {
+            let thermal_pressure = api.headroom.and_then(|get| {
                 let value = get(manager, 10);
                 (value.is_finite() && value >= 0.0).then(|| (value * 1000.0).round() / 1000.0)
             });
             (api.release)(manager);
-            AndroidThermal { status, headroom }
+            AndroidThermal {
+                status,
+                thermal_pressure,
+            }
         }
     }
 

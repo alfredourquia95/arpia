@@ -1086,8 +1086,8 @@ fn render_human(cmd: &str, payload: &Value) -> String {
             }
             if let Some(status) = t["android_status"].as_str() {
                 out.push_str(&format!(
-                    "  android: status={status} headroom={}\n",
-                    t["android_headroom"]
+                    "  android: status={status} presión térmica a 10 s={} (1.0=severo)\n",
+                    t["android_thermal_pressure"]
                         .as_f64()
                         .map(|v| format!("{v:.3}"))
                         .unwrap_or_else(|| "-".into())
@@ -2410,7 +2410,7 @@ fn thermal_snapshot_json(thermal: &ThermalSnapshot) -> Value {
         "reading_zone": thermal.reading_zone(),
         "level": thermal.level().map(|l| l.as_str()),
         "android_status": thermal.android_status.map(|s| s.as_str()),
-        "android_headroom": thermal.android_headroom,
+        "android_thermal_pressure": thermal.android_thermal_pressure,
         "note": thermal.note,
         "zones": thermal
             .zones

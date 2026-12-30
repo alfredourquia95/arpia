@@ -176,7 +176,7 @@ impl PanelDiagnostics {
                     "reading_zone": thermal.reading_zone(),
                     "level": thermal.level().map(|l| l.as_str()),
                     "android_status": thermal.android_status.map(|s| s.as_str()),
-                    "android_headroom": thermal.android_headroom,
+                    "android_thermal_pressure": thermal.android_thermal_pressure,
                     "note": thermal.note,
                     "zones": thermal
                         .zones
