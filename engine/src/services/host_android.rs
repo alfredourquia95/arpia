@@ -135,9 +135,19 @@ mod imp {
         // SAFETY: NSH inicializó ndk-context con el JavaVM del proceso antes
         // de correr el código de la app (`nsh-platform-android` context.rs).
         let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
-        vm.attach_current_thread(|env| read_battery(env, ctx.context()))
-            .ok()
-            .flatten()
+        vm.attach_current_thread(|env| -> jni::errors::Result<Option<BatteryStatus>> {
+            match read_battery(env, ctx.context()) {
+                Ok(battery) => Ok(battery),
+                Err(_) => {
+                    // Un error JNI puede dejar una excepción Java pendiente; se
+                    // limpia para que el hilo quede sano en la próxima muestra.
+                    env.exception_clear();
+                    Ok(None)
+                }
+            }
+        })
+        .ok()
+        .flatten()
     }
 
     fn read_battery(
