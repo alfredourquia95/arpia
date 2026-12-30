@@ -16,7 +16,7 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   `/sys/class/thermal` y `/sys/class/power_supply` en el dominio de la app
   (EACCES). El respaldo sysfs del plan no corre en el dominio app.
 - Implementado: `engine/src/services/host_android.rs` (solo Android):
-  `AThermalManager` vía `dlopen(libandroid.so)` (estado + headroom) y
+  `AThermalManager` vía `dlopen(libandroid.so)` (estado + presión térmica) y
   `BatteryManager` vía JNI con `ndk-context` (temperatura en décimas de °C,
   nivel y voltaje). `host_probe.rs` mantiene sysfs como fuente principal y usa
   esos datos como respaldo (`ThermalSnapshot::reading_c/level`); la UI térmica
@@ -24,12 +24,16 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
   oráculo (JSON + `--save`).
 - Medido: `arpia-inspect host-thermal` en host → 0 zonas, sin batería, nota de
   permiso denegado (`metrics/proceso-20261230.jsonl`); el engine compila para
-  `aarch64-linux-android` con la ruta JNI/AThermal. **Falta la medición real en
-  tablet**: instalar el APK preview del push y mirar la tarjeta Térmico (y, si
-  se puede, `arpia-inspect host-thermal` en Android). Si JNI/AThermal no
-  responden, el siguiente paso es medir el bloqueo y reportarlo.
-- Siguiente paso concreto: push a la rama → artifact `arpia-apk-arm64-v8a` →
-  socio prueba en tablet; si pasa, abrir PR actualizando `MAPA.md` y el ledger.
+  `aarch64-linux-android` con la ruta JNI/AThermal.
+- **Medido en tablet (build 87, run `52666691288`)**: el respaldo Android
+  funciona — `BatteryManager` devolvió batería 78 % / Discharging / 33.0 °C /
+  4.066 V y `AThermalManager` estado `nominal`, presión térmica 0.000 (el NDK
+  define 1.0 = severo, 0.0 = lejos; la etiqueta «margen 0 %» del primer build
+  estaba invertida y se corrigió a «presión térmica a 10 s», campo
+  `android_thermal_pressure`). Sysfs sigue denegado por SELinux (0 zonas).
+- Siguiente paso concreto: nuevo push a la rama (etiqueta corregida) → artifact
+  `arpia-apk-arm64-v8a` → confirmar en tablet la línea «presión térmica»; si
+  pasa, abrir PR actualizando `MAPA.md` y el ledger.
 
 ## Estado actual (2026-12-28): **fase laboratorio — APK de preview por push**
 
