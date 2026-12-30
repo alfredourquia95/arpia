@@ -8,32 +8,32 @@ Regla del proyecto: **sin tests, solo checks** (`cargo fmt --check`, `clippy`,
 
 ---
 
-## En progreso (2026-12-30): temperatura del dispositivo (rama `feat/panel-recursos`)
+## En progreso (2026-12-30): HUD instrumental plano (rama `feat/panel-recursos`)
 
-- Plan del socio revisado contra el repo: `nsh-hwinfo 0.11.1` no existe (real
-  `0.1.1`, envuelve `hwif`, sin `SensorsInfo`/`thermal_zones`), `"application":
-  true` no existe en `Capabilities` de NSH y SELinux bloquea
-  `/sys/class/thermal` y `/sys/class/power_supply` en el dominio de la app
-  (EACCES). El respaldo sysfs del plan no corre en el dominio app.
-- Implementado: `engine/src/services/host_android.rs` (solo Android):
-  `AThermalManager` vía `dlopen(libandroid.so)` (estado + presión térmica) y
-  `BatteryManager` vía JNI con `ndk-context` (temperatura en décimas de °C,
-  nivel y voltaje). `host_probe.rs` mantiene sysfs como fuente principal y usa
-  esos datos como respaldo (`ThermalSnapshot::reading_c/level`); la UI térmica
-  muestra lectura, fuente y estado Android; `arpia-inspect host-thermal` es el
-  oráculo (JSON + `--save`).
-- Medido: `arpia-inspect host-thermal` en host → 0 zonas, sin batería, nota de
-  permiso denegado (`metrics/proceso-20261230.jsonl`); el engine compila para
-  `aarch64-linux-android` con la ruta JNI/AThermal.
-- **Medido en tablet (build 87, run `52666691288`)**: el respaldo Android
-  funciona — `BatteryManager` devolvió batería 78 % / Discharging / 33.0 °C /
-  4.066 V y `AThermalManager` estado `nominal`, presión térmica 0.000 (el NDK
-  define 1.0 = severo, 0.0 = lejos; la etiqueta «margen 0 %» del primer build
-  estaba invertida y se corrigió a «presión térmica a 10 s», campo
-  `android_thermal_pressure`). Sysfs sigue denegado por SELinux (0 zonas).
-- Siguiente paso concreto: nuevo push a la rama (etiqueta corregida) → artifact
-  `arpia-apk-arm64-v8a` → confirmar en tablet la línea «presión térmica»; si
-  pasa, abrir PR actualizando `MAPA.md` y el ledger.
+- Propuesta del socio analizada: no hay blur/sombras apiladas; el coste
+  continuo real son el pulso del canvas, los medidores con gradiente y la
+  sonda cada 12 s. Objetivo HUD: superficies opacas, borde 1 px + highlight,
+  acento cian `#35E0C2`, números monoespaciados, sin animaciones infinitas y
+  semántica correcta de presión térmica (0.0 = lejos del crítico).
+- **Paso 0 (autorizado) implementado:** telemetría en el JSON de diagnóstico
+  sin rediseño de UI: `app.reduce_motion`, ventana de 30 muestras a 1 Hz
+  (`measurement`: fps, dropped, memoria y CPU del proceso + resumen), anillos
+  `monitor.probe_times_ms` (8) y `monitor.host_sample_times_ms` (16), y
+  `arpia-inspect panel-bench` como oráculo host (muestreo, pausa y reactivación).
+- Medido en host: `arpia-inspect panel-bench --json` (90 s activos + 5 s pausa
+  + 4 s reanudación) → 89/90 muestras host (mín 1003 ms), pausa 0 muestras,
+  reactivación 192 ms, sondas mín 12.15 s / media 13.45 s (20 completadas);
+  fila en `metrics/proceso-20261230.jsonl`. El reloj de pared del host
+  virtualizado salta; la cadencia host se valida por muestras/ventana.
+- Siguiente paso: instalar el preview de control (artifact
+  `arpia-apk-arm64-v8a` del push de la rama) y pasar JSON de escenarios A–F
+  (reposo, historial CPU, Terminal, background, 90 s visibles, soak 10 min) y
+  capturas; con esa línea base seguir Pasos 1–5 (tokens HUD, primitivas
+  planas, layout, sonda 12→30 s y pausa por lifecycle, A/B final). No tocar
+  `nsh-hwinfo` ni `nsh.json`.
+- Térmica Android ya integrada y medida en tablet (build 87): BatteryManager
+  + AThermalManager dan 33.0 °C / estado nominal / presión 0.0 con sysfs
+  bloqueado; la etiqueta se corrigió a presión térmica.
 
 ## Estado actual (2026-12-28): **fase laboratorio — APK de preview por push**
 
