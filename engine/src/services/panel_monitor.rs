@@ -19,6 +19,7 @@ use crate::services::net_probe::{
     Connectivity, NetProbe, NetworkFacts, ProbeResult, ProbeState, connectivity,
 };
 use crate::services::panel_events::{EventLog, EventTracker};
+use crate::services::panel_report::{PanelMeasurement, PerfSample};
 use crate::services::proc_feed::ProcFeed;
 use crate::services::resource_history::{
     Health, HealthInput, ResourceHistory, assess_health, make_sample,
@@ -30,10 +31,37 @@ const TICK: Duration = Duration::from_millis(500);
 const HISTORY_STEP: Duration = Duration::from_millis(1_000);
 /// Refresco automático de la sonda de internet.
 const PROBE_REFRESH_MS: u64 = 12_000;
+/// Últimas sondas terminadas que se conservan para medir cadencia y pausa.
+const PROBE_TRACE_CAP: usize = 8;
+/// Últimas muestras host que se conservan (16 s visibles; deja ver un
+/// hueco de pausa al volver).
+const HOST_TRACE_CAP: usize = 16;
 /// Antigüedad máxima de la muestra del feed usada como fallback de CPU
 /// del host (el agente muestrea cada 500 ms; 2.5 s tolera un par de
 /// intervalos perdidos sin enseñar una lectura rancia).
 const HOST_CPU_FRESH_MS: u64 = 2_500;
+
+/// Marcas de tiempo recientes del monitor para diagnosticar cadencia,
+/// pausa y reactivación sin depender de `adb`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MonitorTrace {
+    /// Epoch ms de las últimas sondas de red terminadas (hasta 8).
+    pub probe_times_ms: Vec<u64>,
+    /// Epoch ms de las últimas muestras host (hasta 16).
+    pub host_sample_times_ms: Vec<u64>,
+}
+
+impl MonitorTrace {
+    fn push_bounded(times: &mut Vec<u64>, cap: usize, at_ms: u64) {
+        if at_ms == 0 || times.last() == Some(&at_ms) {
+            return;
+        }
+        if times.len() == cap {
+            times.remove(0);
+        }
+        times.push(at_ms);
+    }
+}
 
 /// Resumen del feed que viaja en el snapshot del panel.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -76,11 +104,14 @@ pub struct PanelSnapshot {
     pub feed: PanelFeedInfo,
     /// Veredicto de salud del panel (estable/atención/alerta).
     pub health: Health,
+    /// Marcas de tiempo recientes de sonda y muestreo host.
+    pub trace: MonitorTrace,
 }
 
 struct Shared {
     version: AtomicU64,
     snapshot: Mutex<Arc<PanelSnapshot>>,
+    measurement: Mutex<PanelMeasurement>,
 }
 
 /// Handle clonable del monitor (hilo propio, vive lo que viva la app).
@@ -99,6 +130,7 @@ impl PanelMonitor {
         let shared = Arc::new(Shared {
             version: AtomicU64::new(1),
             snapshot: Mutex::new(Arc::new(PanelSnapshot::default())),
+            measurement: Mutex::new(PanelMeasurement::new()),
         });
         let network = Arc::new(Mutex::new(NetworkFacts::default()));
         let active = Arc::new(AtomicBool::new(false));
@@ -158,6 +190,30 @@ impl PanelMonitor {
         self.probe.request();
     }
 
+    /// Registra una muestra de rendimiento (la UI lee `perf_stats()` una
+    /// vez por segundo mientras el panel está visible). La CPU del proceso
+    /// se mide aquí, entre muestras consecutivas.
+    pub fn record_perf(
+        &self,
+        fps: Option<f32>,
+        dropped_pct: Option<f32>,
+        memory_bytes: Option<u64>,
+    ) {
+        if let Ok(mut measurement) = self.shared.measurement.lock() {
+            measurement.record(fps, dropped_pct, memory_bytes);
+        }
+    }
+
+    /// Copia de la ventana de rendimiento para el diagnóstico JSON.
+    #[must_use]
+    pub fn telemetry(&self) -> Vec<PerfSample> {
+        self.shared
+            .measurement
+            .lock()
+            .map(|m| m.samples().to_vec())
+            .unwrap_or_default()
+    }
+
     /// Versión monotónica del snapshot.
     #[must_use]
     pub fn version(&self) -> u64 {
@@ -188,6 +244,7 @@ fn same_content(next: &PanelSnapshot, current: &PanelSnapshot) -> bool {
         && Arc::ptr_eq(&next.events, &current.events)
         && next.feed == current.feed
         && next.health == current.health
+        && next.trace == current.trace
 }
 
 fn monitor_loop(
@@ -213,6 +270,11 @@ fn monitor_loop(
     let mut network_seen = false;
     let mut last_probe_request: Option<Instant> = None;
     let mut reprobe_after_check = false;
+    let mut trace = MonitorTrace {
+        probe_times_ms: Vec::with_capacity(PROBE_TRACE_CAP),
+        host_sample_times_ms: Vec::with_capacity(HOST_TRACE_CAP),
+    };
+    let mut last_probe_checked_ms = 0u64;
 
     loop {
         if !active.load(Ordering::Relaxed) {
@@ -223,6 +285,14 @@ fn monitor_loop(
         let feed_info = feed.summary();
         let network = network_slot.lock().map(|n| *n).unwrap_or_default();
         let probe_result = probe.result();
+        if probe_result.checked_at_ms != 0 && probe_result.checked_at_ms != last_probe_checked_ms {
+            last_probe_checked_ms = probe_result.checked_at_ms;
+            MonitorTrace::push_bounded(
+                &mut trace.probe_times_ms,
+                PROBE_TRACE_CAP,
+                probe_result.checked_at_ms,
+            );
+        }
 
         if let Some(event) = tracker.observe_feed(
             now_ms,
@@ -289,6 +359,11 @@ fn monitor_loop(
 
         if last_history.elapsed() >= HISTORY_STEP {
             let mut fresh = sample_host(&device, now_ms);
+            MonitorTrace::push_bounded(
+                &mut trace.host_sample_times_ms,
+                HOST_TRACE_CAP,
+                fresh.sampled_at_ms,
+            );
             let guest_stats = if feed_info.loaded
                 && !feed_info.feed_error
                 && feed_info.last_sample_ms > 0
@@ -346,6 +421,7 @@ fn monitor_loop(
                 rootfs_id: feed_info.rootfs_id,
             },
             health,
+            trace: trace.clone(),
         };
         if !same_content(&next, &current) {
             let next = Arc::new(next);

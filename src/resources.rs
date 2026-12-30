@@ -20,6 +20,7 @@
 //! `engine`/`core`/`agent`. Aquí solo se pinta NSH y se empujan al monitor
 //! los hechos de red que solo NSH conoce (`ambient::network()`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use arpia_engine::services::host_probe::{
 use arpia_engine::services::net_probe::{Connectivity, LinkKind, NetworkFacts};
 use arpia_engine::services::panel_events::{EventKind, EventLog, PanelEvent};
 use arpia_engine::services::panel_monitor::{PanelMonitor, PanelSnapshot};
-use arpia_engine::services::panel_report::PanelDiagnostics;
+use arpia_engine::services::panel_report::{PanelDiagnostics, PerfSample};
 use arpia_engine::services::resource_history::{HealthLevel, ResourceHistory};
 use nsh_base::theme;
 use nsh_core::element::description::VERSION as NSH_VERSION;
@@ -97,12 +98,24 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
     // historial y los eventos ya avanzan por segundo, y así se reduce a la
     // mitad el trabajo reactivo (re-render y texto) del panel.
     let mon_poll = Arc::clone(&mon);
+    let mon_perf = Arc::clone(&mon);
+    let last_host_sample = Arc::new(AtomicU64::new(0));
     set_interval(Duration::from_millis(1000), move || {
         let version = mon_poll.version();
         if version == snap_version.get_untracked() {
             return;
         }
         let next = mon_poll.snapshot();
+        let host_at = next.host.sampled_at_ms;
+        if host_at != 0 && host_at != last_host_sample.load(Ordering::Relaxed) {
+            last_host_sample.store(host_at, Ordering::Relaxed);
+            let perf = perf_stats();
+            mon_perf.record_perf(
+                perf.map(|s| s.fps),
+                perf.map(|s| s.dropped.0 * 100.0),
+                perf.and_then(|s| s.memory),
+            );
+        }
         if !Arc::ptr_eq(&next.history, &history.get_untracked()) {
             history.set(Arc::clone(&next.history));
         }
@@ -159,7 +172,7 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
                         .child(host_cpu_card(host_cpu, snapshot))
                         .child(cpu_history_card(history, pulse))
                         .child(processes::processes_block(state))
-                        .child(bottom_grid(state, snapshot, events)),
+                        .child(bottom_grid(state, snapshot, events, Arc::clone(&mon))),
                 ),
             ),
         )
@@ -1658,6 +1671,7 @@ fn bottom_grid(
     state: FeedState,
     snapshot: SnapshotSignal,
     events: EventsSignal,
+    mon: Arc<PanelMonitor>,
 ) -> impl IntoElement {
     let cols = move || -> u16 {
         if horizontal_size_class() == SizeClass::Compact || window().width.0 < 900.0 {
@@ -1678,7 +1692,7 @@ fn bottom_grid(
                 .grid_cols(cols)
                 .gap_3()
                 .child(events_card(snapshot, events))
-                .child(diagnostics_card(state, snapshot)),
+                .child(diagnostics_card(state, snapshot, mon)),
         )
 }
 
@@ -2079,7 +2093,11 @@ fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoEleme
     )
 }
 
-fn build_diagnostics(snapshot: &PanelSnapshot, state: FeedState) -> PanelDiagnostics {
+fn build_diagnostics(
+    snapshot: &PanelSnapshot,
+    state: FeedState,
+    measurement: Vec<PerfSample>,
+) -> PanelDiagnostics {
     let app = app_info();
     let locale = locale_settings();
     let perf = perf_stats();
@@ -2117,6 +2135,10 @@ fn build_diagnostics(snapshot: &PanelSnapshot, state: FeedState) -> PanelDiagnos
         refresh_hz: perf.and_then(|s| s.refresh_rate),
         dropped_pct: perf.map(|s| s.dropped.0 * 100.0),
         interface_memory_bytes: perf.and_then(|s| s.memory),
+        reduce_motion: reduce_motion(),
+        measurement,
+        probe_times_ms: snapshot.trace.probe_times_ms.clone(),
+        host_sample_times_ms: snapshot.trace.host_sample_times_ms.clone(),
         network: snapshot.network,
         connectivity: snapshot.connectivity,
         probe: snapshot.probe.clone(),
@@ -2141,10 +2163,15 @@ fn build_diagnostics(snapshot: &PanelSnapshot, state: FeedState) -> PanelDiagnos
     }
 }
 
-fn diagnostics_card(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement {
+fn diagnostics_card(
+    state: FeedState,
+    snapshot: SnapshotSignal,
+    mon: Arc<PanelMonitor>,
+) -> impl IntoElement {
     let copied = signal(false);
     let on_copy = move || {
-        let diag = snapshot.with(|s| build_diagnostics(s.as_ref(), state));
+        let perf_samples = mon.telemetry();
+        let diag = snapshot.with(|s| build_diagnostics(s.as_ref(), state, perf_samples.clone()));
         drop(set_clipboard_text(diag.to_json()));
         copied.set(true);
     };
@@ -2170,7 +2197,7 @@ fn diagnostics_card(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElem
         );
     let title = ui::info_popover(
         "Diagnóstico JSON",
-        "Instantánea serializable del laboratorio: app y NSH, plataforma, ventana, pantalla, red/sonda, host (térmica, batería, dispositivo, uptime), guest (memoria, stats, procesos, agente, rootfs) y eventos.",
+        "Instantánea serializable del laboratorio: app y NSH, plataforma, ventana, pantalla, red/sonda, host (térmica, batería, dispositivo, uptime), guest (memoria, stats, procesos, agente, rootfs), ventana de rendimiento de 30 s, marcas del monitor y eventos.",
         "Se arma en el momento de pulsar con el último snapshot del monitor y las señales del feed; lo serializa panel_report.rs del engine y se copia con ambient::set_clipboard_text.",
         "El JSON contiene datos del dispositivo (modelo, kernel, idioma) que no salen del equipo salvo que lo pegues tú. La copia depende del portapapeles del sistema.",
         title,
@@ -2182,7 +2209,7 @@ fn diagnostics_card(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElem
             .gap_3()
             .child(title)
             .child(
-                text("JSON con app y NSH, plataforma, ventana, red y sonda, host/térmica/batería, guest y eventos. Se copia al portapapeles para pegarlo en un informe.")
+                text("JSON con app y NSH, plataforma, ventana, red y sonda, host/térmica/batería, guest, rendimiento de 30 s y cadencia del monitor. Se copia al portapapeles para pegarlo en un informe.")
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
             )
