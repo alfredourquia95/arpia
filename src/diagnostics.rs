@@ -8,7 +8,8 @@
 //! on the engine thread) that calls the blocking `run_checks` — worst
 //! case ~75 s of protocol timeouts, typically <1 s — and publishes the
 //! results into a shared state; an engine-thread
-//! drainer (`set_interval`) projects them into the panel's signals. A
+//! drainer (`set_interval`, 500 ms, solo con la sección visible y la app
+//! activa) projects them into the panel's signals. A
 //! run in flight is never cancelled and never duplicated: it finishes
 //! on its own, and the `running` gate (plus the disabled button) drops
 //! a second press.
@@ -24,6 +25,7 @@ use std::time::Duration;
 use arpia_engine::services::diagnostics::{CheckResult, CheckState, Diagnostics};
 use arpia_engine::services::env::{EnvService, StoreStatus, work_dir};
 use nsh_base::theme;
+use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 use crate::ui::{self, BadgeTone, ButtonSize, ButtonVariant, IconName};
@@ -105,25 +107,38 @@ fn spawn_run() {
 /// La pantalla de diagnóstico: cabecera (botón + estado del store) y
 /// los resultados en scroll (el detail puede ser largo — rutas,
 /// latencias, stdout).
-pub fn diagnostics_panel() -> impl IntoElement {
+pub fn diagnostics_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
     let shared = shared();
     let work = work_dir();
     let run = signal(DiagRun::Idle);
     let store = signal(EnvService::new(work.clone()).store_status());
     let version = signal(0_u64);
 
-    // Engine-thread drainer: 250 ms. El estado del store se re-lee
-    // cada tick (lecturas FS puras y baratas que el servicio documenta
-    // para polling de UI; la señal deduplica) y los resultados se
-    // proyectan cuando cambia la versión de un run terminado.
-    set_interval(Duration::from_millis(250), move || {
-        store.set(EnvService::new(work.clone()).store_status());
-        let state = lock_state(&shared.state);
-        if state.version == version.get_untracked() {
+    // Engine-thread drainer: 500 ms, creado dentro de un effect solo cuando
+    // la sección está visible y la app activa; oculta/inactiva no despierta
+    // timers. El estado del store se re-lee cada tick (lecturas FS puras y
+    // baratas que el servicio documenta para polling de UI; la señal solo se
+    // escribe si cambió) y los resultados se proyectan cuando cambia la
+    // versión de un run terminado.
+    effect(move || {
+        if !(active() && lifecycle() == Lifecycle::Active) {
             return;
         }
-        run.set(state.run.clone());
-        version.set(state.version);
+        let shared_tick = Arc::clone(&shared);
+        let work_tick = work.clone();
+        let handle = set_interval(Duration::from_millis(500), move || {
+            let next_store = EnvService::new(work_tick.clone()).store_status();
+            if store.get_untracked() != next_store {
+                store.set(next_store);
+            }
+            let state = lock_state(&shared_tick.state);
+            if state.version == version.get_untracked() {
+                return;
+            }
+            run.set(state.run.clone());
+            version.set(state.version);
+        });
+        cleanup(move || handle.cancel());
     });
 
     view()

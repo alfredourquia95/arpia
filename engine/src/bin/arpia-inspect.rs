@@ -95,9 +95,9 @@ commands:
   host-sysinfo     sonda sysinfo (requiere build con --features lab-sysinfo;
                    solo laboratorio): tiempos, RSS y superficies CPU/mem/
                    components/red/discos/procesos para decidir qué vale la pena
-  panel-bench      monitor del panel en host: cadencia de muestreo host,
-                   sondas de red, pausa y reactivación inmediata (--secs N,
-                   default 90)
+  panel-bench      monitor del panel en host: cadencia de muestreo host
+                   (1 s), refresco de sensores lentos (~5 s), sondas de red,
+                   pausa y reactivación inmediata (--secs N, default 90)
   cpu-burn         regression P1.4.6: the agent must report real CPU% for
                    a user-mode burner (`yes`); before the procfs fix it
                    read stime+cutime and the burner showed ~0 %
@@ -1238,10 +1238,13 @@ fn render_human(cmd: &str, payload: &Value) -> String {
         }
         "panel-bench" => {
             out.push_str(&format!(
-                "PANEL-BENCH host ({}s): host={} avg={:?} ms · probes={} avg={:?} ms · versiones={}\n",
+                "PANEL-BENCH host ({}s): host={} avg={:?} ms (coste {:.2} ms) · sensores={} avg={:?} ms · probes={} avg={:?} ms · versiones={}\n",
                 payload["secs"],
                 payload["active"]["host_samples"],
                 payload["active"]["host_intervals"]["avg_ms"].as_u64(),
+                payload["active"]["host_sample_ms"]["avg"].as_f64().unwrap_or(0.0),
+                payload["active"]["sensor_refreshes"],
+                payload["active"]["sensor_intervals"]["avg_ms"].as_u64(),
                 payload["active"]["probe_completions"],
                 payload["active"]["probe_intervals"]["avg_ms"].as_u64(),
                 payload["active"]["snapshot_versions"],
@@ -3492,22 +3495,26 @@ fn payload_queue_lab(work: &Path, secs: u64) -> Result<Value, String> {
     }))
 }
 
-/// Estado del observador de `panel-bench`: muestras host y sondas vistas
-/// en el `PanelMonitor` real (mismo monitor que usa la UI).
+/// Estado del observador de `panel-bench`: muestras host, refrescos de
+/// sensores y sondas vistas en el `PanelMonitor` real (mismo monitor que
+/// usa la UI).
 #[derive(Default)]
 struct PanelProbeState {
     last_version: u64,
     snapshots: u64,
     last_host: u64,
     last_probe: u64,
+    last_sensor: u64,
     /// Epoch ms de pared observados (traza informativa; en un sandbox
     /// virtualizado el reloj puede saltar).
     host_times_ms: Vec<u64>,
     probe_times_ms: Vec<u64>,
+    sensor_times_ms: Vec<u64>,
     /// Instante monotónico en que se observó cada muestra nueva. La
     /// cadencia, pausa y reanudación se miden con estos deltas.
     host_observed_at: Vec<Instant>,
     probe_observed_at: Vec<Instant>,
+    sensor_observed_at: Vec<Instant>,
 }
 
 impl PanelProbeState {
@@ -3529,6 +3536,14 @@ impl PanelProbeState {
                     self.last_probe = snap.probe.checked_at_ms;
                     self.probe_times_ms.push(self.last_probe);
                     self.probe_observed_at.push(observed_at);
+                }
+                if let Some(&latest) = snap.trace.sensor_sample_times_ms.last()
+                    && latest != 0
+                    && latest != self.last_sensor
+                {
+                    self.last_sensor = latest;
+                    self.sensor_times_ms.push(latest);
+                    self.sensor_observed_at.push(observed_at);
                 }
             }
             if Instant::now() >= deadline {
@@ -3567,8 +3582,9 @@ fn panel_interval_stats(intervals: &[u64]) -> (Value, Option<u64>) {
 }
 
 /// `panel-bench`: mide el `PanelMonitor` real en el host — cadencia del
-/// muestreo host (1 s), cadencia de las sondas de red, pausa con el panel
-/// oculto (cero muestras) y reactivación inmediata. No necesita adb ni UI.
+/// muestreo host (TICK 1 s), refresco de sensores lentos (~5 s), cadencia
+/// de las sondas de red, pausa con el panel oculto (cero muestras) y
+/// reactivación inmediata. No necesita adb ni UI.
 fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
     let secs = secs.max(5);
     let feed = ProcFeed::start(work);
@@ -3585,15 +3601,21 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
     };
     mon.set_active(true);
     obs.observe(&mon, Duration::from_secs(secs));
+    let timings_active = mon.host_timings();
     let active_host_n = obs.host_observed_at.len();
     let active_probe_n = obs.probe_observed_at.len();
+    let active_sensor_n = obs.sensor_observed_at.len();
     let active_host_intervals = panel_observed_intervals_ms(&obs.host_observed_at[..active_host_n]);
     let active_probe_intervals =
         panel_observed_intervals_ms(&obs.probe_observed_at[..active_probe_n]);
+    let active_sensor_intervals =
+        panel_observed_intervals_ms(&obs.sensor_observed_at[..active_sensor_n]);
 
-    // Deja que termine un tick en vuelo antes de contar la pausa.
+    // Deja que termine un tick en vuelo antes de contar la pausa; el
+    // despertar de pausa ya es por condvar (inmediato), así que basta un
+    // margen corto.
     mon.set_active(false);
-    std::thread::sleep(Duration::from_millis(600));
+    std::thread::sleep(Duration::from_millis(200));
     let pause_host_base = obs.host_observed_at.len();
     let pause_probe_base = obs.probe_observed_at.len();
     let pause_started = Instant::now();
@@ -3623,6 +3645,7 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
     let snap = mon.snapshot();
     let (host_stats, _) = panel_interval_stats(&active_host_intervals);
     let (probe_stats, probe_avg) = panel_interval_stats(&active_probe_intervals);
+    let (sensor_stats, sensor_avg) = panel_interval_stats(&active_sensor_intervals);
     // La cadencia se mide con `Instant` al observar cada muestra nueva:
     // los epoch ms del snapshot pueden saltar con el reloj de pared en un
     // host virtualizado.
@@ -3630,22 +3653,39 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
     let host_ok = active_host_n >= 2
         && active_host_n >= (secs as usize * 8 / 10)
         && host_min_interval.is_some_and(|ms| ms >= 800);
+    let sensor_intervals_ok = active_sensor_intervals
+        .iter()
+        .all(|ms| (4_000..=7_000).contains(ms));
+    let sensor_ok = sensor_intervals_ok
+        && (secs < 10 || (active_sensor_n >= 2 && active_sensor_intervals.len() >= 2));
     let paused_ok = paused_host == 0;
     let resume_ok = resumed_host >= 1 && first_resume_delay_ms.is_some_and(|ms| ms <= 2000);
-    let ok = host_ok && paused_ok && resume_ok;
+    let ok = host_ok && paused_ok && resume_ok && sensor_ok;
     let probe_part = probe_avg.map_or_else(
         || "sondas: sin datos".to_owned(),
         |ms| format!("sondas ~{ms} ms (n={active_probe_n})"),
     );
+    let sensor_part = sensor_avg.map_or_else(
+        || format!("sensores: n={active_sensor_n}"),
+        |ms| format!("sensores ~{ms} ms (n={active_sensor_n})"),
+    );
+    let host_cost_avg_ms = timings_active.host_sample_avg_ms;
+    let round_ms = |value: f32| -> f64 {
+        if value.is_finite() {
+            (f64::from(value) * 100.0).round() / 100.0
+        } else {
+            0.0
+        }
+    };
     let verdict = if ok {
         format!(
-            "OK: muestreo host {active_host_n}/{secs} s (intervalo mín {} ms); pausa 0 muestras; reactivación {} ms; {probe_part}",
+            "OK: muestreo host {active_host_n}/{secs} s (intervalo mín {} ms, coste medio {host_cost_avg_ms:.2} ms); {sensor_part}; pausa 0 muestras; reactivación {} ms; {probe_part}",
             host_min_interval.unwrap_or(0),
             first_resume_delay_ms.unwrap_or(0),
         )
     } else {
         format!(
-            "FALLO: host={active_host_n}/{secs} s min_interval={host_min_interval:?} ms; pausa={paused_host} muestras; reactivación={first_resume_delay_ms:?} ms; {probe_part}"
+            "FALLO: host={active_host_n}/{secs} s min_interval={host_min_interval:?} ms coste_medio={host_cost_avg_ms:.2} ms; {sensor_part}; pausa={paused_host} muestras; reactivación={first_resume_delay_ms:?} ms; {probe_part}"
         )
     };
     Ok(json!({
@@ -3659,6 +3699,17 @@ fn payload_panel_bench(work: &Path, secs: u64) -> Result<Value, String> {
             "probe_completions": active_probe_n,
             "probe_intervals": probe_stats,
             "probe_times_ms": obs.probe_times_ms[..active_probe_n],
+            "sensor_refreshes": active_sensor_n,
+            "sensor_intervals": sensor_stats,
+            "host_sample_ms": {
+                "last": round_ms(timings_active.host_sample_last_ms),
+                "avg": round_ms(timings_active.host_sample_avg_ms),
+                "max": round_ms(timings_active.host_sample_max_ms),
+            },
+            "sensor_refresh": {
+                "count": timings_active.sensor_refreshes,
+                "last_ms": round_ms(timings_active.sensor_refresh_last_ms),
+            },
             "snapshot_versions": obs.snapshots,
         },
         "pause": {

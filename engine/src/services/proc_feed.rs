@@ -7,8 +7,8 @@
 //! 1. Builds the connection config from the store manifest (same
 //!    prerequisites as [`Diagnostics`](super::diagnostics)): embedded
 //!    asset, prepared rootfs, installed binary, readable manifest.
-//! 2. Connects, subscribes (`proc/watch`, 500 ms, cpu + mem) and drains
-//!    the event channel: `proc/snapshot` replaces the table,
+//! 2. Connects, subscribes (`proc/watch`, 1 s activo / 10 s oculto, cpu +
+//!    mem) and drains the event channel: `proc/snapshot` replaces the table,
 //!    `proc/delta` applies upserts/removals in place.
 //! 3. On [`AgentEvent::Died`] (or any connection failure) it reconnects
 //!    with exponential backoff (1 s doubling to a 30 s cap, reset after
@@ -17,8 +17,8 @@
 //!    boot-run prepare fixes it on its own.
 //!
 //! The table lives behind a [`Mutex`] with a monotonic `version`; the UI
-//! drainer (500 ms, engine thread) compares versions and only clones on
-//! change — the same producer/drainer shape the panel already uses.
+//! drainer compares versions and only clones on change — the same
+//! producer/drainer shape the panel already uses.
 //! Nothing here blocks the engine thread: `start` spawns the thread and
 //! returns immediately.
 //!
@@ -35,6 +35,7 @@
 //! Solo las filas [`RowKind::Guest`] son closable ([`ProcessRow::closable`]).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,14 +49,21 @@ use crate::infra::container::UprootExecPort;
 use crate::infra::pipe::DaemonSpawn;
 use crate::infra::store_layout;
 
-/// Delta cadence asked of the daemon (it clamps to its 300 ms floor).
-/// The UI drainer polls at 500 ms, so this keeps the table fresh without
-/// overrunning the drainer.
-const WATCH_INTERVAL_MS: u64 = 500;
+/// Delta cadence asked of the daemon while the panel is visible (the
+/// daemon clamps to its 300 ms floor).
+pub const WATCH_ACTIVE_MS: u64 = 1_000;
 
-/// How long the drain loop blocks on the event channel before checking
-/// the connection state again.
+/// Delta cadence while the panel is hidden: fewer guest deltas and drain
+/// wakeups while Recursos is not on screen.
+pub const WATCH_IDLE_MS: u64 = 10_000;
+
+/// How long the drain loop blocks on the event channel with the watch
+/// active (`applied_ms <= 1 s`) before checking the connection/commands.
 const DRAIN_POLL: Duration = Duration::from_millis(250);
+
+/// Blocking ceiling on the event channel while the watch is in the idle
+/// cadence (no need to poll as often when deltas arrive every 10 s).
+const DRAIN_POLL_IDLE: Duration = Duration::from_millis(500);
 
 /// Backoff schedule for reconnect attempts after a death or a failed
 /// handshake: 1 s doubling to a 30 s cap; a successful handshake resets
@@ -260,6 +268,12 @@ pub struct ProcessSummary {
     pub agent_version: String,
     /// Rootfs del daemon.
     pub rootfs_id: String,
+    /// Total de filas de la tabla (saturado a u32).
+    pub process_count: u32,
+    /// Procesos vivos (sin zombies).
+    pub active_processes: u32,
+    /// RSS sumado de los procesos vivos en KiB.
+    pub active_ram_kb: u64,
 }
 
 /// A running persistent feed. Clone the [`Arc`] returned by
@@ -268,6 +282,7 @@ pub struct ProcessSummary {
 pub struct ProcFeed {
     table: Arc<Mutex<ProcessTable>>,
     cmd_tx: Sender<FeedCmd>,
+    watch_ms: Arc<AtomicU64>,
 }
 
 /// Commands from the UI thread into the feed loop (the only thread that
@@ -277,6 +292,9 @@ enum FeedCmd {
     Kill { pid: i32 },
     /// Skip the current wait/backoff and reconnect now (botón Reintentar).
     Retry,
+    /// El intervalo deseado del watch cambió: despierta al drain para
+    /// aplicar el nuevo `proc/watch` (el valor vive en `ProcFeed::watch_ms`).
+    WatchInterval,
 }
 
 /// Por qué terminó [`drain`].
@@ -288,6 +306,11 @@ enum DrainExit {
 }
 
 impl ProcFeed {
+    /// Alias asociado de [`WATCH_ACTIVE_MS`] (contrato del monitor).
+    pub const WATCH_ACTIVE_MS: u64 = crate::services::proc_feed::WATCH_ACTIVE_MS;
+    /// Alias asociado de [`WATCH_IDLE_MS`] (contrato del monitor).
+    pub const WATCH_IDLE_MS: u64 = crate::services::proc_feed::WATCH_IDLE_MS;
+
     /// Starts the background feed thread over a work dir (the app's is
     /// [`work_dir`](crate::services::env::work_dir)) and returns the
     /// handle to read the table. Non-blocking. El transporte del daemon es
@@ -313,9 +336,11 @@ impl ProcFeed {
         S: DaemonSpawn + Send + 'static,
     {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let watch_ms = Arc::new(AtomicU64::new(WATCH_ACTIVE_MS));
         let feed = Arc::new(Self {
             table: Arc::new(Mutex::new(ProcessTable::default())),
             cmd_tx,
+            watch_ms: Arc::clone(&watch_ms),
         });
         let table = Arc::clone(&feed.table);
         let work_dir = work_dir.to_path_buf();
@@ -324,7 +349,7 @@ impl ProcFeed {
         // con el error vacío; degradar sin tumbar la app.
         if std::thread::Builder::new()
             .name("arpia-proc-feed".into())
-            .spawn(move || run(spawn, work_dir, table_for_thread, cmd_rx))
+            .spawn(move || run(spawn, work_dir, table_for_thread, cmd_rx, watch_ms))
             .is_err()
         {
             set_feed_error(&table, "no se pudo iniciar el hilo del feed de procesos");
@@ -365,18 +390,25 @@ impl ProcFeed {
     pub fn summary(&self) -> ProcessSummary {
         self.table
             .lock()
-            .map(|t| ProcessSummary {
-                version: t.version,
-                loaded: t.loaded,
-                error: t.error.clone(),
-                feed_error: t.feed_error,
-                reconnects: t.reconnects,
-                last_sample_ms: t.last_sample_ms,
-                last_kill: t.last_kill.clone(),
-                memory: t.memory,
-                stats: t.stats.clone(),
-                agent_version: t.agent_version.clone(),
-                rootfs_id: t.rootfs_id.clone(),
+            .map(|t| {
+                let (active_processes, active_ram_kb) =
+                    crate::services::process_view::active_stats(&t.rows);
+                ProcessSummary {
+                    version: t.version,
+                    loaded: t.loaded,
+                    error: t.error.clone(),
+                    feed_error: t.feed_error,
+                    reconnects: t.reconnects,
+                    last_sample_ms: t.last_sample_ms,
+                    last_kill: t.last_kill.clone(),
+                    memory: t.memory,
+                    stats: t.stats.clone(),
+                    agent_version: t.agent_version.clone(),
+                    rootfs_id: t.rootfs_id.clone(),
+                    process_count: u32::try_from(t.rows.len()).unwrap_or(u32::MAX),
+                    active_processes,
+                    active_ram_kb,
+                }
             })
             .unwrap_or_default()
     }
@@ -397,6 +429,24 @@ impl ProcFeed {
     pub fn retry(&self) {
         let _ = self.cmd_tx.send(FeedCmd::Retry);
     }
+
+    /// Cambia el intervalo deseado del `proc/watch` (clampeado al suelo de
+    /// 300 ms del daemon). Si el valor cambia, despierta al drain para
+    /// reenviar `proc/watch`; si ya era ese, es un no-op sin mensaje.
+    pub fn set_watch_interval(&self, interval_ms: u64) {
+        let desired = interval_ms.max(300);
+        if self.watch_ms.load(Ordering::Relaxed) == desired {
+            return;
+        }
+        self.watch_ms.store(desired, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(FeedCmd::WatchInterval);
+    }
+
+    /// Intervalo deseado actual del `proc/watch` en ms.
+    #[must_use]
+    pub fn watch_interval_ms(&self) -> u64 {
+        self.watch_ms.load(Ordering::Relaxed)
+    }
 }
 
 /// Espera `duration` pero despierta antes si llega [`FeedCmd::Retry`].
@@ -409,6 +459,9 @@ fn wait_or_retry(duration: Duration, cmd_rx: &Receiver<FeedCmd>) -> bool {
             match cmd_rx.try_recv() {
                 Ok(FeedCmd::Retry) => return true,
                 Ok(FeedCmd::Kill { .. }) => {}
+                // Sin conexión no hay watch que reajustar: al reconectar,
+                // `run` lee el valor actual de `watch_ms`.
+                Ok(FeedCmd::WatchInterval) => {}
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
@@ -426,6 +479,7 @@ fn run<S: DaemonSpawn>(
     work_dir: std::path::PathBuf,
     table: Arc<Mutex<ProcessTable>>,
     cmd_rx: Receiver<FeedCmd>,
+    watch_ms: Arc<AtomicU64>,
 ) {
     let dirs = WorkDirs::new(work_dir);
     let mut backoff = BACKOFF_START;
@@ -461,7 +515,8 @@ fn run<S: DaemonSpawn>(
         set_identity(&table, client.agent_version(), client.rootfs_id());
         clear_error(&table);
 
-        if let Err(error) = client.proc_watch(WATCH_INTERVAL_MS, true, true) {
+        let applied_ms = watch_ms.load(Ordering::Relaxed);
+        if let Err(error) = client.proc_watch(applied_ms, true, true) {
             bump_reconnect(&table);
             set_feed_error(&table, &format!("proc/watch: {error} — reintentando…"));
             client.shutdown();
@@ -484,7 +539,14 @@ fn run<S: DaemonSpawn>(
             continue;
         };
 
-        match drain(&client, events, &cmd_rx, &table) {
+        match drain(
+            &client,
+            events,
+            &cmd_rx,
+            &table,
+            watch_ms.as_ref(),
+            applied_ms,
+        ) {
             DrainExit::Retry => {
                 client.shutdown();
                 backoff = BACKOFF_START;
@@ -513,17 +575,41 @@ fn drain(
     events: Receiver<AgentEvent>,
     cmd_rx: &Receiver<FeedCmd>,
     table: &Arc<Mutex<ProcessTable>>,
+    watch_ms: &AtomicU64,
+    mut applied_ms: u64,
 ) -> DrainExit {
     loop {
         loop {
             match cmd_rx.try_recv() {
                 Ok(FeedCmd::Kill { pid }) => handle_kill(client, table, pid),
                 Ok(FeedCmd::Retry) => return DrainExit::Retry,
+                Ok(FeedCmd::WatchInterval) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return DrainExit::Died,
             }
         }
-        match events.recv_timeout(DRAIN_POLL) {
+        let desired_ms = watch_ms.load(Ordering::Relaxed);
+        if desired_ms != applied_ms {
+            match client.proc_watch(desired_ms, true, true) {
+                Ok(_snapshot) => {
+                    // El snapshot de la respuesta se ignora: la tabla ya
+                    // tiene el último estado y reemplazarla podría pisar
+                    // deltas encolados; el daemon empieza a emitir deltas
+                    // al nuevo intervalo y el siguiente refresca la vista.
+                    applied_ms = desired_ms;
+                }
+                Err(error) => {
+                    set_feed_error(table, &format!("proc/watch: {error} — reintentando…"));
+                    return DrainExit::Retry;
+                }
+            }
+        }
+        let poll = if applied_ms <= WATCH_ACTIVE_MS {
+            DRAIN_POLL
+        } else {
+            DRAIN_POLL_IDLE
+        };
+        match events.recv_timeout(poll) {
             Ok(AgentEvent::Push(arpia_core::agent::ServerMessage::ProcSnapshot {
                 processes,
                 memory,
@@ -712,7 +798,7 @@ fn self_row() -> Option<ProcessRow> {
     use std::io::BufRead;
 
     // Corta en `VmRSS:` sin cargar `/proc/self/status` completo en un
-    // String en cada delta (se llama cada 500 ms).
+    // String en cada delta (cada 1 s activo, 10 s oculto).
     let file = std::fs::File::open("/proc/self/status").ok()?;
     let rss_kb = std::io::BufReader::new(file)
         .lines()
@@ -745,7 +831,7 @@ fn self_row() -> Option<ProcessRow> {
 /// Inserta o refresca la fila propia en cada reconstrucción de la mesa:
 /// si ya está (pid 0) se reemplaza con el RSS más fresco; si no, se
 /// inserta. La lectura de `/proc/self/status` es un solo fichero por
-/// reconstrucción (500 ms) — barato.
+/// reconstrucción de la tabla (cada delta) — barato.
 fn upsert_self_row(rows: &mut Vec<Arc<ProcessRow>>) {
     let Some(row) = self_row() else { return };
     let row = Arc::new(row);

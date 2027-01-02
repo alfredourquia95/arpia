@@ -5,9 +5,10 @@
 //! active session. All state lives in `arpia_engine::services::terminal::
 //! TerminalService` behind the [`Hub`] handle: the panel writes keystrokes
 //! in through `on_data`, size changes through `on_resize`, and a 60 ms
-//! engine-thread drainer projects each session's versioned output buffer
-//! into `TerminalApi::write_bytes` — the same producer/drainer shape as the
-//! app's spike log, so nothing heavy ever runs on the engine thread.
+//! engine-thread drainer — installed only while the terminal section is
+//! visible and the app is active — projects each session's versioned output
+//! buffer into `TerminalApi::write_bytes` — the same producer/drainer shape as
+//! the app's spike log, so nothing heavy ever runs on the engine thread.
 //!
 //! The hub is a plain argument, not a `Props` field: props must cross to
 //! JS, and a service handle cannot. Colors come from the PTY stream itself
@@ -21,6 +22,7 @@ use std::time::Duration;
 use arpia_core::ports::PtyPort;
 use arpia_engine::services::terminal::{SessionId, SessionInfo, TerminalService};
 use nsh_base::{Terminal, TerminalApi, TerminalEvent, button, terminal, theme};
+use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 /// Shared handle to the terminal hub. One hub can feed several panels; the
@@ -41,9 +43,9 @@ impl Hub {
 }
 
 /// The terminal screen: tabs on top, the active session's `Terminal` below.
-pub fn terminal_panel(hub: Hub) -> impl IntoElement {
+pub fn terminal_panel(hub: Hub, active: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
     let sessions = signal(Vec::<SessionInfo>::new());
-    let active = signal(None::<SessionId>);
+    let current = signal(None::<SessionId>);
     let error = signal(SharedString::from(""));
     let term_ref = component_ref::<Terminal>();
 
@@ -53,20 +55,28 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
         let hub = hub.clone();
         set_timeout(Duration::ZERO, move || {
             if let Err(e) = hub.service().spawn(None) {
-                active.set(None);
+                current.set(None);
                 error.set(SharedString::from(format!("terminal no disponible: {e}")));
             }
         });
     }
 
-    // Engine-thread drainer: 60 ms. The panel remembers which session the
-    // emulator shows and the version already written into it; switching
-    // sessions resets the emulator and replays the buffer, so every session
-    // catches up on return.
-    {
-        let hub = hub.clone();
-        let drain = Arc::new(Mutex::new(DrainState::default()));
-        set_interval(Duration::from_millis(60), move || {
+    // Engine-thread drainer: 60 ms, creado dentro de un effect solo cuando la
+    // terminal está visible y la app activa; oculta/inactiva no despierta
+    // timers. `DrainState` vive fuera del effect para conservar la sesión y
+    // la versión ya escritas al ocultar: al volver, el primer tick hace
+    // catch-up con `poll` sin perder salida. El panel recuerda qué sesión
+    // muestra el emulador y la versión ya escrita; cambiar de sesión resetea
+    // el emulador y reproduce el buffer.
+    let drain = Arc::new(Mutex::new(DrainState::default()));
+    let hub_drain = hub.clone();
+    effect(move || {
+        if !(active() && lifecycle() == Lifecycle::Active) {
+            return;
+        }
+        let hub = hub_drain.clone();
+        let drain = Arc::clone(&drain);
+        let handle = set_interval(Duration::from_millis(60), move || {
             let list = hub.service().sessions();
             if list != sessions.get_untracked() {
                 sessions.set(list);
@@ -74,7 +84,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
             let Some(api) = term_ref.api::<TerminalApi>() else {
                 return;
             };
-            let Some(id) = active.get_untracked() else {
+            let Some(id) = current.get_untracked() else {
                 return;
             };
             let mut state = lock_drain(&drain);
@@ -89,7 +99,8 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                 state.consumed = version;
             }
         });
-    }
+        cleanup(move || handle.cancel());
+    });
 
     let error_text = error;
 
@@ -117,8 +128,8 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                                     .get()
                                     .iter()
                                     .map(|session| {
-                                        let is_active = active.get() == Some(session.id);
-                                        let tab_active = active;
+                                        let is_active = current.get() == Some(session.id);
+                                        let tab_active = current;
                                         let tab_id = session.id;
                                         button()
                                             .test_id(&format!("tab-{}", session.id.get()))
@@ -151,7 +162,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                             )
                             .child({
                                 let hub_new = hub.clone();
-                                let active_new = active;
+                                let current_new = current;
                                 let error_new = error;
                                 button()
                                     .test_id("new-session")
@@ -163,7 +174,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                                     .on_press(move || match hub_new.service().spawn(None) {
                                         Ok(id) => {
                                             error_new.set(SharedString::from(""));
-                                            active_new.set(Some(id));
+                                            current_new.set(Some(id));
                                         }
                                         Err(e) => error_new.set(SharedString::from(format!("{e}"))),
                                     })
@@ -193,7 +204,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                     .on_data({
                         let hub = hub.clone();
                         move |data: &SharedString| {
-                            if let Some(id) = active.get_untracked() {
+                            if let Some(id) = current.get_untracked() {
                                 hub.service().write(id, data.as_bytes());
                             }
                         }
@@ -202,7 +213,7 @@ pub fn terminal_panel(hub: Hub) -> impl IntoElement {
                         let hub = hub.clone();
                         move |e: &TerminalEvent| {
                             if let TerminalEvent::Resize(cols, rows) = e
-                                && let Some(id) = active.get_untracked()
+                                && let Some(id) = current.get_untracked()
                             {
                                 hub.service().resize(id, *cols as u16, *rows as u16);
                             }

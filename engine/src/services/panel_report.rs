@@ -17,6 +17,24 @@ use crate::services::panel_events::PanelEvent;
 /// Ventana de telemetría de rendimiento: 30 muestras a 1 Hz.
 pub const MEASUREMENT_WINDOW: usize = 30;
 
+/// Tiempos medidos del muestreo host del monitor y de los refrescos lentos
+/// de sensores (batería, térmica, uptime).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HostTimings {
+    /// Número total de muestras host tomadas.
+    pub samples: u64,
+    /// Duración de la última muestra host (ms).
+    pub host_sample_last_ms: f32,
+    /// Duración media de las muestras host (ms).
+    pub host_sample_avg_ms: f32,
+    /// Duración máxima observada de una muestra host (ms).
+    pub host_sample_max_ms: f32,
+    /// Número de refrescos lentos de sensores.
+    pub sensor_refreshes: u64,
+    /// Duración del último refresco lento de sensores (ms).
+    pub sensor_refresh_last_ms: f32,
+}
+
 /// Una muestra de rendimiento del panel (la toma la UI una vez por segundo
 /// mientras el panel está visible).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -193,6 +211,10 @@ pub struct PanelDiagnostics {
     pub probe_times_ms: Vec<u64>,
     /// Epoch ms de las últimas muestras host (hasta 16).
     pub host_sample_times_ms: Vec<u64>,
+    /// Epoch ms de los últimos refrescos de sensores lentos (hasta 8).
+    pub sensor_sample_times_ms: Vec<u64>,
+    /// Tiempos medidos del muestreo host y de los refrescos de sensores.
+    pub host_timings: HostTimings,
     /// Hechos de red actuales.
     pub network: NetworkFacts,
     /// Conectividad efectiva.
@@ -347,6 +369,16 @@ impl PanelDiagnostics {
             "monitor": {
                 "probe_times_ms": self.probe_times_ms,
                 "host_sample_times_ms": self.host_sample_times_ms,
+                "sensor_sample_times_ms": self.sensor_sample_times_ms,
+                "host_sample_ms": {
+                    "last": round_finite(self.host_timings.host_sample_last_ms, 100.0),
+                    "avg": round_finite(self.host_timings.host_sample_avg_ms, 100.0),
+                    "max": round_finite(self.host_timings.host_sample_max_ms, 100.0),
+                },
+                "sensor_refresh": {
+                    "count": self.host_timings.sensor_refreshes,
+                    "last_ms": round_finite(self.host_timings.sensor_refresh_last_ms, 100.0),
+                },
             },
             "network": {
                 "link": self.network.link.as_str(),

@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arpia_engine::services::clock::unix_ms;
 use arpia_engine::services::host_probe::{
@@ -31,7 +31,7 @@ use arpia_engine::services::host_probe::{
 use arpia_engine::services::net_probe::{Connectivity, LinkKind, NetworkFacts};
 use arpia_engine::services::panel_events::{EventKind, EventLog, PanelEvent};
 use arpia_engine::services::panel_monitor::{PanelMonitor, PanelSnapshot};
-use arpia_engine::services::panel_report::{PanelDiagnostics, PerfSample};
+use arpia_engine::services::panel_report::{HostTimings, PanelDiagnostics, PerfSample};
 use arpia_engine::services::resource_history::{HealthLevel, ResourceHistory};
 use nsh_base::theme;
 use nsh_core::element::description::VERSION as NSH_VERSION;
@@ -49,13 +49,14 @@ static MONITOR: OnceLock<Arc<PanelMonitor>> = OnceLock::new();
 /// Snapshot compartido que empuja el monitor (sin clonar historial/eventos).
 type SnapshotSignal = Signal<Arc<PanelSnapshot>>;
 /// Historial aparte: el canvas y las sparklines solo se suscriben a este
-/// signal, que cambia una vez por segundo con cada muestra nueva.
+/// signal, que cambia como máximo cada 2 s aunque el motor muestree a 1 s
+/// (cada publicación trae 2 columnas nuevas).
 type HistorySignal = Signal<Arc<ResourceHistory>>;
 /// Eventos aparte: la lista solo se re-evalúa cuando el monitor añade un
 /// evento (no en cada muestra del historial).
 type EventsSignal = Signal<Arc<EventLog>>;
 
-fn monitor() -> Arc<PanelMonitor> {
+pub(crate) fn monitor() -> Arc<PanelMonitor> {
     MONITOR
         .get_or_init(|| PanelMonitor::start(processes::feed()))
         .clone()
@@ -64,7 +65,7 @@ fn monitor() -> Arc<PanelMonitor> {
 /// El Panel de recursos completo dentro de un único scroll. `active` dice
 /// si la sección está a la vista (señal de `panel`).
 pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
-    let state = processes::start_feed();
+    let state = processes::start_feed(active);
     let mon = monitor();
 
     let snapshot = signal(Arc::new(PanelSnapshot::default()));
@@ -97,39 +98,51 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
         mon_net.set_network(network_facts());
     });
 
-    // El monitor muestrea a 500 ms, pero la UI se refresca a 1 s: el
-    // historial y los eventos ya avanzan por segundo, y así se reduce a la
-    // mitad el trabajo reactivo (re-render y texto) del panel.
+    // Poll de la UI: 1 s dentro de un effect solo con la sección visible y la
+    // app activa (oculto/inactivo no despierta timers; el monitor del motor
+    // muestrea el host a 1 s activo y 0 en pausa). La UI publica como máximo
+    // cada 2 s —dos columnas nuevas del historial—; los ticks intermedios
+    // solo comparan versión y no leen el snapshot. Al reactivarse,
+    // `last_ui_ms` vuelve a 0 para publicar en el primer tick con cambios.
+    const UI_PUBLISH_MS: u64 = 2000;
     let mon_poll = Arc::clone(&mon);
-    let mon_perf = Arc::clone(&mon);
-    let last_host_sample = Arc::new(AtomicU64::new(0));
-    set_interval(Duration::from_millis(1000), move || {
-        let version = mon_poll.version();
-        if version == snap_version.get_untracked() {
+    let last_ui_ms = Arc::new(AtomicU64::new(0));
+    let poll_epoch = Instant::now();
+    effect(move || {
+        if !(active() && lifecycle() == Lifecycle::Active) {
             return;
         }
-        let next = mon_poll.snapshot();
-        let host_at = next.host.sampled_at_ms;
-        if host_at != 0 && host_at != last_host_sample.load(Ordering::Relaxed) {
-            last_host_sample.store(host_at, Ordering::Relaxed);
-            let perf = perf_stats();
-            mon_perf.record_perf(
-                perf.map(|s| s.fps),
-                perf.map(|s| s.dropped.0 * 100.0),
-                perf.and_then(|s| s.memory),
-            );
-        }
-        if !Arc::ptr_eq(&next.history, &history.get_untracked()) {
-            history.set(Arc::clone(&next.history));
-        }
-        if !Arc::ptr_eq(&next.events, &events.get_untracked()) {
-            events.set(Arc::clone(&next.events));
-        }
-        if host_cpu.with_untracked(|current| current != &next.host.cpu.cores) {
-            host_cpu.set(next.host.cpu.cores.clone());
-        }
-        snapshot.set(next);
-        snap_version.set(version);
+        let mon_tick = Arc::clone(&mon_poll);
+        let last_ui = Arc::clone(&last_ui_ms);
+        let last_ui_clean = Arc::clone(&last_ui_ms);
+        let handle = set_interval(Duration::from_secs(1), move || {
+            let version = mon_tick.version();
+            if version == snap_version.get_untracked() {
+                return;
+            }
+            let now_ms = u64::try_from(poll_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let last = last_ui.load(Ordering::Relaxed);
+            if last != 0 && now_ms.saturating_sub(last) < UI_PUBLISH_MS {
+                return;
+            }
+            let next = mon_tick.snapshot();
+            if !Arc::ptr_eq(&next.history, &history.get_untracked()) {
+                history.set(Arc::clone(&next.history));
+            }
+            if !Arc::ptr_eq(&next.events, &events.get_untracked()) {
+                events.set(Arc::clone(&next.events));
+            }
+            if host_cpu.with_untracked(|current| current != &next.host.cpu.cores) {
+                host_cpu.set(next.host.cpu.cores.clone());
+            }
+            snapshot.set(next);
+            snap_version.set(version);
+            last_ui.store(now_ms, Ordering::Relaxed);
+        });
+        cleanup(move || {
+            handle.cancel();
+            last_ui_clean.store(0, Ordering::Relaxed);
+        });
     });
 
     // La gráfica ya no anima un punto: el valor queda fijo y no dispara
@@ -173,7 +186,7 @@ pub fn resources_panel(active: impl Fn() -> bool + Copy + 'static) -> impl IntoE
                                 .child(host_cpu_card(host_cpu, snapshot)),
                         )
                         .child(processes::processes_block(state))
-                        .child(bottom_grid(state, snapshot, events, Arc::clone(&mon))),
+                        .child(bottom_grid(snapshot, events, Arc::clone(&mon))),
                 ),
             ),
         )
@@ -403,7 +416,7 @@ fn health_strip(state: FeedState, snapshot: SnapshotSignal) -> impl IntoElement 
     info_card(
         "Salud del panel",
         "Veredicto agregado del laboratorio: Alerta si el feed nunca conectó, la muestra tiene >6 s o la térmica es crítica (≥75 °C); Atención si el feed reintenta, la muestra pasa de 2.5 s, la térmica está caliente (60–75 °C) o la red no tiene salida; Estable en el resto. Los motivos se listan al lado.",
-        "assess_health() del monitor (engine) con el feed, la edad de la última muestra, el nivel térmico y la conectividad; se recalcula cada 1 s con el panel visible.",
+        "assess_health() del monitor (engine) con el feed, la edad de la última muestra, el nivel térmico y la conectividad; el host se muestrea cada 1 s con el panel visible (activo) y se pausa cuando está oculto o la app no está activa.",
         "Es una lectura de laboratorio, no una alarma del sistema. Una sonda pendiente o sin ejecutar no implica falta de red; los umbrales son del panel.",
         card,
         ui::no_extra(),
@@ -605,7 +618,7 @@ fn host_cpu_card(host_cpu: Signal<Vec<CpuCore>>, snapshot: SnapshotSignal) -> im
     info_card(
         "CPU del host (núcleos)",
         "Mapa de calor por núcleo del dispositivo Android: cada celda es un cpuN con su uso 0–100 % en el intervalo; la intensidad y el borde suben con la carga. Las celdas se agrupan en big/mid/little según la frecuencia máxima.",
-        "Se intenta leer /proc/stat del host directamente; si SELinux lo bloquea, se usan las métricas por núcleo del agente dentro de uProot (que lee el /proc/stat virtualizado por uProot, sintetizado desde contadores del host). La topología big.LITTLE sale de /sys/devices/system/cpu/cpu*/cpufreq.",
+        "Se intenta leer /proc/stat del host directamente, muestreado cada 1 s con el panel visible (se pausa cuando está oculto); si SELinux lo bloquea, se usan las métricas por núcleo del agente dentro de uProot (que lee el /proc/stat virtualizado por uProot, sintetizado desde contadores del host). La topología big.LITTLE sale de /sys/devices/system/cpu/cpu*/cpufreq.",
         "No es la CPU del guest por proceso (eso está en Procesos). El /proc/stat de uProot puede limitar el número de CPUs visibles y la clasificación big/mid/little es por frecuencia máxima, no un dato del fabricante; si no se puede leer la frecuencia se muestra «núcleos».",
         card,
         ui::no_extra(),
@@ -793,7 +806,7 @@ fn cpu_card(state: FeedState, history: HistorySignal) -> impl IntoElement {
     info_card(
         "CPU del guest",
         "Porcentaje global de CPU del guest (uProot) a partir del delta de /proc/stat, frecuencia media y load average de 1/5/15 min.",
-        "Agente del guest (proc/watch → /proc/stat, /proc/cpuinfo, /proc/loadavg), cada 0.5 s; el sparkline sale del historial de 60 s del monitor.",
+        "Agente del guest (proc/watch → /proc/stat, /proc/cpuinfo, /proc/loadavg), con el feed a 1 s visible / 10 s oculto; el sparkline sale del historial de 60 s del monitor (1 muestra/s).",
         "Es la CPU vista dentro del contenedor guest, no la del dispositivo completo. El % global va de 0 a 100; el % de un proceso puede superar 100 porque es relativo a un núcleo.",
         card,
         ui::no_extra(),
@@ -899,7 +912,7 @@ fn memory_card(state: FeedState, history: HistorySignal) -> impl IntoElement {
     info_card(
         "Memoria del guest",
         "RAM usada, disponible y total del guest según /proc/meminfo (usada = total − disponible), más swap si está configurado. El arco y el sparkline muestran el % usado en los últimos 60 s.",
-        "/proc/meminfo leído por el agente del guest cada 0.5 s; el historial lo arma el monitor con una muestra por segundo.",
+        "/proc/meminfo leído por el agente del guest con el feed (1 s visible / 10 s oculto); el historial lo arma el monitor con una muestra por segundo y la UI publica cada 2 s.",
         "No incluye la RAM del host Android ni la caché reclamable: «disponible» es la estimación MemAvailable del kernel. La swap solo aparece si el guest la tiene montada.",
         card,
         ui::no_extra(),
@@ -1042,7 +1055,7 @@ fn thermal_card(snapshot: SnapshotSignal, history: HistorySignal) -> impl IntoEl
     info_card(
         "Temperatura del dispositivo",
         "Temperatura más caliente legible y su nivel. Con zonas de /sys/class/thermal: Normal <45 °C, Tibio 45–60 °C, Caliente 60–75 °C y Crítico ≥75 °C. Si SELinux las bloquea, se usa la temperatura de la batería (Normal <40, Tibio 40–45, Caliente 45–55, Crítico ≥55), el estado térmico de Android y su presión térmica (0 % = lejos del umbral, margen 100 %; 100 % = umbral severo). La barra marca dónde cae la lectura, el sparkline guarda 60 s y la fila inferior resume batería.",
-        "El monitor del engine (hilo propio) lee thermal_zone*/temp cada 1 s y, en Android, consulta BatteryManager (JNI) y AThermalManager (NDK API 30+) cuando sysfs no responde; aquí solo se pinta.",
+        "El monitor del engine (hilo propio) se pausa con el panel oculto; los sensores lentos (térmica y batería) se leen cada 5 s: thermal_zone*/temp y, en Android, BatteryManager (JNI) y AThermalManager (NDK API 30+) cuando sysfs no responde; aquí solo se pinta.",
         "Los umbrales son de la interfaz, no una política del fabricante. La temperatura de la batería no es la del SoC. Si ninguna fuente responde, se muestra «No disponible» con el motivo y nunca se inventa una lectura. El guest comparte el kernel del host.",
         card,
         ui::no_extra(),
@@ -1505,7 +1518,7 @@ fn cores_card(state: FeedState) -> impl IntoElement {
     info_card(
         "Núcleos del guest",
         "Uso por núcleo (0–100 %) calculado con el delta de cada línea cpuN de /proc/stat. Cada barra se colorea según la presión (normal, ≥65 % atención, ≥85 % alerta).",
-        "Agente del guest (proc/watch), muestras cada 0.5 s; la gráfica de historial guarda el global y cada núcleo durante 60 s.",
+        "Agente del guest (proc/watch), muestras cada 1 s con el panel visible (10 s oculto); la gráfica de historial guarda el global y cada núcleo durante 60 s.",
         "El guest ve los mismos núcleos del dispositivo; el porcentaje es tiempo de CPU del núcleo, no frecuencia ni temperatura.",
         card,
         ui::no_extra(),
@@ -1596,7 +1609,7 @@ fn cpu_history_card(history: HistorySignal, pulse: AnimatedValue) -> impl IntoEl
     info_card(
         "Historial de CPU · 60 s",
         "Serie temporal de los últimos 60 s: uso global del guest, una muestra por segundo, dibujada como columnas verticales de 2 px sin área ni suavizado.",
-        "El monitor del engine (hilo propio, tick de 500 ms) muestrea /proc/stat del guest con el agente y guarda un anillo de 60 muestras; la gráfica se dibuja en canvas NSH.",
+        "El monitor del engine (hilo propio) muestrea el host cada 1 s con el panel visible (en pausa oculto), pide /proc/stat del guest con el feed (1 s visible / 10 s oculto) y guarda un anillo de 60 muestras a 1/s; la UI publica las novedades cada 2 s (2 columnas) y la gráfica se dibuja en canvas NSH.",
         "Solo guarda 60 s y se reinicia al reabrir la app; la primera muestra tras conectar puede quedar vacía hasta tener delta. El detalle por núcleo está en las mini-barras del host y en Núcleos.",
         card,
         ui::no_extra(),
@@ -1604,7 +1617,6 @@ fn cpu_history_card(history: HistorySignal, pulse: AnimatedValue) -> impl IntoEl
 }
 
 fn bottom_grid(
-    state: FeedState,
     snapshot: SnapshotSignal,
     events: EventsSignal,
     mon: Arc<PanelMonitor>,
@@ -1628,7 +1640,7 @@ fn bottom_grid(
                 .grid_cols(cols)
                 .gap_3()
                 .child(events_card(snapshot, events))
-                .child(diagnostics_card(state, snapshot, mon)),
+                .child(diagnostics_card(snapshot, mon)),
         )
 }
 
@@ -2052,18 +2064,20 @@ fn events_card(snapshot: SnapshotSignal, events: EventsSignal) -> impl IntoEleme
 
 fn build_diagnostics(
     snapshot: &PanelSnapshot,
-    state: FeedState,
     measurement: Vec<PerfSample>,
+    host_timings: HostTimings,
 ) -> PanelDiagnostics {
     let app = app_info();
     let locale = locale_settings();
     let perf = perf_stats();
-    let rows = state.rows.get();
+    // El resumen del feed se lee fresco al copiar: `state.counts` solo se
+    // actualiza con el drainer de 2 s cuando Recursos está visible.
+    let summary = crate::processes::feed().summary();
     let host = snapshot.host.clone();
     let now = unix_ms();
-    let age = if snapshot.feed.loaded && snapshot.feed.last_sample_ms > 0 {
+    let age = if summary.loaded && summary.last_sample_ms > 0 {
         let base = now.max(host.sampled_at_ms);
-        Some(base.saturating_sub(snapshot.feed.last_sample_ms))
+        Some(base.saturating_sub(summary.last_sample_ms))
     } else {
         None
     };
@@ -2096,39 +2110,39 @@ fn build_diagnostics(
         measurement,
         probe_times_ms: snapshot.trace.probe_times_ms.clone(),
         host_sample_times_ms: snapshot.trace.host_sample_times_ms.clone(),
+        sensor_sample_times_ms: snapshot.trace.sensor_sample_times_ms.clone(),
+        host_timings,
         network: snapshot.network,
         connectivity: snapshot.connectivity,
         probe: snapshot.probe.clone(),
         host,
-        guest_loaded: snapshot.feed.loaded,
-        guest_feed_error: snapshot.feed.feed_error,
-        guest_error: if snapshot.feed.feed_error {
+        guest_loaded: summary.loaded,
+        guest_feed_error: summary.feed_error,
+        guest_error: if summary.feed_error {
             "feed sin conexión".to_owned()
         } else {
-            snapshot.feed.last_kill.clone()
+            summary.last_kill.clone()
         },
-        guest_reconnects: snapshot.feed.reconnects,
+        guest_reconnects: summary.reconnects,
         guest_last_sample_age_ms: age,
-        guest_process_count: rows.len(),
-        guest_active_processes: rows.iter().filter(|row| row.state != "Z").count() as u32,
-        guest_memory: state.memory.get(),
-        guest_stats: state.stats.get(),
-        guest_last_kill: snapshot.feed.last_kill.clone(),
-        guest_agent_version: snapshot.feed.agent_version.clone(),
-        guest_rootfs_id: snapshot.feed.rootfs_id.clone(),
+        guest_process_count: summary.process_count as usize,
+        guest_active_processes: summary.active_processes,
+        guest_memory: summary.memory,
+        guest_stats: summary.stats,
+        guest_last_kill: summary.last_kill,
+        guest_agent_version: summary.agent_version,
+        guest_rootfs_id: summary.rootfs_id,
         events: snapshot.events.all().iter().cloned().collect(),
     }
 }
 
-fn diagnostics_card(
-    state: FeedState,
-    snapshot: SnapshotSignal,
-    mon: Arc<PanelMonitor>,
-) -> impl IntoElement {
+fn diagnostics_card(snapshot: SnapshotSignal, mon: Arc<PanelMonitor>) -> impl IntoElement {
     let copied = signal(false);
     let on_copy = move || {
         let perf_samples = mon.telemetry();
-        let diag = snapshot.with(|s| build_diagnostics(s.as_ref(), state, perf_samples.clone()));
+        let host_timings = mon.host_timings();
+        let diag =
+            snapshot.with(|s| build_diagnostics(s.as_ref(), perf_samples.clone(), host_timings));
         drop(set_clipboard_text(diag.to_json()));
         copied.set(true);
     };

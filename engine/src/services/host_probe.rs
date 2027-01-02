@@ -20,6 +20,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use arpia_core::agent::GuestStats;
 
@@ -418,20 +419,89 @@ pub fn sample_host_device() -> HostDeviceInfo {
     info
 }
 
+/// Intervalo mínimo entre refrescos de los sensores lentos del host
+/// (batería, térmica y uptime). Entre refrescos se reutiliza la última
+/// lectura: en Android la sonda JNI/NDK es cara y no cambia cada segundo.
+pub const SENSOR_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Resultado de una muestra del host con caché de sensores lentos.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostSample {
+    /// Snapshot del host; `sampled_at_ms` es siempre el instante pedido y
+    /// `cpu` queda vacío para que el monitor lo rellene con
+    /// [`HostCpuSampler`].
+    pub snapshot: HostSnapshot,
+    /// `true` si esta llamada releyó batería/térmica/uptime (caché vencida).
+    pub sensor_refreshed: bool,
+    /// Duración medida de la lectura lenta en ms; `0.0` si sirvió caché.
+    pub sensors_ms: f32,
+}
+
+/// Caché de un solo hilo para los sensores lentos del host (batería,
+/// térmica y uptime). La primera llamada refresca; las siguientes reutilizan
+/// la lectura hasta [`SENSOR_REFRESH_INTERVAL`]. La CPU no se cachea: la
+/// muestrea [`HostCpuSampler`] en cada tick.
+#[derive(Debug, Default)]
+pub struct HostSensorCache {
+    last_refresh: Option<Instant>,
+    battery: Option<BatteryStatus>,
+    thermal: ThermalSnapshot,
+    uptime_s: Option<f64>,
+}
+
+/// Margen para que el tick de 1 s que cae en el 5.º segundo no se salte al
+/// 6.º por jitter: el refresco efectivo sigue siendo cada ~5 s (nunca más
+/// tarde que el intervalo pedido).
+const SENSOR_REFRESH_TOLERANCE: Duration = Duration::from_millis(100);
+
+impl HostSensorCache {
+    /// Toma una muestra del host reutilizando los sensores lentos cuando
+    /// todavía no pasó [`SENSOR_REFRESH_INTERVAL`] desde el último refresco.
+    /// La cadencia se mide con `Instant` (monotónico): un salto del reloj
+    /// de pared no dispara refrescos extra ni retrasa los sensores.
+    #[must_use]
+    pub fn sample(&mut self, device: &HostDeviceInfo, sampled_at_ms: u64) -> HostSample {
+        let refresh = self.last_refresh.is_none_or(|last| {
+            last.elapsed() + SENSOR_REFRESH_TOLERANCE >= SENSOR_REFRESH_INTERVAL
+        });
+        let (sensor_refreshed, sensors_ms) = if refresh {
+            let started = Instant::now();
+            let battery = sample_battery();
+            let mut thermal = sample_thermal();
+            thermal.battery_temp_c = battery.as_ref().and_then(|b| b.temp_c);
+            let uptime_s = sample_uptime_s();
+            self.battery = battery;
+            self.thermal = thermal;
+            self.uptime_s = uptime_s;
+            self.last_refresh = Some(Instant::now());
+            (true, started.elapsed().as_secs_f32() * 1000.0)
+        } else {
+            (false, 0.0)
+        };
+        HostSample {
+            snapshot: HostSnapshot {
+                sampled_at_ms,
+                thermal: self.thermal.clone(),
+                battery: self.battery.clone(),
+                device: device.clone(),
+                uptime_s: self.uptime_s,
+                cpu: HostCpuSnapshot::default(),
+            },
+            sensor_refreshed,
+            sensors_ms,
+        }
+    }
+}
+
 /// Toma una lectura fresca de sensores del host con la identidad ya leída.
+///
+/// Se implementa con una [`HostSensorCache`] de un solo uso: siempre lee
+/// batería, térmica y uptime en el momento.
 #[must_use]
 pub fn sample_host(device: &HostDeviceInfo, sampled_at_ms: u64) -> HostSnapshot {
-    let battery = sample_battery();
-    let mut thermal = sample_thermal();
-    thermal.battery_temp_c = battery.as_ref().and_then(|b| b.temp_c);
-    HostSnapshot {
-        sampled_at_ms,
-        thermal,
-        battery,
-        device: device.clone(),
-        uptime_s: sample_uptime_s(),
-        cpu: HostCpuSnapshot::default(),
-    }
+    HostSensorCache::default()
+        .sample(device, sampled_at_ms)
+        .snapshot
 }
 
 /// Contadores crudos de un núcleo de `/proc/stat` (ticks).
@@ -702,11 +772,18 @@ pub fn sample_thermal() -> ThermalSnapshot {
 }
 
 /// Ordena las zonas, elige la más caliente y suma la sonda Android
-/// (`AThermalManager`) para el estado térmico cuando sysfs no responde.
+/// (`AThermalManager`) para el estado térmico solo cuando no hay zonas
+/// sysfs legibles: en Android `/sys/class/thermal` suele estar bloqueado
+/// por SELinux y ahí sí aporta; en escritorio con zonas legibles se evita
+/// la sonda Android (no aplica y cuesta abrir `libandroid.so`).
 fn finish_thermal(mut zones: Vec<ThermalZone>, note: Option<String>) -> ThermalSnapshot {
     zones.sort_by(|a, b| b.temp_c.total_cmp(&a.temp_c));
     let hottest = zones.first();
-    let android = crate::services::host_android::thermal();
+    let android = if zones.is_empty() {
+        crate::services::host_android::thermal()
+    } else {
+        Default::default()
+    };
     ThermalSnapshot {
         hottest_c: hottest.map(|z| z.temp_c),
         hottest_zone: hottest.map(|z| z.name.clone()),
@@ -734,9 +811,22 @@ fn read_thermal_temp(path: &Path) -> Option<f32> {
 }
 
 /// Lee la primera batería de `/sys/class/power_supply`, si existe.
+///
+/// Si sysfs ya dio los cuatro campos relevantes (capacidad, estado,
+/// temperatura y voltaje) no se consulta `BatteryManager`: en Android
+/// sysfs falla por SELinux y sí se usa la sonda JNI, pero el monitor la
+/// llama como mucho cada [`SENSOR_REFRESH_INTERVAL`] gracias a la caché.
 #[must_use]
 pub fn sample_battery() -> Option<BatteryStatus> {
     let sysfs = sample_battery_sysfs();
+    if let Some(s) = sysfs.as_ref()
+        && s.capacity_pct.is_some()
+        && s.status.is_some()
+        && s.temp_c.is_some()
+        && s.voltage_v.is_some()
+    {
+        return sysfs;
+    }
     let android = crate::services::host_android::battery();
     match (sysfs, android) {
         (Some(mut s), Some(a)) => {

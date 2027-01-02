@@ -39,7 +39,7 @@ pub enum BridgeEvent {
 static EVENTS: RwLock<Option<SyncSender<BridgeEvent>>> = RwLock::new(None);
 
 /// One bridge por proceso (P1.5.8, auditoría Qwen): un segundo `start`
-/// creaba un canal huérfano y un drainer zombie —un `set_interval` de 150 ms
+/// creaba un canal huérfano y un drainer zombie —un `set_interval` de 500 ms
 /// drenando un canal que nadie escribía, para siempre. El único caller es el
 /// body del root (una vez por proceso); el guard hace el invariante
 /// explícito y determinista: el primer `start` gana, los siguientes son
@@ -106,7 +106,9 @@ pub fn start(store: &AppStore) {
         }
     }
     let store = *store;
-    set_interval(Duration::from_millis(150), move || {
+    // 500 ms: el coalescing con `try_recv` agrupa lo que llegue entre ticks;
+    // el arranque (Welcome/prepare) sigue necesitando este drainer.
+    set_interval(Duration::from_millis(500), move || {
         // Coalesce the tick: the latest state and the latest line win,
         // one signal write per tick at most.
         let mut env = None;

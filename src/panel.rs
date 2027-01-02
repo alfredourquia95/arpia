@@ -15,8 +15,12 @@
 //! cada switch spawnaría una por visita. El «Panel de recursos» (sección
 //! Recursos) reúne el monitor de NSH y el bloque de procesos.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use arpia_engine::services::env::EnvState;
 use nsh_base::theme;
+use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 use crate::diagnostics;
@@ -48,6 +52,29 @@ pub enum Section {
 pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
     let section = signal(Section::Terminal);
     let compact = move || horizontal_size_class() == SizeClass::Compact;
+
+    // Muestreo de rendimiento del panel (1 s) mientras el Panel esté montado
+    // y la app activa, en cualquier sección: mide la CPU de Arpía leyendo
+    // /proc/self/stat aunque FPS esté deshabilitado en Terminal (allí
+    // fps/memoria pueden ser None, es esperado). Al pasar a segundo plano se
+    // cancela el intervalo (cero wakeups).
+    let mon_perf = resources::monitor();
+    effect(move || {
+        if lifecycle() != Lifecycle::Active {
+            return;
+        }
+        let mon_tick = Arc::clone(&mon_perf);
+        let handle = set_interval(Duration::from_secs(1), move || {
+            let perf = perf_stats();
+            mon_tick.record_perf(
+                perf.map(|s| s.fps),
+                perf.map(|s| s.dropped.0 * 100.0),
+                perf.and_then(|s| s.memory),
+            );
+        });
+        cleanup(move || handle.cancel());
+    });
+
     view().flex_1().flex_col().child(env_strip(store)).child(
         view()
             .flex_1()
@@ -62,7 +89,9 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
                 view()
                     .flex_1()
                     .style_when(move || section.get() != Section::Terminal, |s| s.hidden())
-                    .child(terminal::terminal_panel(hub.clone())),
+                    .child(terminal::terminal_panel(hub.clone(), move || {
+                        section.get() == Section::Terminal
+                    })),
             )
             .child(
                 view()
@@ -71,7 +100,9 @@ pub fn main_panel(hub: terminal::Hub, store: AppStore) -> impl IntoElement {
                         move || section.get() != Section::Diagnostics,
                         |s| s.hidden(),
                     )
-                    .child(diagnostics::diagnostics_panel()),
+                    .child(diagnostics::diagnostics_panel(move || {
+                        section.get() == Section::Diagnostics
+                    })),
             )
             .child(
                 view()

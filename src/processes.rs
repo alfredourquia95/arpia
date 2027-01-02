@@ -1,9 +1,11 @@
 //! El bloque de procesos del Panel de recursos (PLAN.md P1.2.4, data
 //! source P1.3b; integrado al panel único en la Fase A). Conserva todo lo
-//! validado en tablet: feed persistente (`ProcFeed`) con drainer de 500 ms,
-//! clasificación por clase (`RowKind`), contador de activos y RAM,
-//! resultado del último kill, dos toques para matar y la regla única
-//! [`ProcessRow::closable`] (solo guest vivos que no sean el init).
+//! validado en tablet: feed persistente (`ProcFeed`, el motor muestrea 1 s
+//! visible / 10 s oculto), clasificación por clase (`RowKind`), contador de
+//! activos y RAM, resultado del último kill, dos toques para matar y la
+//! regla única [`ProcessRow::closable`] (solo guest vivos que no sean el
+//! init). El resumen se refresca cada 2 s con el panel visible; las filas
+//! solo se clonan al abrir el acordeón.
 //!
 //! Añade lo pedido para el panel:
 //! - **Filtro por clase** (Todos/guest/app/daemon/uproot) y **orden**
@@ -28,12 +30,13 @@ use arpia_engine::services::process_view::{
     ClassAgg, ProcessSort, active_stats, class_aggs, class_index, visible_rows,
 };
 use nsh_base::{ButtonElement, button, theme};
+use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 
 use crate::ui::{self, ButtonSize, ButtonVariant, IconName};
 
-/// El feed compartido: una conexión persistente, deltas cada 500 ms,
-/// respawn con backoff dentro del motor.
+/// El feed compartido: una conexión persistente; el motor marca el watch a
+/// 1 s con el panel visible y 10 s oculto, con respawn y backoff propios.
 static FEED: OnceLock<Arc<ProcFeed>> = OnceLock::new();
 
 pub(crate) fn feed() -> Arc<ProcFeed> {
@@ -68,19 +71,24 @@ pub struct FeedState {
     /// Últimas métricas globales del guest (`/proc/stat`, `/proc/loadavg`,
     /// frecuencia).
     pub stats: Signal<Option<GuestStats>>,
+    /// Estado del acordeón de la lista, compartido entre cabecera y cuerpo.
+    pub open: Signal<bool>,
+    /// Resumen del feed: `(process_count, active_processes, active_ram_kb)`.
+    pub counts: Signal<(u32, u32, u64)>,
 }
 
-/// Arranca el drainer del feed (1 s, misma cadencia que el panel) y
-/// devuelve las señales que proyecta. Cada tabla nueva se copia una sola
-/// vez (filas `Arc`); `memory` y `stats` solo se escriben cuando cambian
-/// (los medidores no se re-ejecutan con la misma lectura).
-pub fn start_feed() -> FeedState {
-    FEED_STATE.with(|cell| *cell.get_or_init(|| Owner::detached().run(init_feed)))
+/// Arranca el drainer del feed (2 s; solo refresca con el panel visible y la
+/// app activa) y devuelve las señales que proyecta. Cada tick lee el
+/// `summary()` ligero y escribe solo las señales que cambiaron; las filas
+/// (que clonan `Arc<ProcessRow>`) solo se leen con el acordeón abierto.
+pub fn start_feed(active: impl Fn() -> bool + Copy + 'static) -> FeedState {
+    FEED_STATE.with(|cell| *cell.get_or_init(|| Owner::detached().run(move || init_feed(active))))
 }
 
-fn init_feed() -> FeedState {
+fn init_feed(active: impl Fn() -> bool + Copy + 'static) -> FeedState {
     let feed = feed();
     let feed_drainer = Arc::clone(&feed);
+    let initial = feed.summary();
     let rows = signal(Vec::<Arc<ProcessRow>>::new());
     let error = signal(String::new());
     let feed_error = signal(false);
@@ -89,32 +97,52 @@ fn init_feed() -> FeedState {
     let version = signal(0_u64);
     let memory = signal(None::<GuestMemory>);
     let stats = signal(None::<GuestStats>);
+    let open = signal(false);
+    let counts = signal((
+        initial.process_count,
+        initial.active_processes,
+        initial.active_ram_kb,
+    ));
 
-    set_interval(Duration::from_millis(1000), move || {
-        if feed_drainer.version() == version.get_untracked() {
+    set_interval(Duration::from_millis(2000), move || {
+        if !active() || lifecycle() != Lifecycle::Active {
             return;
         }
-        let table = feed_drainer.table();
-        rows.set(table.rows);
-        if error.get_untracked() != table.error {
-            error.set(table.error);
+        let summary = feed_drainer.summary();
+        if summary.version == version.get_untracked() {
+            return;
         }
-        if feed_error.get_untracked() != table.feed_error {
-            feed_error.set(table.feed_error);
+        if error.get_untracked() != summary.error {
+            error.set(summary.error);
         }
-        if last_kill.get_untracked() != table.last_kill {
-            last_kill.set(table.last_kill);
+        if feed_error.get_untracked() != summary.feed_error {
+            feed_error.set(summary.feed_error);
         }
-        if loaded.get_untracked() != table.loaded {
-            loaded.set(table.loaded);
+        if last_kill.get_untracked() != summary.last_kill {
+            last_kill.set(summary.last_kill);
         }
-        if memory.get_untracked() != table.memory {
-            memory.set(table.memory);
+        if loaded.get_untracked() != summary.loaded {
+            loaded.set(summary.loaded);
         }
-        if stats.get_untracked() != table.stats {
-            stats.set(table.stats);
+        if memory.get_untracked() != summary.memory {
+            memory.set(summary.memory);
         }
-        version.set(table.version);
+        if stats.get_untracked() != summary.stats {
+            stats.set(summary.stats);
+        }
+        let next_counts = (
+            summary.process_count,
+            summary.active_processes,
+            summary.active_ram_kb,
+        );
+        if counts.get_untracked() != next_counts {
+            counts.set(next_counts);
+        }
+        if open.get_untracked() {
+            let table = feed_drainer.table();
+            rows.set(table.rows);
+        }
+        version.set(summary.version);
     });
 
     FeedState {
@@ -125,6 +153,31 @@ fn init_feed() -> FeedState {
         loaded,
         memory,
         stats,
+        open,
+        counts,
+    }
+}
+
+/// Cuenta resumen derivada de las filas (mismo criterio que el summary del
+/// engine: total de filas, activos sin zombies y suma de su RSS).
+fn counts_from_rows(rows: &[Arc<ProcessRow>]) -> (u32, u32, u64) {
+    let (active, ram_kb) = active_stats(rows);
+    (rows.len() as u32, active, ram_kb)
+}
+
+/// Refresco inmediato al abrir el acordeón: la lista no se actualiza
+/// mientras está cerrada, así que al mostrar se lee la tabla actual sin
+/// esperar al tick de 2 s. Si el feed aún no cargó, conserva lo que hubiera
+/// (permite harness con filas sintéticas).
+fn refresh_rows(state: FeedState, feed: &ProcFeed) {
+    let table = feed.table();
+    if !table.loaded && table.rows.is_empty() {
+        return;
+    }
+    let next_counts = counts_from_rows(&table.rows);
+    state.rows.set(table.rows);
+    if state.counts.get_untracked() != next_counts {
+        state.counts.set(next_counts);
     }
 }
 
@@ -153,17 +206,21 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
         loaded,
         memory,
         stats: _,
+        open,
+        counts,
     } = state;
     let feed = feed();
     let feed_for_error = Arc::clone(&feed);
+    let feed_open = Arc::clone(&feed);
     let confirm = signal(None::<u32>);
     let expanded = signal(None::<u32>);
     let filter = signal(None::<RowKind>);
     let sort = signal(ProcessSort::Cpu);
     let compact = move || horizontal_size_class() == SizeClass::Compact;
-    // Acordeón: la lista virtualizada solo se monta al abrirla. En tablet
-    // el panel queda compacto por defecto; el resumen sigue en la cabecera.
-    let open = signal(false);
+    // Acordeón: `open` vive en FeedState (compartido); la lista virtualizada
+    // solo se monta al abrirla y se refresca al momento desde el feed. En
+    // tablet el panel queda compacto por defecto; el resumen sigue en la
+    // cabecera.
 
     let visible = computed(move || {
         let filter = filter.get();
@@ -172,8 +229,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     });
     let aggregates = computed(move || rows.with(|r| class_aggs(r)));
     let summary = move || {
-        rows.with(|r| {
-            let (active, kb) = active_stats(r);
+        counts.with(|&(_, active, kb)| {
             format!("{active} procesos activos · {} en RAM", ui::format_kb(kb))
         })
     };
@@ -208,7 +264,7 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
     let header = ui::info_popover(
         "Procesos del guest",
         "Tabla viva de procesos del guest: PID, nombre, estado, CPU relativa a un núcleo, RSS, PPID y cmdline al expandir la fila. La cabecera resume activos y suma de RAM.",
-        "Agente del guest (procfs.rs) leyendo /proc/<pid>/stat, /proc/meminfo y /proc/<pid>/cmdline (solo al nacer o cambiar de comm); feed persistente del engine con deltas cada 500 ms.",
+        "Agente del guest (procfs.rs) leyendo /proc/<pid>/stat, /proc/meminfo y /proc/<pid>/cmdline (solo al nacer o cambiar de comm); feed persistente del engine (1 s visible / 10 s oculto), resumen cada 2 s y filas solo al abrir el acordeón.",
         "El % de CPU es relativo a un núcleo (puede pasar de 100). Los hilos del kernel no traen cmdline y se indica «sin cmdline». La fila con PID 0 es la propia Arpía (la UI).",
         header,
         ui::no_extra(),
@@ -333,9 +389,13 @@ pub fn processes_block(state: FeedState) -> impl IntoElement {
                             },
                         )
                         .otherwise(move || {
+                            let refresh_feed = Arc::clone(&feed_open);
                             ui::button(ButtonVariant::Secondary, ButtonSize::Sm, "Mostrar")
                                 .accessibility_label("Mostrar procesos")
-                                .on_press(move || open.set(true))
+                                .on_press(move || {
+                                    refresh_rows(state, &refresh_feed);
+                                    open.set(true);
+                                })
                                 .build()
                         }),
                     ),
@@ -980,20 +1040,23 @@ mod tests {
 
     #[component]
     fn ProcessesHarness() -> impl IntoElement {
-        let rows = signal(vec![
+        let initial_rows = vec![
             row(101, RowKind::Guest, "cpu-mayor", 90.0, 2_000),
             row(102, RowKind::App, "ram-mayor", 5.0, 9_000),
             row(103, RowKind::Daemon, "nombre-b", 30.0, 1_000),
             row(104, RowKind::Uproot, "nombre-a", 30.0, 1_000),
-        ]);
+        ];
+        let counts = counts_from_rows(&initial_rows);
         let state = FeedState {
-            rows,
+            rows: signal(initial_rows),
             error: signal(String::new()),
             feed_error: signal(false),
             last_kill: signal(String::new()),
             loaded: signal(true),
             memory: signal(None),
             stats: signal(None),
+            open: signal(false),
+            counts: signal(counts),
         };
         view()
             .flex_col()
@@ -1088,6 +1151,8 @@ mod tests {
             loaded: signal(false),
             memory: signal(None),
             stats: signal(None),
+            open: signal(false),
+            counts: signal((0, 0, 0)),
         };
         view().flex_col().w_full().child(processes_block(state))
     }
